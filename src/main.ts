@@ -32,6 +32,8 @@ function bootstrap(): void {
           // ignore
         }
       }
+      const cleared = save.completedLevels.filter((id) => id >= 0 && id <= 30).length;
+      crazyGames.reportGameCompletedPercentage(Math.round((cleared / 31) * 100));
     },
     onCoopStateChanged: () => ui?.refreshCoopState(),
   });
@@ -45,6 +47,10 @@ function bootstrap(): void {
   window.addEventListener('pagehide', flushBeforeExit);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) flushBeforeExit();
+  });
+
+  crazyGames.onJoinRoom((inviteParams) => {
+    ui?.handlePlatformJoinRoom(inviteParams);
   });
 
   void crazyGames.init().then(() => {
@@ -78,7 +84,7 @@ function bootstrap(): void {
       if (inviteRoom) {
         void ui?.handleInviteLaunch(inviteRoom);
       } else if (crazyGames.isInstantMultiplayer()) {
-        ui?.showCoopLobby();
+        ui?.launchInstantMultiplayerLobby();
       }
     });
   });

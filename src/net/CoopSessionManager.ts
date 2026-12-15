@@ -109,7 +109,7 @@ export function generateRoomCode(): string {
 type PacketPayload =
   | { kind: 'join_req'; player: CoopPlayerState }
   | { kind: 'join_ack'; accepted: true; snapshot: FullRoomSnapshot }
-  | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' }
+  | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' | 'ROOM_CLOSED' | 'TRANSPORT_UNAVAILABLE' }
   | { kind: 'profile_update'; id: string; name: string; suitColor: SuitColorId }
   | { kind: 'ready_toggle'; id: string; ready: boolean }
   | { kind: 'roster_sync'; rosterVersion: number; players: CoopPlayerState[]; hostId: string; inLobby: boolean }
@@ -294,6 +294,22 @@ export class CoopSessionManager {
     return { levelId: this.levelId, levelSeed: this.levelSeed, playMode: this.playMode };
   }
 
+  private recentlyClosedRooms = new Map<string, number>();
+
+  canStartGame(): { ok: boolean; reason?: string } {
+    if (!this.active || !this.transport) {
+      return { ok: false, reason: 'NO_ACTIVE_SESSION' };
+    }
+    if (!this.isHost()) {
+      return { ok: false, reason: 'NOT_HOST' };
+    }
+    const connected = this.getConnectedPlayers();
+    if (connected.length < 1 || connected.length > MAX_COOP_PLAYERS) {
+      return { ok: false, reason: 'INVALID_PLAYER_COUNT' };
+    }
+    return { ok: true };
+  }
+
   /** Creates a new Co-op room hosted by this peer (slot 0, max 4 players). */
   createRoom(
     name: string,
@@ -304,6 +320,7 @@ export class CoopSessionManager {
   ): string {
     const code = (roomCodeOverride || generateRoomCode()).toUpperCase();
     this.resetInternalState();
+    this.recentlyClosedRooms.delete(code);
     this.roomCode = code;
     this.hostId = this.localId;
     this.active = true;
@@ -317,6 +334,7 @@ export class CoopSessionManager {
     const hostPlayer = this.makeBlankPlayer(this.localId, name, suitColor, 0, true);
     this.players.set(this.localId, hostPlayer);
     this.lastSeenPeerMs.set(this.localId, Date.now());
+    this.transport?.setActiveRoom?.(code, this.localId);
     this.ensureKeepaliveTimer();
     this.callbacks.onRosterChanged?.();
     return code;
@@ -327,11 +345,11 @@ export class CoopSessionManager {
     rawCode: string,
     name: string,
     suitColor: SuitColorId,
-    timeoutMs = 2600,
+    timeoutMs = 6500,
   ): Promise<{ ok: boolean; reason?: string }> {
     const code = normalizePartyCode(rawCode);
     if (!this.transport) {
-      return Promise.resolve({ ok: false, reason: 'BAD_ROOM' });
+      return Promise.resolve({ ok: false, reason: 'TRANSPORT_UNAVAILABLE' });
     }
     if (!isValidPartyCode(code)) {
       return Promise.resolve({ ok: false, reason: 'INVALID_CODE' });
@@ -342,6 +360,7 @@ export class CoopSessionManager {
     this.inLobby = true;
     this.lastHostHeartbeatMs = Date.now();
     this.lastClientPingMs = Date.now();
+    this.transport.setActiveRoom?.(code, this.localId);
     this.ensureKeepaliveTimer();
 
     const reqPlayer = this.makeBlankPlayer(this.localId, name, suitColor, -1, false);
@@ -358,11 +377,21 @@ export class CoopSessionManager {
       }, timeoutMs);
 
       this.send({ kind: 'join_req', player: reqPlayer }, 'reliable');
+      for (const delay of [350, 1000, 2200, 4000]) {
+        if (delay >= timeoutMs) break;
+        setTimeout(() => {
+          if (this.pendingJoinResolve === resolve && this.active && this.roomCode === code) {
+            this.send({ kind: 'join_req', player: reqPlayer }, 'reliable');
+          }
+        }, delay);
+      }
     });
   }
 
   /** Leaves current session gracefully and triggers deterministic host migration if host left. */
   leaveRoom(notifyPeers = true): void {
+    const prevCode = this.roomCode;
+    const wasSoloHost = this.isHost() && this.getConnectedPlayers().length <= 1;
     if (this.joinWaitTimer) {
       clearTimeout(this.joinWaitTimer);
       this.joinWaitTimer = null;
@@ -370,6 +399,9 @@ export class CoopSessionManager {
     this.pendingJoinResolve = null;
     if (notifyPeers && this.active && this.transport) {
       this.send({ kind: 'peer_leave', reason: 'graceful' }, 'reliable');
+    }
+    if (wasSoloHost && prevCode) {
+      this.recentlyClosedRooms.set(prevCode, Date.now());
     }
     this.resetInternalState();
     this.callbacks.onRosterChanged?.();
@@ -721,8 +753,10 @@ export class CoopSessionManager {
     this.sendHeartbeatTick(nowMs);
 
     // 1. Check for stale/disconnected peers + deterministic Host Migration!
-    const hostTimeoutMs = this.inLobby ? 14000 : 7500;
-    const clientTimeoutMs = this.inLobby ? 18000 : 11000;
+    // Generous lobby tolerances prevent false timeouts when background browser tabs throttle timers;
+    // real disconnects still drop immediately via WebSocket close / graceful peer_leave packets.
+    const hostTimeoutMs = this.inLobby ? 65000 : 12000;
+    const clientTimeoutMs = this.inLobby ? 80000 : 16000;
     if (!this.isHost()) {
       if (this.pendingJoinResolve === null && nowMs - this.lastHostHeartbeatMs > hostTimeoutMs && this.getConnectedPlayers().length > 1) {
         const oldHost = this.players.get(this.hostId);
@@ -924,12 +958,28 @@ export class CoopSessionManager {
   }
 
   private handleEnvelope(env: CoopPacketEnvelope): void {
-    if (!this.active || env.roomCode !== this.roomCode || env.senderId === this.localId) return;
+    if (env.senderId === this.localId) return;
     if (env.targetId && env.targetId !== this.localId) return;
+    const rawPayload = env.payload as PacketPayload;
+    if (!rawPayload || typeof rawPayload !== 'object' || !('kind' in rawPayload)) return;
+
+    if (!this.active && rawPayload.kind === 'join_req' && this.transport) {
+      const closedAt = this.recentlyClosedRooms.get(env.roomCode);
+      if (closedAt && Date.now() - closedAt < 60_000) {
+        this.transport.send({
+          roomCode: env.roomCode,
+          senderId: this.localId,
+          targetId: env.senderId,
+          channel: 'reliable',
+          payload: { kind: 'join_reject', reason: 'ROOM_CLOSED' },
+        });
+      }
+      return;
+    }
+    if (!this.active || env.roomCode !== this.roomCode) return;
 
     this.lastSeenPeerMs.set(env.senderId, Date.now());
-    const p = env.payload as PacketPayload;
-    if (!p || typeof p !== 'object' || !('kind' in p)) return;
+    const p = rawPayload;
 
     switch (p.kind) {
       case 'join_req': {
@@ -937,9 +987,11 @@ export class CoopSessionManager {
         const existing = this.players.get(p.player.id);
         if (existing) {
           // Graceful reconnect reclaiming slot & current session state
+          const wasConnected = existing.connected;
           existing.connected = true;
           existing.name = p.player.name;
           existing.suitColor = p.player.suitColor;
+          this.lastSeenPeerMs.set(existing.id, Date.now());
           this.rosterVersion += 1;
           this.send(
             { kind: 'join_ack', accepted: true, snapshot: this.makeFullSnapshot() },
@@ -948,6 +1000,9 @@ export class CoopSessionManager {
           );
           this.broadcastRoster();
           this.callbacks.onRosterChanged?.();
+          if (!wasConnected) {
+            this.callbacks.onStatusMessage?.(`${existing.name} reconnected`);
+          }
           return;
         }
 
@@ -957,12 +1012,22 @@ export class CoopSessionManager {
           return;
         }
 
-        const usedSlots = new Set(Array.from(this.players.values()).map((x) => x.slotIndex));
+        const usedSlots = new Set<number>();
+        for (const x of this.players.values()) {
+          if (x.connected && x.slotIndex >= 0) usedSlots.add(x.slotIndex);
+        }
         let slot = 0;
         while (usedSlots.has(slot) && slot < MAX_COOP_PLAYERS) slot++;
         if (slot >= MAX_COOP_PLAYERS) {
           this.send({ kind: 'join_reject', reason: 'ROOM_FULL' }, 'reliable', p.player.id);
           return;
+        }
+        // Evict stale disconnected placeholder previously holding this recycled slot
+        for (const [oldId, oldPlayer] of this.players.entries()) {
+          if (!oldPlayer.connected && oldPlayer.slotIndex === slot) {
+            this.players.delete(oldId);
+            this.remotes.delete(oldId);
+          }
         }
 
         const joined: CoopPlayerState = {
@@ -972,6 +1037,7 @@ export class CoopSessionManager {
           connected: true,
         };
         this.players.set(joined.id, joined);
+        this.lastSeenPeerMs.set(joined.id, Date.now());
         this.ensureRemoteRecord(joined);
         this.rosterVersion += 1;
 
@@ -1040,24 +1106,45 @@ export class CoopSessionManager {
       }
 
       case 'roster_sync': {
+        if (this.isHost() && p.hostId !== this.localId) {
+          // Deterministic tie-breaker: higher rosterVersion wins, or lexicographically smaller hostId on equal version
+          const incomingWins =
+            p.rosterVersion > this.rosterVersion ||
+            (p.rosterVersion === this.rosterVersion && p.hostId.localeCompare(this.localId) < 0);
+          if (!incomingWins) break;
+        }
         if (p.rosterVersion < this.lastAppliedRosterVersion) break;
         this.lastAppliedRosterVersion = p.rosterVersion;
         this.rosterVersion = Math.max(this.rosterVersion, p.rosterVersion);
         this.hostId = p.hostId;
         this.inLobby = p.inLobby;
         this.lastHostHeartbeatMs = Date.now();
+        const myPrev = this.players.get(this.localId);
         const incomingIds = new Set(p.players.map((x) => x.id));
         for (const existingId of Array.from(this.players.keys())) {
-          if (!incomingIds.has(existingId)) {
+          if (existingId !== this.localId && !incomingIds.has(existingId)) {
             this.players.delete(existingId);
             this.remotes.delete(existingId);
           }
         }
+        let remoteMarkedMeDisconnected = false;
         for (const ps of p.players) {
-          this.players.set(ps.id, ps);
-          if (ps.id !== this.localId) {
+          if (ps.id === this.localId) {
+            if (!ps.connected) remoteMarkedMeDisconnected = true;
+            this.players.set(ps.id, { ...ps, connected: true });
+          } else {
+            this.players.set(ps.id, ps);
             this.ensureRemoteRecord(ps);
           }
+        }
+        if (!incomingIds.has(this.localId) && myPrev) {
+          myPrev.connected = true;
+          this.players.set(this.localId, myPrev);
+          remoteMarkedMeDisconnected = true;
+        }
+        if (remoteMarkedMeDisconnected && !this.isHost()) {
+          const me = this.players.get(this.localId);
+          if (me) this.send({ kind: 'join_req', player: me }, 'reliable');
         }
         this.callbacks.onRosterChanged?.();
         break;
@@ -1431,6 +1518,7 @@ export class CoopSessionManager {
 
   private resetInternalState(): void {
     this.clearKeepaliveTimer();
+    this.transport?.setActiveRoom?.('', this.localId);
     this.active = false;
     this.inLobby = false;
     this.roomCode = '';

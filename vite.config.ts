@@ -1,7 +1,25 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+import { attachCoopRelayToHttpServer } from './server/coop-relay.mjs';
+
+function backroomsCoopRelayPlugin(): Plugin {
+  return {
+    name: 'backrooms-coop-relay',
+    configureServer(server) {
+      if (server.httpServer) {
+        attachCoopRelayToHttpServer(server.httpServer, '/coop-ws');
+      }
+    },
+    configurePreviewServer(server) {
+      if (server.httpServer) {
+        attachCoopRelayToHttpServer(server.httpServer, '/coop-ws');
+      }
+    },
+  };
+}
 
 export default defineConfig({
   base: './',
+  plugins: [backroomsCoopRelayPlugin()],
   build: {
     outDir: 'dist',
     assetsInlineLimit: 0,

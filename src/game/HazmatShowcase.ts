@@ -33,6 +33,8 @@ export class HazmatShowcaseController {
 
   private rafId = 0;
   private lastTickMs = 0;
+  private lastSoftRenderMs = 0;
+  private isSoftwareGpu = false;
   private yawRad = 0;
   // ~0.44 rad/s => one calm, seamless 360° cinematic turn every ~14.3 seconds
   private readonly rotationSpeedRad = 0.44;
@@ -80,6 +82,15 @@ export class HazmatShowcaseController {
       return;
     }
 
+    try {
+      const gl = renderer.getContext();
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const rName = String(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+      this.isSoftwareGpu = /SwiftShader|llvmpipe|Softpipe/i.test(rName);
+    } catch {
+      this.isSoftwareGpu = false;
+    }
+
     const canvas = renderer.domElement;
     canvas.id = 'hazmat-showcase-canvas';
     canvas.tabIndex = -1;
@@ -93,17 +104,19 @@ export class HazmatShowcaseController {
 
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = !this.isSoftwareGpu;
     renderer.shadowMap.type = THREE.PCFShadowMap;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0c0b08);
     scene.fog = new THREE.FogExp2(0x0c0b08, 0.045);
-    try {
-      scene.environment = getIndoorEnvironmentMap();
-      scene.environmentIntensity = 0.78;
-    } catch {
-      // safe in test runtimes
+    if (!this.isSoftwareGpu) {
+      try {
+        scene.environment = getIndoorEnvironmentMap();
+        scene.environmentIntensity = 0.78;
+      } catch {
+        // safe in test runtimes
+      }
     }
 
     // Fixed front camera framing full character height (0.00m .. ~1.81m) with clean top/bottom margins
@@ -112,12 +125,12 @@ export class HazmatShowcaseController {
     camera.lookAt(0, 0.91, 0);
 
     // 4-point inspection lighting illuminating front, sides, visor curve, and rear PAPR pack clearly
-    const hemi = new THREE.HemisphereLight(0xf6eed8, 0x262930, 0.96);
+    const hemi = new THREE.HemisphereLight(0xf6eed8, 0x262930, this.isSoftwareGpu ? 1.25 : 0.96);
     scene.add(hemi);
 
     const keyFront = new THREE.DirectionalLight(0xfff1d6, 1.44);
     keyFront.position.set(2.2, 3.1, 3.2);
-    keyFront.castShadow = true;
+    keyFront.castShadow = !this.isSoftwareGpu;
     keyFront.shadow.mapSize.set(1024, 1024);
     keyFront.shadow.camera.near = 0.5;
     keyFront.shadow.camera.far = 12;
@@ -222,7 +235,7 @@ export class HazmatShowcaseController {
     if (!this.renderer || !this.camera || !this.container) return;
     const w = Math.max(180, Math.round(this.container.clientWidth || 260));
     const h = Math.max(220, Math.round(this.container.clientHeight || 280));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = this.isSoftwareGpu ? 0.7 : Math.min(window.devicePixelRatio || 1, 2);
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
@@ -240,7 +253,11 @@ export class HazmatShowcaseController {
         this.rafId = 0;
         return;
       }
-      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTickMs) / 1000));
+      if (this.isSoftwareGpu && now - this.lastSoftRenderMs < 140) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+      const dt = Math.min(0.14, Math.max(0.001, (now - this.lastTickMs) / 1000));
       this.lastTickMs = now;
 
       if (this.rig) {
@@ -252,7 +269,15 @@ export class HazmatShowcaseController {
         }
       }
 
+      const rStart = performance.now();
       this.renderFrame();
+      const rMs = performance.now() - rStart;
+      if (!this.isSoftwareGpu && rMs > 45) {
+        this.isSoftwareGpu = true;
+        this.renderer.shadowMap.enabled = false;
+        this.updateSize();
+      }
+      this.lastSoftRenderMs = performance.now();
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);

@@ -36,6 +36,7 @@ type ActiveOverlay =
   | 'title'
   | 'resume'
   | 'play'
+  | 'connecting_party'
   | 'join_party'
   | 'coop'
   | 'hud'
@@ -63,6 +64,11 @@ export class GameUI {
   private joinCodeDraft = '';
   private joinErrorMsg = '';
   private joinPending = false;
+  private joinAttemptSeq = 0;
+  private coopLobbyError = '';
+  private inviteFeedbackMsg = '';
+  private inviteFeedbackTimer = 0;
+  private instantLaunched = false;
   private touchEnabled = crazyGames.isMobileOrTablet();
 
   private pendingSaveHostSlot: SaveSlotRecord | null = null;
@@ -1468,47 +1474,170 @@ export class GameUI {
 
   refreshCoopState(): void {
     const coop = this.engine.getCoopState();
-    if (coop.active && !coop.inLobby && (this.overlay === 'coop' || this.overlay === 'transition')) {
+    if (coop.active && !coop.inLobby && (this.overlay === 'coop' || this.overlay === 'transition' || this.overlay === 'connecting_party')) {
       this.setOverlayMode('hud');
       return;
     }
     if (this.overlay === 'coop') {
+      const focusedId = document.activeElement instanceof HTMLElement ? document.activeElement.id : '';
+      if (focusedId === 'coop-name-inp' || focusedId === 'rtc-token-box' || focusedId === 'coop-invite-url-inp') {
+        return;
+      }
       this.showCoopLobby();
     }
   }
 
   private formatJoinFailure(reason: string | undefined, code: string): string {
     if (reason === 'INVALID_CODE') {
-      return 'Invalid Party Code — enter a 4 to 8 character alphanumeric code (or paste an invite link).';
+      return 'Invalid Party Code or Invite Link — expected a 4 to 8 character room code.';
     }
     if (reason === 'ROOM_FULL') {
-      return `Party "${code}" is FULL (maximum 4 players reached).`;
+      return `Private lobby "${code}" is FULL (maximum 4/4 players reached).`;
     }
-    if (reason === 'BAD_ROOM') {
-      return 'Multiplayer transport unavailable in this browser context.';
+    if (reason === 'ROOM_CLOSED') {
+      return `Private lobby "${code}" has closed or ended.`;
     }
-    return `Party "${code}" was not found or has closed. Ask the Host to keep YOUR PARTY open (same browser tab/window or linked via WebRTC P2P below).`;
+    if (reason === 'TRANSPORT_UNAVAILABLE' || reason === 'BAD_ROOM') {
+      return 'Multiplayer network transport is unavailable or offline in this browser.';
+    }
+    return `Unable to reach private lobby "${code}" — it may have expired, closed, or the Host is offline.`;
+  }
+
+  /**
+   * Direct CrazyGames Instant Multiplayer entry (`SDK.game.isInstantMultiplayer === true`):
+   * Places the user directly into a live, immediately joinable private lobby with default settings.
+   */
+  launchInstantMultiplayerLobby(): void {
+    const current = this.engine.getCoopState();
+    if (current.active && current.inLobby) {
+      this.showCoopLobby();
+      return;
+    }
+    if (current.active) {
+      this.engine.leaveCoopRoom();
+    }
+    this.instantLaunched = true;
+    this.returnToAfterModal = 'title';
+    this.pendingSaveHostSlot = null;
+    this.coopLobbyError = '';
+    this.selectedCoopStartLevel = 0;
+
+    const myName = crazyGames.getUsername()?.slice(0, 18) || this.save.playerName || 'Operative';
+    const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
+    const code = this.engine.createCoopRoom(myName, myColor, 0);
+    this.showNotification(`Instant Multiplayer ready — Private Lobby ${code} open (1/4)`);
+    this.showCoopLobby();
+  }
+
+  /**
+   * Triggered by CrazyGames `addJoinRoomListener` when a player already in-game
+   * accepts a friend invitation or clicks Join on a CrazyGames friend.
+   */
+  handlePlatformJoinRoom(inviteParams: Record<string, string>): void {
+    const raw =
+      inviteParams?.room ||
+      inviteParams?.roomId ||
+      inviteParams?.roomName ||
+      '';
+    const clean = normalizePartyCode(raw);
+    if (!clean || !isValidPartyCode(clean)) {
+      this.joinErrorMsg = this.formatJoinFailure('INVALID_CODE', raw);
+      this.returnToAfterModal = 'play';
+      this.showJoinPartyModal();
+      return;
+    }
+    void this.handleInviteLaunch(clean);
+  }
+
+  private showJoiningScreen(roomCode: string, seq: number): void {
+    this.setOverlayMode('connecting_party');
+    this.engine.loadLevelPreview(0);
+    crazyGames.hideInviteButton();
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:560px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">M.E.G. SQUAD UPLINK // INVITATION LINK</div>
+              <h2 class="menu-title">CONNECTING TO LOBBY</h2>
+            </div>
+          </div>
+
+          <div class="coop-card" style="gap:14px;">
+            <div class="lobby-status-strip">
+              <span><span class="net-dot"></span>SIGNALING INVITE CHANNEL</span>
+              <span style="color:var(--accent-amber);">PARTY ${this.escapeHtml(roomCode)}</span>
+            </div>
+            <div style="font-family:var(--font-mono);font-size:12px;line-height:1.6;color:#d6ceba;">
+              Establishing connection to private Backrooms lobby <strong>${this.escapeHtml(roomCode)}</strong> and synchronizing host session state...
+            </div>
+            <button class="btn btn-sm" id="btn-joining-cancel" type="button">CANCEL & RETURN TO MULTIPLAYER</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-joining-cancel')?.addEventListener('click', () => {
+      if (this.joinAttemptSeq === seq) {
+        this.joinAttemptSeq += 1;
+        this.joinPending = false;
+        this.engine.leaveCoopRoom();
+        this.joinErrorMsg = 'Connection cancelled.';
+        this.returnToAfterModal = 'play';
+        this.showJoinPartyModal();
+      }
+    });
   }
 
   async handleInviteLaunch(roomCode: string): Promise<void> {
     const clean = normalizePartyCode(roomCode);
     this.joinCodeDraft = clean || roomCode.trim().toUpperCase();
+    if (!isValidPartyCode(clean)) {
+      this.joinErrorMsg = this.formatJoinFailure('INVALID_CODE', roomCode);
+      this.returnToAfterModal = 'play';
+      this.showJoinPartyModal();
+      return;
+    }
+
+    const current = this.engine.getCoopState();
+    if (current.active && current.roomCode === clean) {
+      this.joinErrorMsg = '';
+      this.showNotification(`Already connected to Party ${clean}`);
+      if (!current.inLobby) this.setOverlayMode('hud');
+      else this.showCoopLobby();
+      return;
+    }
+    if (current.active) {
+      this.engine.leaveCoopRoom();
+    }
+
+    const seq = ++this.joinAttemptSeq;
+    this.joinPending = true;
+    this.joinErrorMsg = '';
+    this.returnToAfterModal = 'play';
+    this.showJoiningScreen(clean, seq);
+
+    const playerName = crazyGames.getUsername()?.slice(0, 18) || this.save.playerName || 'Operative';
     const res = await this.engine.joinCoopRoom(
-      this.joinCodeDraft,
-      this.save.playerName ?? 'Operative',
+      clean,
+      playerName,
       this.save.suitColor ?? 'blue',
     );
+    if (seq !== this.joinAttemptSeq) return;
+    this.joinPending = false;
+
     if (res.ok) {
       this.joinErrorMsg = '';
-      this.showNotification(`Joined party ${this.joinCodeDraft}`);
+      this.coopLobbyError = '';
+      this.showNotification(`Joined private lobby ${clean}`);
       if (!this.engine.getCoopState().inLobby) {
         this.setOverlayMode('hud');
       } else {
         this.showCoopLobby();
       }
     } else {
-      this.joinErrorMsg = this.formatJoinFailure(res.reason, this.joinCodeDraft);
-      this.returnToAfterModal = 'title';
+      this.joinErrorMsg = this.formatJoinFailure(res.reason, clean);
       this.showJoinPartyModal();
     }
   }
@@ -1693,6 +1822,73 @@ export class GameUI {
     });
   }
 
+  private async shareOrCopyInviteLink(roomCode: string): Promise<string> {
+    const url = crazyGames.createInviteUrl(roomCode);
+    crazyGames.showInviteButton(roomCode);
+
+    // Attempt synchronous selectable copy immediately so headless/sandboxed frames never block feedback
+    let copiedSync = false;
+    const inp = this.modalHost.querySelector('#coop-invite-url-inp') as HTMLInputElement | null;
+    if (inp) {
+      try {
+        inp.focus();
+        inp.select();
+        copiedSync = document.execCommand?.('copy') ?? false;
+      } catch {
+        copiedSync = false;
+      }
+    }
+
+    const showFeedback = (msg: string) => {
+      this.inviteFeedbackMsg = msg;
+      window.clearTimeout(this.inviteFeedbackTimer);
+      this.inviteFeedbackTimer = window.setTimeout(() => {
+        this.inviteFeedbackMsg = '';
+        if (this.overlay === 'coop') {
+          const fb = this.modalHost.querySelector('#coop-invite-feedback');
+          fb?.classList.add('hidden');
+        }
+      }, 4500);
+      const fb = this.modalHost.querySelector('#coop-invite-feedback');
+      if (fb) {
+        fb.textContent = msg;
+        fb.classList.remove('hidden');
+      }
+    };
+
+    showFeedback(
+      copiedSync
+        ? `INVITE LINK READY & COPIED FOR PARTY ${roomCode}`
+        : `INVITE LINK READY FOR PARTY ${roomCode}`,
+    );
+    this.showNotification(`Invite link ready for Party ${roomCode}`);
+
+    const withTimeout = <T,>(p: Promise<T>, ms = 350): Promise<T | null> =>
+      Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]).catch(() => null);
+
+    const navShare = (navigator as { share?: (d: { title: string; text: string; url: string }) => Promise<void> }).share;
+    let sharedOrAsyncCopied = copiedSync;
+    if (typeof navShare === 'function') {
+      const shared = await withTimeout(
+        navShare({
+          title: 'Backrooms: Archive 30 — Join My Private Lobby',
+          text: `Enter Party Code ${roomCode} to explore the Backrooms together.`,
+          url,
+        }).then(() => true),
+        600,
+      );
+      if (shared) sharedOrAsyncCopied = true;
+    }
+    if (!sharedOrAsyncCopied && navigator.clipboard?.writeText) {
+      const ok = await withTimeout(navigator.clipboard.writeText(url).then(() => true), 350);
+      if (ok) sharedOrAsyncCopied = true;
+    }
+    if (sharedOrAsyncCopied && this.overlay === 'coop') {
+      showFeedback(`INVITE LINK READY & COPIED FOR PARTY ${roomCode}`);
+    }
+    return url;
+  }
+
   showCoopLobby(): void {
     this.setOverlayMode('coop');
     const coop = this.engine.getCoopState();
@@ -1703,8 +1899,11 @@ export class GameUI {
     const localPlayer = coop.players.find((p) => p.id === coop.localId);
     const connectedList = coop.players.filter((p) => p.connected);
     const readyCount = connectedList.filter((p) => p.isHost || Boolean(p.ready)).length;
+    const isFull = connectedList.length >= 4;
+    const net = coop.networkStatus;
+    const inviteUrl = coop.active && coop.roomCode ? crazyGames.createInviteUrl(coop.roomCode) : '';
 
-    if (coop.active && coop.roomCode) {
+    if (coop.active && coop.roomCode && !isFull) {
       crazyGames.showInviteButton(coop.roomCode);
     } else {
       crazyGames.hideInviteButton();
@@ -1734,7 +1933,7 @@ export class GameUI {
       return `<div class="coop-slot">
         <span style="display:flex;align-items:center;gap:8px;min-width:0;">
           <span class="suit-dot" style="background:${spec.cssHex};"></span>
-          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${member.name}${isMe ? ' (YOU)' : ''}</strong>
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(member.name)}${isMe ? ' (YOU)' : ''}</strong>
           <span style="opacity:0.62;font-size:10px;">${roleTag}</span>
         </span>
         <span class="ready-pill ${isMemberReady ? 'is-ready' : 'not-ready'}">${
@@ -1747,14 +1946,19 @@ export class GameUI {
     this.save.difficulty = 'survival';
     const resumedSlot = this.pendingSaveHostSlot;
     const resumedDef = resumedSlot ? getLevelDefinition(Math.max(0, Math.min(30, resumedSlot.saveData.currentLevel))) : null;
+    const lobbyStatusText = coop.active
+      ? isFull
+        ? `PRIVATE LOBBY FULL (${connectedList.length}/4)`
+        : `PRIVATE LOBBY OPEN (${connectedList.length}/4)`
+      : 'NO ACTIVE LOBBY';
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
-        <div class="menu-shell" style="max-width:880px;">
+        <div class="menu-shell" style="max-width:900px;">
           <div class="menu-header-bar">
             <div>
-              <div class="menu-kicker">M.E.G. SQUAD DEPLOYMENT // MAX 4 PLAYERS</div>
-              <h2 class="menu-title">${coop.active ? 'YOUR PARTY' : 'MULTIPLAYER PARTY'}</h2>
+              <div class="menu-kicker">${this.instantLaunched ? 'CRAZYGAMES INSTANT MULTIPLAYER // PRIVATE LOBBY' : 'M.E.G. SQUAD DEPLOYMENT // MAX 4 PLAYERS'}</div>
+              <h2 class="menu-title">${coop.active ? 'PRIVATE PARTY LOBBY' : 'MULTIPLAYER PARTY'}</h2>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <button class="btn btn-sm" id="btn-coop-settings" type="button">SETTINGS</button>
@@ -1778,7 +1982,7 @@ export class GameUI {
             <div class="coop-card">
               <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">OPERATIVE PROFILE & HAZMAT PPE</div>
               <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;" for="coop-name-inp">CALLSIGN</label>
-              <input class="coop-input" id="coop-name-inp" type="text" maxlength="18" value="${myName}" />
+              <input class="coop-input" id="coop-name-inp" type="text" maxlength="18" value="${this.escapeHtml(myName)}" />
 
               <div class="hazmat-showcase-wrap">
                 <div class="hazmat-showcase-stage" id="hazmat-showcase-stage" aria-label="Automatic 360-Degree 3D Hazmat Suit Showcase"></div>
@@ -1803,6 +2007,11 @@ export class GameUI {
             </div>
 
             <div class="coop-card">
+              <div class="lobby-status-strip">
+                <span id="coop-lobby-status">${lobbyStatusText}</span>
+                <span style="color:${net.wsConnected ? '#6ee7b7' : '#e5c678'};"><span class="net-dot ${net.wsConnected ? 'online' : 'fallback'}"></span>${net.label}</span>
+              </div>
+
               <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">
                 PARTY ROSTER (${connectedList.length}/4 OPERATIVES · ${readyCount}/${connectedList.length} READY)
               </div>
@@ -1819,10 +2028,15 @@ export class GameUI {
                         <button class="btn btn-sm btn-primary" id="btn-coop-copy" type="button">INVITE FRIENDS</button>
                         <button class="btn btn-sm btn-danger" id="btn-coop-leave" type="button">LEAVE PARTY</button>
                       </div>
-                    </div>`
+                    </div>
+                    <div class="invite-link-row">
+                      <input class="coop-input invite-link-inp" id="coop-invite-url-inp" type="text" readonly value="${this.escapeHtml(inviteUrl)}" aria-label="Invitation Link" />
+                      <button class="btn btn-sm" id="btn-coop-copy-link-inline" type="button">COPY LINK</button>
+                    </div>
+                    <div class="party-success-box ${this.inviteFeedbackMsg ? '' : 'hidden'}" id="coop-invite-feedback">${this.escapeHtml(this.inviteFeedbackMsg)}</div>`
                   : `<div style="display:flex;flex-direction:column;gap:8px;">
                       <button class="btn btn-primary" id="btn-coop-create" type="button">
-                        <span>CREATE PARTY (1–4 PLAYERS)</span>
+                        <span>CREATE PRIVATE LOBBY (1–4 PLAYERS)</span>
                         <span class="btn-tag">HOST</span>
                       </button>
                       <button class="btn" id="btn-coop-open-join" type="button">
@@ -1830,6 +2044,12 @@ export class GameUI {
                         <span class="btn-tag">ENTER CODE</span>
                       </button>
                     </div>`
+              }
+
+              ${
+                this.coopLobbyError
+                  ? `<div class="party-error-box" id="coop-err-banner">${this.escapeHtml(this.coopLobbyError)}</div>`
+                  : '<div class="party-error-box hidden" id="coop-err-banner"></div>'
               }
 
               <div class="coop-roster">
@@ -1872,10 +2092,10 @@ export class GameUI {
               }
 
               <details style="font-family:var(--font-mono);font-size:10px;opacity:0.82;margin-top:4px;">
-                <summary style="cursor:pointer;">Connection Guide & Cross-Device WebRTC P2P Relay</summary>
+                <summary style="cursor:pointer;">Connection Guide & Manual WebRTC P2P Fallback</summary>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
                   <div style="opacity:0.8;line-height:1.45;">
-                    Same-browser tabs & invite links sync automatically. Cross-device remote play uses manual P2P WebRTC Offer/Answer tokens (no external matchmaking server):
+                    Invite links sync automatically when online WebSocket relay is active or across tabs on the same browser. If no relay is reachable, link two devices directly with WebRTC P2P tokens:
                   </div>
                   <div style="display:flex;flex-wrap:wrap;gap:6px;">
                     <button class="btn btn-sm" id="btn-rtc-offer" type="button">1. CREATE OFFER</button>
@@ -1930,6 +2150,8 @@ export class GameUI {
 
     this.modalHost.querySelector('#btn-coop-create')?.addEventListener('click', () => {
       this.pendingSaveHostSlot = null;
+      this.coopLobbyError = '';
+      this.inviteFeedbackMsg = '';
       this.engine.createCoopRoom(nameInp?.value ?? myName, this.save.suitColor ?? 'yellow', this.selectedCoopStartLevel);
       this.showCoopLobby();
     });
@@ -1943,31 +2165,50 @@ export class GameUI {
       if (navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(coop.roomCode);
       }
+      this.inviteFeedbackMsg = `PARTY CODE COPIED: ${coop.roomCode}`;
+      const fb = this.modalHost.querySelector('#coop-invite-feedback');
+      if (fb) {
+        fb.textContent = this.inviteFeedbackMsg;
+        fb.classList.remove('hidden');
+      }
       this.showNotification(`Party Code copied: ${coop.roomCode}`);
     });
 
     this.modalHost.querySelector('#btn-coop-copy')?.addEventListener('click', () => {
+      void this.shareOrCopyInviteLink(coop.roomCode);
+    });
+
+    this.modalHost.querySelector('#btn-coop-copy-link-inline')?.addEventListener('click', () => {
       const url = crazyGames.createInviteUrl(coop.roomCode);
-      crazyGames.showInviteButton(coop.roomCode);
-      const navShare = (navigator as { share?: (d: { title: string; text: string; url: string }) => Promise<void> }).share;
-      if (typeof navShare === 'function') {
-        void navShare({
-          title: 'Join my Backrooms Party',
-          text: `Enter Party Code ${coop.roomCode} to explore together.`,
-          url,
-        }).catch(() => {
-          if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(url);
-        });
-      } else if (navigator.clipboard?.writeText) {
+      let ok = false;
+      if (navigator.clipboard?.writeText) {
         void navigator.clipboard.writeText(url);
+        ok = true;
+      }
+      const inp = this.modalHost.querySelector('#coop-invite-url-inp') as HTMLInputElement | null;
+      if (inp) {
+        inp.focus();
+        inp.select();
+        if (!ok) {
+          try { ok = document.execCommand?.('copy') ?? false; } catch { /* ignore */ }
+        }
+      }
+      this.inviteFeedbackMsg = `INVITE LINK COPIED ✓ (${coop.roomCode})`;
+      const fb = this.modalHost.querySelector('#coop-invite-feedback');
+      if (fb) {
+        fb.textContent = this.inviteFeedbackMsg;
+        fb.classList.remove('hidden');
       }
       this.showNotification(`Invite link copied for Party ${coop.roomCode}`);
     });
 
     this.modalHost.querySelector('#btn-coop-leave')?.addEventListener('click', () => {
       this.pendingSaveHostSlot = null;
+      this.coopLobbyError = '';
+      this.inviteFeedbackMsg = '';
+      this.instantLaunched = false;
       this.engine.leaveCoopRoom();
-      this.showNotification('Left party.');
+      this.showNotification('Left private lobby.');
       if (this.returnToAfterModal === 'play') this.showPlayScreen();
       else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
       else this.showTitle();
@@ -1991,6 +2232,16 @@ export class GameUI {
 
     this.modalHost.querySelector('#btn-coop-deploy')?.addEventListener('click', () => {
       if (this.engine.getCoopState().startInProgress) return;
+      const check = this.engine.validateCoopStart();
+      if (!check.ok) {
+        this.coopLobbyError =
+          check.reason === 'NOT_HOST'
+            ? 'Only the Lobby Host can launch the session.'
+            : 'Lobby session is invalid or disconnected. Create or rejoin a lobby first.';
+        this.showCoopLobby();
+        return;
+      }
+      this.coopLobbyError = '';
       const mode = 'story';
       const activeCoop = this.engine.getCoopState();
       const memberNames = activeCoop.players.filter((p) => p.connected).map((p) => p.name);
@@ -2072,6 +2323,7 @@ export class GameUI {
 
     this.modalHost.querySelector('#btn-coop-back')?.addEventListener('click', () => {
       this.pendingSaveHostSlot = null;
+      this.coopLobbyError = '';
       if (this.returnToAfterModal === 'play') this.showPlayScreen();
       else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
       else this.showTitle();
@@ -2741,7 +2993,7 @@ export class GameUI {
             coop.active
               ? `<div class="pause-coop-pill">
                   <span class="rec-dot"></span>
-                  <span>CO-OP LIVE (${coop.players.filter((p) => p.connected).length}/4) — WORLD SYNC ACTIVE</span>
+                  <span>CO-OP LIVE (${coop.players.filter((p) => p.connected).length}/4) — PARTY ${coop.roomCode}</span>
                 </div>`
               : ''
           }
@@ -2750,6 +3002,14 @@ export class GameUI {
               <span>${t.resumeBtn}</span>
               <span class="btn-tag">PLAY ►</span>
             </button>
+            ${
+              coop.active && coop.players.filter((p) => p.connected).length < 4
+                ? `<button class="btn" id="btn-pause-invite" type="button">
+                    <span>INVITE FRIENDS</span>
+                    <span class="btn-tag">${coop.roomCode}</span>
+                  </button>`
+                : ''
+            }
             <button class="btn" id="btn-pause-settings" type="button">
               <span>SETTINGS</span>
               <span class="btn-tag">${t.configTag}</span>
@@ -2771,6 +3031,9 @@ export class GameUI {
     this.modalHost.querySelector('#btn-resume')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
       this.engine.setMode('playing');
+    });
+    this.modalHost.querySelector('#btn-pause-invite')?.addEventListener('click', () => {
+      void this.shareOrCopyInviteLink(coop.roomCode);
     });
     this.modalHost.querySelector('#btn-restart-lvl')?.addEventListener('click', () => {
       this.setOverlayMode('hud');

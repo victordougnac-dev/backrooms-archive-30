@@ -43,10 +43,19 @@ import {
 } from './HazmatAvatar.ts';
 import {
   CoopSessionManager,
+  MAX_COOP_PLAYERS,
   computePlayerAnimSeed,
   type RadioPingKind,
 } from '../net/CoopSessionManager.ts';
-import { BroadcastCoopTransport, CompositeCoopTransport, WebRTCPeerBridge } from '../net/CoopTransport.ts';
+import {
+  BroadcastCoopTransport,
+  CompositeCoopTransport,
+  WebRTCPeerBridge,
+  WebSocketCoopTransport,
+  resolveDefaultCoopRelayUrl,
+  type CoopNetworkStatus,
+  type CoopTransport,
+} from '../net/CoopTransport.ts';
 import { PlayerController } from './PlayerController.ts';
 import { PlayerViewModel } from './PlayerViewModel.ts';
 import { NoclipCutscene, type CutsceneStateSnapshot } from './NoclipCutscene.ts';
@@ -141,6 +150,7 @@ export class GameEngine {
   private noclipCutscene = new NoclipCutscene();
   private introSync = new IntroSyncController();
   private coop: CoopSessionManager;
+  private coopTransport: CompositeCoopTransport | null = null;
   private webrtcBridge: WebRTCPeerBridge | null = null;
   private remoteAvatars = new Map<string, HazmatAvatarRig>();
   private cleanupPlatformListener: (() => void) | null = null;
@@ -194,6 +204,7 @@ export class GameEngine {
   private dustSpeedY = 0.04;
   private dustDriftX = 0.05;
   private isSoftwareGpu = false;
+  private slowRenderStreak = 0;
   private lastSoftRenderTime = 0;
 
   constructor(
@@ -365,12 +376,27 @@ export class GameEngine {
     window.addEventListener('blur', () => this.sound.setFocusPaused(true));
     window.addEventListener('focus', () => this.sound.setFocusPaused(document.hidden));
 
-    const peerToken = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    let peerToken = '';
+    try {
+      const wn = typeof window !== 'undefined' ? window.name || '' : '';
+      if (wn.startsWith('backrooms_peer:')) {
+        peerToken = wn.slice('backrooms_peer:'.length);
+      }
+      if (!peerToken) {
+        peerToken = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        if (typeof window !== 'undefined') {
+          window.name = `backrooms_peer:${peerToken}`;
+        }
+      }
+    } catch {
+      peerToken = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    }
 
     this.coop = new CoopSessionManager(peerToken, {
       onRosterChanged: () => {
         const ids = this.coop.getConnectedPlayers().map((p) => p.id);
         this.setIntroPlayers(ids.length > 0 ? ids : ['local']);
+        this.syncCrazyGamesRoomState();
         this.callbacks.onCoopStateChanged?.();
       },
       onWorldTransition: (lvlId, levelSeed, playMode, options) => {
@@ -572,12 +598,19 @@ export class GameEngine {
     });
 
     const bc = new BroadcastCoopTransport();
+    const relayUrl = resolveDefaultCoopRelayUrl();
+    const wsTr = relayUrl && typeof WebSocket !== 'undefined' ? new WebSocketCoopTransport(relayUrl) : null;
     if (typeof RTCPeerConnection !== 'undefined') {
       this.webrtcBridge = new WebRTCPeerBridge();
-      this.coop.attachTransport(new CompositeCoopTransport(bc, this.webrtcBridge));
-    } else {
-      this.coop.attachTransport(bc);
     }
+    const transports: CoopTransport[] = [bc];
+    if (wsTr) transports.push(wsTr);
+    if (this.webrtcBridge) transports.push(this.webrtcBridge);
+    this.coopTransport = new CompositeCoopTransport(...transports);
+    this.coop.attachTransport(this.coopTransport);
+    this.coopTransport.onStatusChange(() => {
+      this.callbacks.onCoopStateChanged?.();
+    });
 
     this.cleanupInput = this.player.attach(
       canvas,
@@ -597,6 +630,25 @@ export class GameEngine {
     this.startLoop();
   }
 
+  private syncCrazyGamesRoomState(): void {
+    if (!this.coop.isActive()) {
+      crazyGames.leftRoom();
+      return;
+    }
+    const code = this.coop.getRoomCode();
+    if (!code) {
+      crazyGames.leftRoom();
+      return;
+    }
+    const count = this.coop.getConnectedPlayers().length;
+    const isJoinable = count < MAX_COOP_PLAYERS;
+    crazyGames.updateRoomState({
+      roomId: code,
+      isJoinable,
+      inviteParams: { room: code },
+    });
+  }
+
   setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
     this.minimapCanvas = canvas;
   }
@@ -606,7 +658,9 @@ export class GameEngine {
     this.save.suitColor = suitColor;
     this.callbacks.onSaveChanged();
     const safeLevel = levelId === -2 ? 0 : levelId;
-    return this.coop.createRoom(this.save.playerName, suitColor, undefined, safeLevel, this.save.playMode);
+    const code = this.coop.createRoom(this.save.playerName, suitColor, undefined, safeLevel, this.save.playMode);
+    this.syncCrazyGamesRoomState();
+    return code;
   }
 
   restoreHostSavedLobby(levelId: number, checkpoint: LevelCheckpointState | null, levelSeed?: number): void {
@@ -622,12 +676,19 @@ export class GameEngine {
     this.save.playerName = name.trim().slice(0, 18) || 'Operative';
     this.save.suitColor = suitColor;
     this.callbacks.onSaveChanged();
-    return this.coop.joinRoom(roomCode, this.save.playerName, suitColor);
+    const res = await this.coop.joinRoom(roomCode, this.save.playerName, suitColor);
+    if (res.ok) {
+      this.syncCrazyGamesRoomState();
+    } else {
+      crazyGames.leftRoom();
+    }
+    return res;
   }
 
   leaveCoopRoom(): void {
     this.coop.leaveRoom(true);
     this.clearRemoteAvatars();
+    crazyGames.leftRoom();
   }
 
   setCoopProfile(name: string, suitColor: SuitColorId): void {
@@ -640,12 +701,18 @@ export class GameEngine {
 
   private coopStartInProgress = false;
 
+  validateCoopStart(): { ok: boolean; reason?: string } {
+    return this.coop.canStartGame();
+  }
+
   startCoopRun(
     levelId: number,
     playMode: GamePlayMode,
     opts?: { preserveSavedCheckpoint?: boolean; levelSeed?: number },
-  ): void {
-    if (this.coopStartInProgress) return;
+  ): { ok: boolean; reason?: string } {
+    if (this.coopStartInProgress) return { ok: false, reason: 'START_IN_PROGRESS' };
+    const check = this.coop.canStartGame();
+    if (!check.ok) return check;
     this.coopStartInProgress = true;
     this.save.playMode = playMode;
     this.save.difficulty = playMode === 'test' ? 'explorer' : 'survival';
@@ -653,7 +720,9 @@ export class GameEngine {
     this.coop.startOrTransitionLevel(safeLevel, playMode, opts?.levelSeed, {
       preserveSavedCheckpoint: opts?.preserveSavedCheckpoint,
     });
+    this.syncCrazyGamesRoomState();
     this.coopStartInProgress = false;
+    return { ok: true };
   }
 
   toggleCoopReady(): boolean {
@@ -662,6 +731,18 @@ export class GameEngine {
 
   setCoopReady(ready: boolean): void {
     this.coop.setLocalReady(ready);
+  }
+
+  getCoopNetworkStatus(): CoopNetworkStatus {
+    return (
+      this.coopTransport?.getNetworkStatus() ?? {
+        mode: 'offline',
+        wsUrl: null,
+        wsConnected: false,
+        webrtcPeers: 0,
+        label: 'TRANSPORT OFFLINE',
+      }
+    );
   }
 
   getCoopState() {
@@ -676,6 +757,7 @@ export class GameEngine {
       allReady: this.coop.areAllPlayersReady(),
       startInProgress: this.coopStartInProgress,
       webrtcPeerCount: this.webrtcBridge?.getConnectedPeerCount() ?? 0,
+      networkStatus: this.getCoopNetworkStatus(),
     };
   }
 
@@ -769,11 +851,18 @@ export class GameEngine {
             this.epilogueRevealTriggered ? 'reveal_sting' : this.epilogueUneaseTriggered ? 'unease_buzz' : 'calm_home',
           );
         }
+        crazyGames.setGameContext({
+          level: this.built.data.definition.id,
+          levelName: this.built.data.definition.name,
+          multiplayer: this.coop.isActive(),
+          partySize: this.coop.isActive() ? this.coop.getConnectedPlayers().length : 1,
+        });
       }
       crazyGames.gameplayStart();
     } else {
       if (mode === 'menu') {
         this.sound.startMenuAmbience();
+        crazyGames.clearGameContext();
       } else if (mode === 'victory') {
         this.sound.setEndingSoundStage('victory_credits');
       } else if (mode === 'dead') {
@@ -789,6 +878,7 @@ export class GameEngine {
   loadLevelPreview(_levelId: number): void {
     this.menuEnterActive = false;
     this.menuEnterTimer = 0;
+    crazyGames.clearGameContext();
     if (this.mode === 'menu' && this.built?.root.name === 'menuLostFootageCorridor') return;
     const def = getLevelDefinition(0);
     this.disposeCurrentLevel();
@@ -1560,7 +1650,13 @@ export class GameEngine {
         this.rafId = requestAnimationFrame(tick);
         return;
       }
-      const softInterval = this.prologue?.isIntroActive() ? 85 : this.mode === 'playing' ? 55 : 80;
+      const softInterval = this.prologue?.isIntroActive()
+        ? 85
+        : this.mode === 'menu' && !this.menuEnterActive
+          ? 240
+          : this.mode === 'playing'
+            ? 55
+            : 150;
       if (this.isSoftwareGpu && now - this.lastSoftRenderTime < softInterval) {
         this.rafId = requestAnimationFrame(tick);
         return;
@@ -1569,10 +1665,25 @@ export class GameEngine {
       const dt = Math.min(maxDt, Math.max(0.001, (now - this.lastTime) / 1000));
       this.lastTime = now;
       this.step(dt, now * 0.001);
-      if (this.composer && this.settings.quality !== 'low') {
+      const rStart = performance.now();
+      if (!this.isSoftwareGpu && this.composer && this.settings.quality !== 'low') {
         this.composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
+      }
+      const rMs = performance.now() - rStart;
+      if (!this.isSoftwareGpu) {
+        if (rMs > 55) {
+          this.slowRenderStreak += 1;
+          if (this.slowRenderStreak >= 3) {
+            this.isSoftwareGpu = true;
+            this.renderer.setPixelRatio(0.65);
+            this.renderer.shadowMap.enabled = false;
+            this.flashlight.castShadow = false;
+          }
+        } else {
+          this.slowRenderStreak = 0;
+        }
       }
       this.lastSoftRenderTime = performance.now();
       this.rafId = requestAnimationFrame(tick);
