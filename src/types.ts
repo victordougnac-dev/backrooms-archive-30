@@ -284,12 +284,56 @@ export interface CoopSyncConsoleState {
   holderId: string | null;
 }
 
-export type SurfaceMaterial = 'carpet' | 'concrete' | 'metal' | 'tile' | 'water' | 'wood' | 'grass';
+export type SurfaceMaterial =
+  | 'carpet'
+  | 'concrete'
+  | 'metal'
+  | 'tile'
+  | 'water'
+  | 'wet'
+  | 'wood'
+  | 'grass'
+  | 'gravel';
+
+export type DoorMaterial =
+  | 'wood'
+  | 'heavy_metal'
+  | 'industrial'
+  | 'elevator'
+  | 'mechanical'
+  | 'damaged'
+  | 'locked'
+  | 'electronic';
+
+export type ObjectInteractionAudio =
+  | 'valve_wheel'
+  | 'breaker_fuse'
+  | 'console_button'
+  | 'switch_flip'
+  | 'elevator_call'
+  | 'cabinet_drawer'
+  | 'collect_item'
+  | 'collect_note'
+  | 'medkit_heal'
+  | 'almond_drink'
+  | 'battery_swap'
+  | 'portal_noclip'
+  | 'revive_stabilize';
+
+export type CinematicEffectKind =
+  | 'sub_drone_swell'
+  | 'metallic_resonance'
+  | 'reverse_shimmer'
+  | 'electrical_brownout'
+  | 'distant_slam'
+  | 'dissonant_whisper'
+  | 'objective_discovery';
 
 export interface AudioMixerSettings {
   master: number;
   ambient: number;
   music: number;
+  horror?: number;
   entity: number;
   sfx: number;
   ui: number;

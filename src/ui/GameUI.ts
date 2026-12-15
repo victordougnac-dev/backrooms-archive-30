@@ -2297,7 +2297,14 @@ export class GameUI {
       </div>
       <div class="setting-row">
         <div>
-          <label for="set-mix-entity">ENTITIES & HORROR CUES (<span id="val-mix-entity">${Math.round(mixer.entity * 100)}%</span>)</label>
+          <label for="set-mix-horror">HORROR FX & TENSION PULSES (<span id="val-mix-horror">${Math.round((mixer.horror ?? 0.85) * 100)}%</span>)</label>
+          <div class="setting-hint">Dynamic tension swells, cinematic sub-drones, electrical brownouts, and heartbeat pulses.</div>
+        </div>
+        <input id="set-mix-horror" type="range" min="0" max="1" step="0.05" value="${mixer.horror ?? 0.85}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mix-entity">ENTITIES & CREATURE CUES (<span id="val-mix-entity">${Math.round(mixer.entity * 100)}%</span>)</label>
           <div class="setting-hint">Entity footsteps, alerts, static glitches, and proximity heartbeat.</div>
         </div>
         <input id="set-mix-entity" type="range" min="0" max="1" step="0.05" value="${mixer.entity}" />
@@ -2520,6 +2527,10 @@ export class GameUI {
     });
     bindRange('#set-mix-music', '#val-mix-music', (v) => `${Math.round(v * 100)}%`, (v) => {
       mixer.music = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-mix-horror', '#val-mix-horror', (v) => `${Math.round(v * 100)}%`, (v) => {
+      mixer.horror = v;
       this.settings.audioMixer = { ...mixer };
     });
     bindRange('#set-mix-entity', '#val-mix-entity', (v) => `${Math.round(v * 100)}%`, (v) => {

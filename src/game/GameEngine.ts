@@ -5,6 +5,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { SoundEngine } from '../audio/SoundEngine.ts';
+import { getLevelAcousticProfile } from '../audio/LevelAcoustics.ts';
 import { crazyGames } from '../crazygames.ts';
 import { EntityManager } from '../entities/EntityManager.ts';
 import { getLevelDefinition } from '../levels/levelsData.ts';
@@ -175,6 +176,7 @@ export class GameEngine {
   private glitchBurst = 0;
   private nextGlitchTimer = 14;
   private ambientEventTimer = 10;
+  private acousticsTimer = 0.25;
   private menuOrbitTime = 0;
   private menuEnterActive = false;
   private menuEnterTimer = 0;
@@ -357,6 +359,11 @@ export class GameEngine {
     };
     window.addEventListener('pointerdown', onFirstMenuGesture, { passive: true });
     window.addEventListener('keydown', onFirstMenuGesture, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      this.sound.setFocusPaused(document.hidden);
+    });
+    window.addEventListener('blur', () => this.sound.setFocusPaused(true));
+    window.addEventListener('focus', () => this.sound.setFocusPaused(document.hidden));
 
     const peerToken = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -389,11 +396,19 @@ export class GameEngine {
           const req = this.built.data.definition.requiredFuses;
           if (this.fusesCollected >= req && (!this.entities.getBossStatus().hasBoss || this.entities.getBossStatus().defeated)) {
             this.unlockLevelExitVisuals();
+            this.sound.playCinematicEffect('objective_discovery');
           }
         }
         if (collectorId === this.coop.localId && p) {
           this.applyLocalPickupReward(p);
         } else if (p) {
+          this.sound.playObjectInteraction(
+            kind === 'fuse' ? 'breaker_fuse' : kind === 'lore_note' ? 'collect_note' : 'collect_item',
+            p.x,
+            p.z,
+            p.y,
+            this.isPositionOccluded(p.x, p.z),
+          );
           const sender = this.coop.getAllPlayers().find((pl) => pl.id === collectorId);
           this.callbacks.onNotification(`${sender?.name ?? 'Teammate'} secured ${this.formatPickupName(p.kind)}`);
         }
@@ -404,7 +419,16 @@ export class GameEngine {
         if (localDoor) {
           const changed = localDoor.open !== door.open;
           localDoor.open = door.open;
-          this.sound.playIntroFoley(door.open ? 'door_creak' : 'door_close');
+          const def = this.built.data.definition;
+          const doorMat = getLevelAcousticProfile(def.id, def.biome).doorMaterial;
+          this.sound.playDoorInteraction(
+            doorMat,
+            door.open ? 'open' : 'close',
+            localDoor.x,
+            localDoor.z,
+            localDoor.y,
+            this.isPositionOccluded(localDoor.x, localDoor.z),
+          );
           if (changed) {
             this.entities.notifyNoiseEvent(localDoor.x, localDoor.z, 22);
             this.callbacks.onSaveChanged();
@@ -413,13 +437,20 @@ export class GameEngine {
       },
       onValveActivated: (byId) => {
         if (!this.built?.data.pumpValve) return;
-        this.built.data.pumpValve.activated = true;
+        const valve = this.built.data.pumpValve;
+        valve.activated = true;
         if (this.built.waterMesh) this.built.waterMesh.position.y = -2.4;
         this.built.data.definition.palette.waterLevel = 0;
         const vObj = this.built.root.getObjectByName('pumpValveObj');
         if (vObj) vObj.rotation.y += Math.PI * 0.5;
-        this.sound.playUseItem();
-        this.entities.notifyNoiseEvent(this.built.data.pumpValve.x, this.built.data.pumpValve.z, 28);
+        this.sound.playObjectInteraction(
+          'valve_wheel',
+          valve.x,
+          valve.z,
+          valve.y,
+          this.isPositionOccluded(valve.x, valve.z),
+        );
+        this.entities.notifyNoiseEvent(valve.x, valve.z, 28);
         const sender = this.coop.getAllPlayers().find((pl) => pl.id === byId);
         this.callbacks.onNotification(`${sender?.name ?? 'Teammate'} activated the system valve!`);
         this.callbacks.onSaveChanged();
@@ -432,6 +463,13 @@ export class GameEngine {
               const newlyPressed = !loc.activated && c.activated;
               Object.assign(loc, c);
               if (newlyPressed) {
+                this.sound.playObjectInteraction(
+                  'console_button',
+                  loc.x,
+                  loc.z,
+                  loc.y,
+                  this.isPositionOccluded(loc.x, loc.z),
+                );
                 this.entities.notifyNoiseEvent(loc.x, loc.z, 24);
               }
             }
@@ -442,7 +480,7 @@ export class GameEngine {
           }
         }
         if (unlocked) {
-          this.sound.playUseItem();
+          this.sound.playCinematicEffect('objective_discovery');
           this.callbacks.onNotification('CO-OP SYNC TERMINALS OVERRIDDEN!');
           if (this.fusesCollected >= (this.built?.data.definition.requiredFuses ?? 0)) {
             this.unlockLevelExitVisuals();
@@ -471,7 +509,7 @@ export class GameEngine {
         if (targetId === this.coop.localId) {
           this.localDowned = false;
           this.player.health = Math.max(2, Math.floor(this.player.maxHealth * 0.6));
-          this.sound.playUseItem();
+          this.sound.playObjectInteraction('revive_stabilize');
           this.callbacks.onNotification(`${healer?.name ?? 'Teammate'} stabilized you!`);
         }
       },
@@ -491,10 +529,10 @@ export class GameEngine {
       onRemoteStepAudio: (_id, rx, rz, sprinting) => {
         const fy = this.built?.data.sampleFloorHeight(rx, rz) ?? 0;
         const surf = this.getSurfaceMaterialAt(rx, rz, fy);
-        this.sound.playRemoteFootstep(rx, rz, sprinting, surf);
+        this.sound.playRemoteFootstep(rx, rz, sprinting, surf, fy, this.isPositionOccluded(rx, rz));
       },
       onRemoteFlashlightAudio: (_id, rx, rz) => {
-        this.sound.playRemoteFlashlight(rx, rz);
+        this.sound.playRemoteFlashlight(rx, rz, undefined, this.isPositionOccluded(rx, rz));
       },
       onEndingEvent: (stage, elapsedRunSec) => {
         if (stage === 'bliss_enter_house' && this.bliss && !this.prologueLockTriggered) {
@@ -512,14 +550,12 @@ export class GameEngine {
         } else if (stage === 'epilogue_unease' && this.prologue && !this.epilogueUneaseTriggered) {
           this.epilogueHomeActive = true;
           this.epilogueUneaseTriggered = true;
-          this.sound.playIntroFoley('bulb_flicker');
-          this.sound.playStaticGlitch(0.28);
+          this.sound.setEndingSoundStage('unease_buzz');
           this.prologue.setEpilogueStage('unease', this.levelElapsed);
         } else if (stage === 'epilogue_reveal' && this.prologue && !this.epilogueRevealTriggered) {
           this.epilogueHomeActive = true;
           this.epilogueRevealTriggered = true;
-          this.sound.playEntityAlert('filament_strider');
-          this.sound.playStaticGlitch(0.85);
+          this.sound.setEndingSoundStage('reveal_sting');
           this.prologue.setEpilogueStage('reveal', this.levelElapsed);
         } else if (stage === 'victory_open' && !this.epilogueCompleted) {
           this.epilogueCompleted = true;
@@ -725,14 +761,22 @@ export class GameEngine {
     this.mode = mode;
     if (mode === 'playing') {
       this.sound.ensureContext();
-      if (this.built && this.built.data.definition.id !== -2) {
-        this.sound.startLevelSoundscape(this.built.data.definition.id, this.built.data.definition.biome);
+      if (this.built) {
+        if (this.built.data.definition.id !== -2) {
+          this.sound.startLevelSoundscape(this.built.data.definition.id, this.built.data.definition.biome);
+        } else if (this.epilogueHomeActive) {
+          this.sound.setEndingSoundStage(
+            this.epilogueRevealTriggered ? 'reveal_sting' : this.epilogueUneaseTriggered ? 'unease_buzz' : 'calm_home',
+          );
+        }
       }
       crazyGames.gameplayStart();
     } else {
       if (mode === 'menu') {
         this.sound.startMenuAmbience();
-      } else if (mode === 'dead' || mode === 'victory') {
+      } else if (mode === 'victory') {
+        this.sound.setEndingSoundStage('victory_credits');
+      } else if (mode === 'dead') {
         this.sound.stopAmbience();
       }
       if (document.pointerLockElement === this.renderer.domElement) {
@@ -880,7 +924,12 @@ export class GameEngine {
       } else {
         this.prologue.skipIntro();
         this.introSync.forceFinish();
+        this.sound.setEndingSoundStage('calm_home');
       }
+      this.noclipCutscene.skip();
+      this.sound.stopFallAudio(false);
+    } else if (levelId === -4) {
+      this.sound.setEndingSoundStage('bliss');
       this.noclipCutscene.skip();
       this.sound.stopFallAudio(false);
     } else if (withCutscene && levelId >= 0) {
@@ -1050,12 +1099,18 @@ export class GameEngine {
     if (tile === 3 || (def.palette.waterLevel > 0 && floorY < def.palette.waterLevel + 0.08)) {
       return 'water';
     }
+    if (def.palette.waterLevel > 0 && floorY < def.palette.waterLevel + 0.32) {
+      return 'wet';
+    }
     const biome = def.biome;
-    if (biome === 'electrical' || biome === 'warehouse') {
+    if (biome === 'electrical' || biome === 'warehouse' || biome === 'pipes') {
       return 'metal';
     }
-    if (biome === 'poolrooms') {
+    if (biome === 'poolrooms' || def.id === 12 || def.id === 27) {
       return 'tile';
+    }
+    if (biome === 'cavern' || biome === 'suburbs') {
+      return 'gravel';
     }
     if (biome === 'hotel') {
       return 'wood';
@@ -1064,6 +1119,69 @@ export class GameEngine {
       return 'carpet';
     }
     return 'concrete';
+  }
+
+  private isPositionOccluded(wx: number, wz: number): boolean {
+    if (!this.built) return false;
+    const data = this.built.data;
+    if (data.definition.id < 0) return false;
+    const dx = wx - this.player.x;
+    const dz = wz - this.player.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 1.2) return false;
+    const cs = data.cellSize;
+    const gs = data.gridSize;
+    const half = (gs * cs) / 2;
+    const steps = Math.min(28, Math.max(3, Math.floor(dist / (cs * 0.42))));
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const sx = this.player.x + dx * t;
+      const sz = this.player.z + dz * t;
+      const gx = Math.max(0, Math.min(gs - 1, Math.floor((sx + half) / cs)));
+      const gz = Math.max(0, Math.min(gs - 1, Math.floor((sz + half) / cs)));
+      const cell = data.grid[gz]?.[gx] ?? 1;
+      if (cell === 1) return true;
+      if (data.sharedDoors) {
+        for (const sd of data.sharedDoors) {
+          if (!sd.open && Math.hypot(sd.x - sx, sd.z - sz) < 1.05) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private sampleRoomOpenness(px: number, pz: number): number {
+    if (!this.built) return 4;
+    const data = this.built.data;
+    if (data.definition.id === -4) return 24;
+    if (data.definition.id === -2) return 4.5;
+    const gs = data.gridSize;
+    const cs = data.cellSize;
+    const half = (gs * cs) / 2;
+    const dirs: Array<[number, number]> = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    let total = 0;
+    for (const [dx, dz] of dirs) {
+      let dist = cs * 0.5;
+      for (let step = 1; step <= 6; step++) {
+        const sx = px + dx * step * cs;
+        const sz = pz + dz * step * cs;
+        const gx = Math.floor((sx + half) / cs);
+        const gz = Math.floor((sz + half) / cs);
+        if (gx < 0 || gz < 0 || gx >= gs || gz >= gs || data.grid[gz]?.[gx] === 1) {
+          break;
+        }
+        dist += cs;
+      }
+      total += dist;
+    }
+    return total / dirs.length;
   }
 
   private transitionPrologueToLevel(levelId: number): void {
@@ -1273,7 +1391,7 @@ export class GameEngine {
     this.player.sanity = Math.min(100, this.player.sanity + 48);
     this.player.stamina = Math.min(100, this.player.stamina + 55);
     this.player.isExhausted = false;
-    this.sound.playUseItem();
+    this.sound.playObjectInteraction('almond_drink');
     this.callbacks.onNotification('Drank Almond Water (+Sanity, +Stamina)');
     this.callbacks.onSaveChanged();
   }
@@ -1289,7 +1407,7 @@ export class GameEngine {
     }
     this.save.inventory.medkits -= 1;
     this.player.health = Math.min(this.player.maxHealth, this.player.health + 1);
-    this.sound.playUseItem();
+    this.sound.playObjectInteraction('medkit_heal');
     this.callbacks.onNotification('Applied Medkit (+1 Health)');
     this.callbacks.onSaveChanged();
   }
@@ -1302,7 +1420,7 @@ export class GameEngine {
     this.save.inventory.batteries -= 1;
     this.player.battery = Math.min(100, this.player.battery + 65);
     this.player.flashlightOn = true;
-    this.sound.playPickup('item');
+    this.sound.playObjectInteraction('battery_swap');
     this.callbacks.onNotification('Loaded Fresh Battery (+65%)');
     this.callbacks.onSaveChanged();
   }
@@ -2096,8 +2214,7 @@ export class GameEngine {
           if (isHostOrSolo && !this.epilogueUneaseTriggered) {
             this.epilogueUneaseTriggered = true;
             this.coop.broadcastEndingEvent('epilogue_unease');
-            this.sound.playIntroFoley('bulb_flicker');
-            this.sound.playStaticGlitch(0.28);
+            this.sound.setEndingSoundStage('unease_buzz');
           }
           this.prologue.setEpilogueStage('unease', elapsedSec);
           epilogueGlitch = 0.2;
@@ -2106,8 +2223,7 @@ export class GameEngine {
           if (isHostOrSolo && !this.epilogueRevealTriggered) {
             this.epilogueRevealTriggered = true;
             this.coop.broadcastEndingEvent('epilogue_reveal');
-            this.sound.playEntityAlert('filament_strider');
-            this.sound.playStaticGlitch(0.85);
+            this.sound.setEndingSoundStage('reveal_sting');
           }
           this.prologue.setEpilogueStage('reveal', elapsedSec);
           epilogueGlitch = 0.72;
@@ -2502,22 +2618,35 @@ export class GameEngine {
       }
     }
 
+    this.acousticsTimer -= dt;
+    if (this.acousticsTimer <= 0) {
+      this.acousticsTimer = 0.36;
+      const openDist = this.sampleRoomOpenness(this.player.x, this.player.z);
+      const localCeil = this.built.data.sampleCeilHeight(this.player.x, this.player.z);
+      this.sound.updateRoomAcoustics(openDist, localCeil - this.player.currentFloorY);
+    }
+
     this.ambientEventTimer -= dt;
     if (this.ambientEventTimer <= 0) {
-      const lvlId = this.built.data.definition.id;
-      const biome = this.built.data.definition.biome;
-      const isQuietLvl =
-        lvlId === 1 || lvlId === 3 || lvlId === 6 || lvlId === 9 || lvlId === 13 ||
-        lvlId === 17 || lvlId === 22 || lvlId === 24 || lvlId === 28;
-      this.ambientEventTimer = isQuietLvl ? 21 + Math.random() * 18 : 12 + Math.random() * 12;
+      const def = this.built.data.definition;
+      const lvlId = def.id;
+      const biome = def.biome;
+      const acousticProf = getLevelAcousticProfile(lvlId, biome);
+      this.ambientEventTimer = acousticProf.quiet ? 20 + Math.random() * 18 : 11 + Math.random() * 12;
 
       // Pick either a real 3D physical anchor (HVAC, leaky pipe, ballast) or a rear-corridor unconfirmed sound spot
       const anchors = (this.built.ambientSoundAnchors ?? []).filter(
-        (a) => Math.hypot(a.x - this.player.x, a.z - this.player.z) <= 25,
+        (a) => Math.hypot(a.x - this.player.x, a.z - this.player.z) <= 26,
       );
-      if (anchors.length > 0 && Math.random() < 0.65) {
+      if (anchors.length > 0 && Math.random() < 0.62) {
         const anchor = anchors[Math.floor(Math.random() * anchors.length)];
-        this.sound.playPositionalAmbientDetail(anchor.kind, anchor.x, anchor.z, anchor.y);
+        this.sound.playPositionalAmbientDetail(
+          anchor.kind,
+          anchor.x,
+          anchor.z,
+          anchor.y,
+          this.isPositionOccluded(anchor.x, anchor.z),
+        );
       } else {
         // Synthesize positional cue behind or obliquely down an unseen adjacent hall (13-22m away)
         const rearBiasAngle = this.player.yaw + Math.PI + (Math.random() - 0.5) * Math.PI * 0.9;
@@ -2525,23 +2654,35 @@ export class GameEngine {
         const sx = this.player.x - Math.sin(rearBiasAngle) * dist;
         const sz = this.player.z - Math.cos(rearBiasAngle) * dist;
         const sy = this.player.currentFloorY + (Math.random() < 0.5 ? 2.4 : 0.4);
+        const occluded = this.isPositionOccluded(sx, sz);
 
-        if (isQuietLvl) {
-          const r = Math.random();
-          if (r < 0.34) this.sound.playAtmosphericEvent('footstep', sx, sz, this.player.currentFloorY);
-          else if (r < 0.66) this.sound.playPositionalAmbientDetail('unexplained_knock', sx, sz, sy);
-          else if (lvlId === 3 || lvlId === 22 || lvlId === 24) this.sound.playPositionalAmbientDetail('elevator_chime', sx, sz, sy);
-          else this.sound.playPositionalAmbientDetail('vent_tick', sx, sz, sy);
+        const r = Math.random();
+        if (r < 0.14 && lvlId >= 0 && lvlId !== 28) {
+          const fxKind =
+            acousticProf.foundationType === 'industrial_machinery' || biome === 'pipes'
+              ? Math.random() < 0.55
+                ? 'metallic_resonance'
+                : 'distant_slam'
+              : acousticProf.quiet
+                ? 'dissonant_whisper'
+                : 'sub_drone_swell';
+          this.sound.playCinematicEffect(fxKind, sx, sz, sy, occluded);
+        } else if (acousticProf.quiet) {
+          if (r < 0.36) this.sound.playAtmosphericEvent('footstep', sx, sz, this.player.currentFloorY, occluded);
+          else if (r < 0.68) this.sound.playPositionalAmbientDetail('unexplained_knock', sx, sz, sy, occluded);
+          else {
+            const pick = acousticProf.eventWeights[Math.floor(Math.random() * acousticProf.eventWeights.length)];
+            this.sound.playPositionalAmbientDetail(pick, sx, sz, sy, occluded);
+          }
         } else if (lvlId === 4 || lvlId === 21 || lvlId === 24 || lvlId === 27 || biome === 'crimson') {
-          this.sound.playAtmosphericEvent(Math.random() < 0.55 ? 'alarm' : 'clang', sx, sz, sy);
+          this.sound.playAtmosphericEvent(Math.random() < 0.5 ? 'alarm' : 'clang', sx, sz, sy, occluded);
         } else if (lvlId === 5 || lvlId === 12 || lvlId === 14 || lvlId === 19) {
-          this.sound.playAtmosphericEvent(Math.random() < 0.6 ? 'chime' : 'footstep', sx, sz, sy);
+          this.sound.playAtmosphericEvent(Math.random() < 0.58 ? 'chime' : 'footstep', sx, sz, sy, occluded);
         } else if (lvlId === 20 || lvlId === 23 || lvlId === 25 || lvlId === 26 || lvlId === 29 || lvlId === 30) {
-          this.sound.playAtmosphericEvent(Math.random() < 0.65 ? 'tremor' : 'clang', sx, sz, sy);
-        } else if (biome === 'pipes' || biome === 'flooded' || biome === 'warehouse') {
-          this.sound.playAtmosphericEvent('clang', sx, sz, sy);
+          this.sound.playAtmosphericEvent(Math.random() < 0.65 ? 'tremor' : 'clang', sx, sz, sy, occluded);
         } else {
-          this.sound.playPositionalAmbientDetail('fluorescent_buzz', sx, sz, sy);
+          const pick = acousticProf.eventWeights[Math.floor(Math.random() * acousticProf.eventWeights.length)];
+          this.sound.playPositionalAmbientDetail(pick, sx, sz, sy, occluded);
         }
       }
     }
@@ -2553,15 +2694,16 @@ export class GameEngine {
     if (entRes.newlyAlerted) {
       const alertCue = entRes.audioCues.find((c) => c.cue === 'alert');
       if (alertCue) {
-        this.sound.playEntityAlert(alertCue.kind, alertCue.x, alertCue.z);
+        this.sound.playEntityAlert(alertCue.kind, alertCue.x, alertCue.z, alertCue.occluded ?? false, alertCue.y);
       } else {
         this.sound.playEntityAlert(entRes.alertedKind ?? undefined);
       }
     }
 
     if (entRes.bossDamaged) {
-      this.sound.playUseItem();
+      this.sound.playCinematicEffect('metallic_resonance');
       if (entRes.bossDefeated) {
+        this.sound.playCinematicEffect('objective_discovery');
         this.callbacks.onNotification('The presence at the threshold has dissolved.');
         if (this.fusesCollected >= this.built.data.definition.requiredFuses) {
           this.unlockLevelExitVisuals();
@@ -2641,12 +2783,16 @@ export class GameEngine {
       this.camera.rotation.z += Math.sin(elapsedSec * 2.1) * glitchIntensity * 0.004;
     }
 
-    // Heartbeat audio when danger close or low sanity
-    const heartUrgency = Math.max(
-      entRes.nearestDistance < 12 ? 1 - entRes.nearestDistance / 12 : 0,
-      this.player.sanity < 35 ? (35 - this.player.sanity) / 35 : 0,
-    );
-    this.sound.playHeartbeat(heartUrgency);
+    // Dynamic 4-layer psychological tension, smooth heartbeat pulse & acoustic swells
+    this.sound.updateDynamicAtmosphere(dt, {
+      nearEntityDist: entRes.nearestDistance,
+      sawEntityDist: entRes.flashlightFlicker > 0.25 ? entRes.nearestDistance : 99,
+      inChase: entRes.anyChasing,
+      sanity: this.player.sanity,
+      levelId: this.built.data.definition.id,
+      flashlightOn: this.player.flashlightOn,
+      isMoving: this.localSpeed > 0.35,
+    });
 
     // Viewmodel arms/flashlight & beam update
     const flickerThreat = Math.max(entRes.flashlightFlicker, this.glitchBurst * 0.6);
@@ -2915,7 +3061,7 @@ export class GameEngine {
         if (d < 2.4 && Math.abs(pY - rem.renderY) < 2.2) {
           if (manualPress) {
             this.coop.requestReviveTeammate(rem.state.id);
-            this.sound.playUseItem();
+            this.sound.playObjectInteraction('revive_stabilize');
             this.callbacks.onNotification(`Stabilized ${rem.state.name}!`);
             return null;
           }
@@ -2929,7 +3075,7 @@ export class GameEngine {
       const dY = Math.abs(pY - (sz.y ?? pY));
       if (!sz.found && Math.hypot(sz.x - this.player.x, sz.z - this.player.z) < 2.4 && dY < 2.2) {
         sz.found = true;
-        this.sound.playPickup('note');
+        this.sound.playCinematicEffect('objective_discovery');
         this.callbacks.onNotification(`SECRET DISCOVERED: ${sz.label}!`);
       }
     }
@@ -2944,7 +3090,8 @@ export class GameEngine {
               this.coop.requestDoorToggle(sd.id);
             } else {
               sd.open = !sd.open;
-              this.sound.playIntroFoley(sd.open ? 'door_creak' : 'door_close');
+              const doorMat = getLevelAcousticProfile(def.id, def.biome).doorMaterial;
+              this.sound.playDoorInteraction(doorMat, sd.open ? 'open' : 'close', sd.x, sd.z, sd.y);
               this.entities.notifyNoiseEvent(sd.x, sd.z, 22);
               this.callbacks.onSaveChanged();
             }
@@ -2968,16 +3115,19 @@ export class GameEngine {
             if (manualPress) {
               if (this.coop.isActive()) {
                 this.coop.requestConsolePress(cc.id);
-                this.sound.playPickup('fuse');
+                this.sound.playObjectInteraction('console_button', cc.x, cc.z, cc.y);
               } else {
                 cc.activated = true;
                 for (const other of this.built.data.coopConsoles) other.activated = true;
                 const led = this.built.root.getObjectByName(`coopConsoleLed_${cc.id}`) as THREE.Mesh | undefined;
                 if (led && led.material instanceof THREE.MeshBasicMaterial) led.material.color.setHex(0x34d399);
-                this.sound.playUseItem();
+                this.sound.playObjectInteraction('console_button', cc.x, cc.z, cc.y);
                 this.entities.notifyNoiseEvent(cc.x, cc.z, 24);
                 this.callbacks.onNotification('Sync Console activated!');
-                if (this.fusesCollected >= def.requiredFuses) this.unlockLevelExitVisuals();
+                if (this.fusesCollected >= def.requiredFuses) {
+                  this.unlockLevelExitVisuals();
+                  this.sound.playCinematicEffect('objective_discovery');
+                }
                 this.callbacks.onSaveChanged();
               }
               return null;
@@ -2999,7 +3149,7 @@ export class GameEngine {
             return null;
           }
           valve.activated = true;
-          this.sound.playUseItem();
+          this.sound.playObjectInteraction('valve_wheel', valve.x, valve.z, valve.y);
           this.entities.notifyNoiseEvent(valve.x, valve.z, 28);
           if (this.built.waterMesh) {
             this.built.waterMesh.position.y = -2.4;
