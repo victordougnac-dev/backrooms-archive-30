@@ -1,0 +1,3093 @@
+import { crazyGames } from '../crazygames.ts';
+import type { GameEngine, HudSnapshot } from '../game/GameEngine.ts';
+import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
+import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
+import { LEVELS_DATA, getLevelDefinition } from '../levels/levelsData.ts';
+import { isValidPartyCode, normalizePartyCode } from '../net/CoopSessionManager.ts';
+import {
+  createDefaultSave,
+  createNewSaveSlot,
+  DEFAULT_AUDIO_MIXER,
+  DEFAULT_KEYBINDS,
+  deleteSaveSlot,
+  findKeyBindConflict,
+  formatKeyCodeLabel,
+  KEYBIND_LABELS,
+  loadSaveSlots,
+  loadSaveSlotsResult,
+  normalizeAudioMixer,
+  normalizeKeyBindings,
+  renameSaveSlot,
+  upsertSaveSlot,
+  writeSaveData,
+  writeSettings,
+} from '../storage.ts';
+import type {
+  GameSettings,
+  KeyBindAction,
+  QualityPreset,
+  SaveData,
+  SaveSlotRecord,
+  SuitColorId,
+} from '../types.ts';
+import { SUIT_COLOR_CATALOG } from '../types.ts';
+
+type ActiveOverlay =
+  | 'title'
+  | 'resume'
+  | 'play'
+  | 'join_party'
+  | 'coop'
+  | 'hud'
+  | 'atlas'
+  | 'settings'
+  | 'controls'
+  | 'pause'
+  | 'transition'
+  | 'dead'
+  | 'victory';
+
+export class GameUI {
+  private root: HTMLElement;
+  private engine: GameEngine;
+  private settings: GameSettings;
+  private save: SaveData;
+
+  private overlay: ActiveOverlay = 'title';
+  private returnToAfterModal: 'title' | 'play' | 'pause' | 'resume' | 'coop' = 'title';
+  private settingsTab: 'audio' | 'graphics' | 'controls' | 'archive' = 'audio';
+  private confirmResetSave = false;
+  private atlasFilter = 'all';
+  private atlasSearch = '';
+  private selectedCoopStartLevel = 0;
+  private joinCodeDraft = '';
+  private joinErrorMsg = '';
+  private joinPending = false;
+  private touchEnabled = crazyGames.isMobileOrTablet();
+
+  private pendingSaveHostSlot: SaveSlotRecord | null = null;
+  private pendingDeleteSlotId: string | null = null;
+  private editingRenameSlotId: string | null = null;
+  private listeningBindAction: KeyBindAction | null = null;
+  private bindConflictMsg = '';
+  private cleanupKeybindCapture: (() => void) | null = null;
+  private hazmatShowcase = new HazmatShowcaseController();
+
+  // Persistent DOM elements for high-FPS HUD updates
+  private vhsLayer!: HTMLDivElement;
+  private grainLayer!: HTMLDivElement;
+  private glitchLayer!: HTMLDivElement;
+  private vhsCorners!: HTMLDivElement;
+  private damageVig!: HTMLDivElement;
+  private sanityVig!: HTMLDivElement;
+  private hudLayer!: HTMLDivElement;
+  private modalHost!: HTMLDivElement;
+  private loreHost!: HTMLDivElement;
+  private toastEl!: HTMLDivElement;
+  private toastTimer = 0;
+
+  // Cached HUD element refs
+  private recTimeEl!: HTMLSpanElement;
+  private camTelemetryEl!: HTMLDivElement;
+  private camConditionEl!: HTMLDivElement;
+  private levelTitleEl!: HTMLDivElement;
+  private levelMetaEl!: HTMLDivElement;
+  private objectiveEl!: HTMLDivElement;
+  private questBoxEl!: HTMLDivElement;
+  private questKickerEl!: HTMLDivElement;
+  private questTextEl!: HTMLDivElement;
+  private questStepsEl!: HTMLDivElement;
+  private squadHudEl!: HTMLDivElement;
+  private pointerHintEl!: HTMLDivElement;
+  private emfPanelEl!: HTMLDivElement;
+  private emfStatusEl!: HTMLSpanElement;
+  private emfBars!: HTMLDivElement[];
+  private emfArrowEl!: HTMLSpanElement;
+  private emfDistEl!: HTMLSpanElement;
+  private emfKeySpanEl!: HTMLSpanElement;
+  private cellKeySpanEl!: HTMLSpanElement;
+  private controlsStripEl!: HTMLDivElement;
+  private keyAlmondEl!: HTMLSpanElement;
+  private keyMedkitEl!: HTMLSpanElement;
+  private keyBatteryEl!: HTMLSpanElement;
+  private minimapWrapEl!: HTMLDivElement;
+  private minimapCanvas!: HTMLCanvasElement;
+  private promptEl!: HTMLDivElement;
+  private almondCountEl!: HTMLSpanElement;
+  private medkitCountEl!: HTMLSpanElement;
+  private batteryCountEl!: HTMLSpanElement;
+  private almondLabelEl!: HTMLSpanElement;
+  private medkitLabelEl!: HTMLSpanElement;
+  private batteryLabelEl!: HTMLSpanElement;
+  private breathMeterEl!: HTMLDivElement;
+  private breathLblEl!: HTMLSpanElement;
+  private breathValEl!: HTMLSpanElement;
+  private breathFillEl!: HTMLDivElement;
+  private filmOverlayEl!: HTMLDivElement;
+  private filmKickerEl!: HTMLDivElement;
+  private filmSubEl!: HTMLDivElement;
+  private filmSkipEl!: HTMLDivElement;
+  private nostalgicEl!: HTMLDivElement;
+  private laKickerEl!: HTMLDivElement;
+  private laBodyEl!: HTMLDivElement;
+  private laSkipEl!: HTMLDivElement;
+  private touchLayer!: HTMLDivElement;
+  private touchSprintBtn!: HTMLButtonElement;
+  private touchCrouchBtn!: HTMLButtonElement;
+  private touchLightBtn!: HTMLButtonElement;
+  private touchUseBtn!: HTMLButtonElement;
+
+  private pendingNextLevelId = 1;
+  private lastClearedTime = 0;
+  private overlayOpenedAt = 0;
+
+  constructor(
+    root: HTMLElement,
+    engine: GameEngine,
+    settings: GameSettings,
+    save: SaveData,
+  ) {
+    this.root = root;
+    this.engine = engine;
+    this.settings = settings;
+    this.save = save;
+
+    this.buildStaticShell();
+    this.syncAutoTouchMode();
+    this.engine.setMinimapCanvas(this.minimapCanvas);
+    this.showTitle();
+
+    window.addEventListener('resize', () => this.syncAutoTouchMode());
+    window.addEventListener('touchstart', () => this.syncAutoTouchMode(), { passive: true });
+    window.setTimeout(() => this.syncAutoTouchMode(), 1500);
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code !== 'Escape' || e.repeat) return;
+      if (this.listeningBindAction) {
+        e.preventDefault();
+        this.cancelKeybindCapture();
+        this.showSettings();
+        return;
+      }
+      if (performance.now() - this.overlayOpenedAt < 180) return;
+      if (this.overlay === 'pause') {
+        e.preventDefault();
+        this.engine.getSoundEngine().playUiClick(true);
+        this.setOverlayMode('hud');
+        this.engine.setMode('playing');
+      } else if (this.overlay === 'controls') {
+        e.preventDefault();
+        this.showSettings();
+      } else if (this.overlay === 'settings') {
+        e.preventDefault();
+        this.confirmResetSave = false;
+        if (this.returnToAfterModal === 'pause') this.showPause();
+        else if (this.returnToAfterModal === 'play') this.showPlayScreen();
+        else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
+        else this.showTitle();
+      } else if (this.overlay === 'atlas') {
+        e.preventDefault();
+        if (this.returnToAfterModal === 'pause') this.showPause();
+        else if (this.returnToAfterModal === 'play') this.showPlayScreen();
+        else this.showTitle();
+      } else if (this.overlay === 'join_party') {
+        e.preventDefault();
+        if (this.returnToAfterModal === 'play') this.showPlayScreen();
+        else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
+        else this.showTitle();
+      } else if (this.overlay === 'coop') {
+        e.preventDefault();
+        this.pendingSaveHostSlot = null;
+        if (this.returnToAfterModal === 'play') this.showPlayScreen();
+        else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
+        else this.showTitle();
+      } else if (this.overlay === 'play' || this.overlay === 'resume') {
+        e.preventDefault();
+        this.showTitle();
+      }
+    });
+  }
+
+  private buildStaticShell(): void {
+    this.root.innerHTML = '';
+    const t = getUiStrings(this.settings.language);
+
+    this.vhsLayer = document.createElement('div');
+    this.vhsLayer.className = 'vhs-overlay';
+    this.vhsLayer.classList.toggle('hidden', !this.settings.vhsFilter);
+
+    this.grainLayer = document.createElement('div');
+    this.grainLayer.className = 'analog-grain';
+    this.grainLayer.classList.toggle('hidden', !this.settings.vhsFilter);
+
+    this.glitchLayer = document.createElement('div');
+    this.glitchLayer.className = 'glitch-layer';
+
+    this.vhsCorners = document.createElement('div');
+    this.vhsCorners.className = 'vhs-corners';
+
+    this.damageVig = document.createElement('div');
+    this.damageVig.className = 'damage-vignette';
+
+    this.sanityVig = document.createElement('div');
+    this.sanityVig.className = 'sanity-vignette';
+
+    this.nostalgicEl = document.createElement('div');
+    this.nostalgicEl.className = 'nostalgic-monologue hidden';
+    this.nostalgicEl.innerHTML = `
+      <div class="nostalgic-kicker" id="la-kicker">${t.laKicker}</div>
+      <div class="nostalgic-body" id="la-body">${t.laMonologue}</div>
+      <div class="nostalgic-skip" id="la-skip">${t.laSkipHint}</div>
+    `;
+
+    this.filmOverlayEl = document.createElement('div');
+    this.filmOverlayEl.className = 'film-cutscene-overlay hidden';
+    this.filmOverlayEl.innerHTML = `
+      <div class="film-scratches"></div>
+      <div class="film-caption">
+        <div class="film-caption-kicker" id="film-kicker">${t.cutsceneKicker}</div>
+        <div class="film-caption-sub" id="film-sub">${t.cutsceneSubFall}</div>
+        <div class="film-skip-hint" id="film-skip">${t.cutsceneSkip}</div>
+      </div>
+    `;
+    this.filmOverlayEl.addEventListener('click', () => this.engine.skipCutscene());
+
+    this.toastEl = document.createElement('div');
+    this.toastEl.className = 'toast-banner hidden';
+
+    // HUD Container — bottom-right stays unobstructed for human arm & tactical flashlight
+    this.hudLayer = document.createElement('div');
+    this.hudLayer.className = 'hud-layer hidden';
+    this.hudLayer.innerHTML = `
+      <div class="hud-top">
+        <div class="cam-block">
+          <div class="rec-row">
+            <span class="rec-dot"></span>
+            <span>PLAY ►</span>
+            <span id="hud-rec-time">00:00</span>
+          </div>
+          <div class="hud-level-title" id="hud-level-title">LEVEL 0 — The Lobby</div>
+          <div class="hud-level-meta" id="hud-level-meta">TAPE SP</div>
+          <div class="hud-objective" id="hud-objective"></div>
+          <div class="coop-squad-hud hidden" id="hud-coop-squad"></div>
+        </div>
+        <div class="hud-top-right">
+          <div class="cam-telemetry" id="hud-cam-telemetry">CELL 100% • ${t.signalOk}</div>
+          <div class="quest-corner" id="hud-quest-box">
+            <div class="quest-kicker" id="hud-quest-kicker">${t.questCornerTitle}</div>
+            <div class="quest-text" id="hud-quest-text">Explore the complex</div>
+            <div class="quest-steps hidden" id="hud-quest-steps"></div>
+          </div>
+          <div class="emf-panel" id="hud-emf-panel">
+            <div class="emf-header">
+              <span id="hud-emf-key">EMF [G]</span>
+              <span id="hud-emf-status">${t.emfNominal}</span>
+            </div>
+            <div class="emf-bars" id="hud-emf-bars">
+              <div class="emf-bar"></div>
+              <div class="emf-bar"></div>
+              <div class="emf-bar"></div>
+              <div class="emf-bar"></div>
+              <div class="emf-bar"></div>
+            </div>
+            <div class="emf-bearing">
+              <span>SIGNAL: <span id="hud-emf-arrow">↑</span></span>
+              <span id="hud-emf-dist">--m</span>
+            </div>
+          </div>
+          <div class="minimap-box" id="hud-minimap-wrap">
+            <canvas id="minimap-canvas" width="108" height="108"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="reticle"></div>
+      <div class="hud-center-prompt hidden" id="hud-prompt"></div>
+      <div class="pointer-hint hidden" id="hud-pointer-hint">Click viewport to lock mouse · [Esc] Unlock</div>
+
+      <div class="hud-bottom">
+        <div class="hud-bottom-left">
+          <div class="vitals-panel" id="hud-vitals-panel">
+            <div class="cam-condition" id="hud-cam-condition"></div>
+            <div class="breath-meter" id="hud-breath-meter">
+              <div class="breath-label"><span id="hud-breath-lbl">${t.breathLbl}</span><span id="hud-breath-val">100%</span></div>
+              <div class="breath-track"><div class="breath-fill" id="hud-breath-fill" style="width:100%"></div></div>
+            </div>
+            <div class="health-pips" id="hud-health-pips"></div>
+            <div class="stat-row">
+              <div class="stat-label"><span>BREATH</span><span id="hud-stamina-val">100%</span></div>
+              <div class="stat-track"><div class="stat-fill fill-stamina" id="hud-stamina-bar" style="width:100%"></div></div>
+            </div>
+            <div class="stat-row">
+              <div class="stat-label"><span>MIND</span><span id="hud-sanity-val">100%</span></div>
+              <div class="stat-track"><div class="stat-fill fill-sanity" id="hud-sanity-bar" style="width:100%"></div></div>
+            </div>
+            <div class="stat-row">
+              <div class="stat-label"><span id="hud-cell-key">CELL [F / RMB]</span><span id="hud-battery-val">100%</span></div>
+              <div class="stat-track"><div class="stat-fill fill-battery" id="hud-battery-bar" style="width:100%"></div></div>
+            </div>
+          </div>
+
+          <div class="inventory-panel">
+            <div class="item-slots interactive">
+              <button class="item-slot" id="slot-almond" type="button">
+                <span class="item-key" id="key-almond">[Q]</span> <span id="hud-almond-lbl">${t.itemAlmond}</span> <span id="hud-almond-count">0</span>
+              </button>
+              <button class="item-slot" id="slot-medkit" type="button">
+                <span class="item-key" id="key-medkit">[2]</span> <span id="hud-medkit-lbl">${t.itemMedkit}</span> <span id="hud-medkit-count">0</span>
+              </button>
+              <button class="item-slot" id="slot-battery" type="button">
+                <span class="item-key" id="key-battery">[3]</span> <span id="hud-battery-lbl">${t.itemCell}</span> <span id="hud-battery-count">0</span>
+              </button>
+            </div>
+            <div class="controls-strip interactive">
+              <span id="hud-controls-strip">[WASD] Move · [Shift] Run · [F / RMB] Light · [E] Use · [C] Crouch · [G] EMF · [M] Map · [Esc] Menu</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.touchLayer = document.createElement('div');
+    this.touchLayer.className = 'touch-controls hidden';
+    this.touchLayer.innerHTML = `
+      <div class="touch-top-bar">
+        <button class="touch-btn touch-btn-menu" id="t-pause" type="button">${t.touchMenu}</button>
+      </div>
+      <div class="touch-pad-left" id="touch-pad-left"><div class="touch-stick" id="touch-stick"></div></div>
+      <div class="touch-actions">
+        <button class="touch-btn touch-btn-primary" id="t-use" type="button">${t.touchUse}</button>
+        <button class="touch-btn" id="t-sprint" type="button">RUN</button>
+        <button class="touch-btn" id="t-crouch" type="button">CROUCH</button>
+        <button class="touch-btn" id="t-light" type="button">${t.touchLight}</button>
+        <button class="touch-btn" id="t-emf" type="button">EMF</button>
+        <button class="touch-btn" id="t-map" type="button">MAP</button>
+      </div>
+    `;
+
+    this.modalHost = document.createElement('div');
+    this.loreHost = document.createElement('div');
+
+    const attachUiAudio = (host: HTMLElement) => {
+      let lastHovered: EventTarget | null = null;
+      host.addEventListener('pointerover', (e) => {
+        const target = (e.target as HTMLElement | null)?.closest('button, .chip, .diff-btn, .settings-tab, .suit-swatch, .quiet-link');
+        if (!target || target === lastHovered) return;
+        lastHovered = target;
+        this.engine.getSoundEngine().playUiHover();
+      });
+      host.addEventListener('pointerout', (e) => {
+        if (!(e.relatedTarget as HTMLElement | null)?.closest('button, .chip, .diff-btn, .settings-tab, .suit-swatch, .quiet-link')) {
+          lastHovered = null;
+        }
+      });
+      host.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement | null)?.closest('button');
+        if (!btn || (btn as HTMLButtonElement).disabled) return;
+        const snd = this.engine.getSoundEngine();
+        const isPrimary = btn.classList.contains('btn-primary') || btn.classList.contains('horror-btn');
+        snd.playUiClick(isPrimary);
+        if (
+          this.overlay === 'title' ||
+          this.overlay === 'resume' ||
+          this.overlay === 'play' ||
+          this.overlay === 'coop' ||
+          this.overlay === 'atlas' ||
+          this.overlay === 'settings' ||
+          this.overlay === 'controls'
+        ) {
+          snd.startMenuAmbience();
+        }
+      });
+    };
+    attachUiAudio(this.modalHost);
+    attachUiAudio(this.loreHost);
+
+    this.root.append(
+      this.vhsLayer,
+      this.grainLayer,
+      this.glitchLayer,
+      this.vhsCorners,
+      this.damageVig,
+      this.sanityVig,
+      this.hudLayer,
+      this.nostalgicEl,
+      this.filmOverlayEl,
+      this.touchLayer,
+      this.toastEl,
+      this.modalHost,
+      this.loreHost,
+    );
+
+    // Bind refs
+    this.recTimeEl = this.hudLayer.querySelector('#hud-rec-time')!;
+    this.camTelemetryEl = this.hudLayer.querySelector('#hud-cam-telemetry')!;
+    this.camConditionEl = this.hudLayer.querySelector('#hud-cam-condition')!;
+    this.levelTitleEl = this.hudLayer.querySelector('#hud-level-title')!;
+    this.levelMetaEl = this.hudLayer.querySelector('#hud-level-meta')!;
+    this.objectiveEl = this.hudLayer.querySelector('#hud-objective')!;
+    this.questBoxEl = this.hudLayer.querySelector('#hud-quest-box')!;
+    this.questKickerEl = this.hudLayer.querySelector('#hud-quest-kicker')!;
+    this.questTextEl = this.hudLayer.querySelector('#hud-quest-text')!;
+    this.questStepsEl = this.hudLayer.querySelector('#hud-quest-steps')!;
+    this.squadHudEl = this.hudLayer.querySelector('#hud-coop-squad')!;
+    this.pointerHintEl = this.hudLayer.querySelector('#hud-pointer-hint')!;
+    this.emfPanelEl = this.hudLayer.querySelector('#hud-emf-panel')!;
+    this.emfStatusEl = this.hudLayer.querySelector('#hud-emf-status')!;
+    this.emfBars = Array.from(this.hudLayer.querySelectorAll('#hud-emf-bars .emf-bar'));
+    this.emfArrowEl = this.hudLayer.querySelector('#hud-emf-arrow')!;
+    this.emfDistEl = this.hudLayer.querySelector('#hud-emf-dist')!;
+    this.emfKeySpanEl = this.hudLayer.querySelector('#hud-emf-key')!;
+    this.cellKeySpanEl = this.hudLayer.querySelector('#hud-cell-key')!;
+    this.controlsStripEl = this.hudLayer.querySelector('#hud-controls-strip')!;
+    this.keyAlmondEl = this.hudLayer.querySelector('#key-almond')!;
+    this.keyMedkitEl = this.hudLayer.querySelector('#key-medkit')!;
+    this.keyBatteryEl = this.hudLayer.querySelector('#key-battery')!;
+    this.minimapWrapEl = this.hudLayer.querySelector('#hud-minimap-wrap')!;
+    this.minimapCanvas = this.hudLayer.querySelector('#minimap-canvas')!;
+    this.promptEl = this.hudLayer.querySelector('#hud-prompt')!;
+    this.almondCountEl = this.hudLayer.querySelector('#hud-almond-count')!;
+    this.medkitCountEl = this.hudLayer.querySelector('#hud-medkit-count')!;
+    this.batteryCountEl = this.hudLayer.querySelector('#hud-battery-count')!;
+    this.almondLabelEl = this.hudLayer.querySelector('#hud-almond-lbl')!;
+    this.medkitLabelEl = this.hudLayer.querySelector('#hud-medkit-lbl')!;
+    this.batteryLabelEl = this.hudLayer.querySelector('#hud-battery-lbl')!;
+    this.breathMeterEl = this.hudLayer.querySelector('#hud-breath-meter')!;
+    this.breathLblEl = this.hudLayer.querySelector('#hud-breath-lbl')!;
+    this.breathValEl = this.hudLayer.querySelector('#hud-breath-val')!;
+    this.breathFillEl = this.hudLayer.querySelector('#hud-breath-fill')!;
+    this.filmKickerEl = this.filmOverlayEl.querySelector('#film-kicker')!;
+    this.filmSubEl = this.filmOverlayEl.querySelector('#film-sub')!;
+    this.filmSkipEl = this.filmOverlayEl.querySelector('#film-skip')!;
+    this.laKickerEl = this.nostalgicEl.querySelector('#la-kicker')!;
+    this.laBodyEl = this.nostalgicEl.querySelector('#la-body')!;
+    this.laSkipEl = this.nostalgicEl.querySelector('#la-skip')!;
+    this.laSkipEl.style.pointerEvents = 'auto';
+    this.laSkipEl.style.cursor = 'pointer';
+    this.laSkipEl.addEventListener('click', () => this.engine.skipCutscene());
+
+    this.syncHudKeyLabels();
+
+    this.hudLayer.querySelector('#slot-almond')?.addEventListener('click', () => this.engine.useAlmondWater());
+    this.hudLayer.querySelector('#slot-medkit')?.addEventListener('click', () => this.engine.useMedkit());
+    this.hudLayer.querySelector('#slot-battery')?.addEventListener('click', () => this.engine.useBatteryItem());
+
+    this.touchSprintBtn = this.touchLayer.querySelector('#t-sprint')!;
+    this.touchCrouchBtn = this.touchLayer.querySelector('#t-crouch')!;
+    this.touchLightBtn = this.touchLayer.querySelector('#t-light')!;
+    this.touchUseBtn = this.touchLayer.querySelector('#t-use')!;
+
+    this.setupTouchEvents();
+  }
+
+  private syncAutoTouchMode(): void {
+    const detected = crazyGames.isMobileOrTablet();
+    if (detected !== this.touchEnabled) {
+      this.touchEnabled = detected;
+      if (!detected) {
+        const ctrl = this.engine.getPlayerController();
+        ctrl.setTouchMove(0, 0);
+        ctrl.setTouchSprint(false);
+        ctrl.setTouchCrouch(false);
+      }
+    }
+    this.root.classList.toggle('is-mobile-device', this.touchEnabled);
+    this.touchLayer.classList.toggle('hidden', !this.touchEnabled || this.overlay !== 'hud');
+  }
+
+  private setupTouchEvents(): void {
+    const pad = this.touchLayer.querySelector('#touch-pad-left') as HTMLDivElement;
+    const stick = this.touchLayer.querySelector('#touch-stick') as HTMLDivElement;
+    let activeId: number | null = null;
+
+    const updateStickFromClient = (clientX: number, clientY: number) => {
+      const rect = pad.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxR = rect.width * 0.4;
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const d = Math.hypot(dx, dy);
+      if (d > maxR) {
+        dx = (dx / d) * maxR;
+        dy = (dy / d) * maxR;
+      }
+      stick.style.transform = `translate(${dx}px, ${dy}px)`;
+      this.engine.getPlayerController().setTouchMove(dx / maxR, -dy / maxR);
+    };
+
+    pad.addEventListener('pointerdown', (e) => {
+      activeId = e.pointerId;
+      pad.setPointerCapture?.(e.pointerId);
+      updateStickFromClient(e.clientX, e.clientY);
+    });
+
+    pad.addEventListener('pointermove', (e) => {
+      if (activeId !== e.pointerId) return;
+      updateStickFromClient(e.clientX, e.clientY);
+    });
+
+    const resetStick = () => {
+      activeId = null;
+      stick.style.transform = 'translate(0px, 0px)';
+      this.engine.getPlayerController().setTouchMove(0, 0);
+    };
+    pad.addEventListener('pointerup', resetStick);
+    pad.addEventListener('pointercancel', resetStick);
+
+    // Right/center-area touch-drag look on game canvas for mobile & tablet players
+    const gameCanvas = document.getElementById('game-canvas');
+    let lookTouchId: number | null = null;
+    let lastLookX = 0;
+    let lastLookY = 0;
+    gameCanvas?.addEventListener('touchstart', (e) => {
+      this.syncAutoTouchMode();
+      if (!this.touchEnabled || this.overlay !== 'hud' || lookTouchId !== null) return;
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.clientX >= window.innerWidth * 0.25) {
+          lookTouchId = t.identifier;
+          lastLookX = t.clientX;
+          lastLookY = t.clientY;
+          break;
+        }
+      }
+    }, { passive: true });
+    gameCanvas?.addEventListener('touchmove', (e) => {
+      if (!this.touchEnabled || this.overlay !== 'hud' || lookTouchId === null) return;
+      const touch = Array.from(e.changedTouches).find((t) => t.identifier === lookTouchId);
+      if (!touch) return;
+      const dx = touch.clientX - lastLookX;
+      const dy = touch.clientY - lastLookY;
+      lastLookX = touch.clientX;
+      lastLookY = touch.clientY;
+      this.engine.getPlayerController().applyLookDelta(
+        dx * 1.35,
+        dy * 1.25 * (this.settings.invertY ? -1 : 1),
+        this.settings.sensitivity,
+      );
+    }, { passive: true });
+    const resetLookTouch = (e: TouchEvent) => {
+      if (Array.from(e.changedTouches).some((t) => t.identifier === lookTouchId)) {
+        lookTouchId = null;
+      }
+    };
+    gameCanvas?.addEventListener('touchend', resetLookTouch, { passive: true });
+    gameCanvas?.addEventListener('touchcancel', resetLookTouch, { passive: true });
+
+    this.touchUseBtn.addEventListener('click', () => {
+      const binds = normalizeKeyBindings(this.settings.keybinds);
+      this.engine.handleActionKey(binds.interact);
+    });
+    this.touchSprintBtn.addEventListener('click', () => {
+      const ctrl = this.engine.getPlayerController();
+      ctrl.setTouchSprint(!ctrl.getTouchStates().sprint);
+    });
+    this.touchCrouchBtn.addEventListener('click', () => {
+      const ctrl = this.engine.getPlayerController();
+      ctrl.setTouchCrouch(!ctrl.getTouchStates().crouch);
+    });
+    this.touchLightBtn.addEventListener('click', () => {
+      const binds = normalizeKeyBindings(this.settings.keybinds);
+      this.engine.handleActionKey(binds.flashlight);
+    });
+    this.touchLayer.querySelector('#t-emf')?.addEventListener('click', () => {
+      const binds = normalizeKeyBindings(this.settings.keybinds);
+      this.engine.handleActionKey(binds.emf);
+    });
+    this.touchLayer.querySelector('#t-map')?.addEventListener('click', () => {
+      const binds = normalizeKeyBindings(this.settings.keybinds);
+      this.engine.handleActionKey(binds.minimap);
+    });
+    this.touchLayer.querySelector('#t-pause')?.addEventListener('click', () => {
+      this.engine.setMode('paused');
+      this.showPause();
+    });
+  }
+
+  showNotification(msg: string): void {
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.remove('hidden');
+    window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
+      this.toastEl.classList.add('hidden');
+    }, 3400);
+  }
+
+  updateHud(hud: HudSnapshot): void {
+    if (this.overlay !== 'hud') return;
+    const t = getUiStrings(this.settings.language);
+
+    const mins = String(Math.floor(hud.elapsedSeconds / 60)).padStart(2, '0');
+    const secs = String(Math.floor(hud.elapsedSeconds % 60)).padStart(2, '0');
+    const corrupt = hud.glitchIntensity > 0.55 && Math.random() < 0.45;
+    this.recTimeEl.textContent = corrupt ? `--:-- // ERR` : `${mins}:${secs}`;
+
+    this.levelTitleEl.textContent = `${hud.level.code} — ${hud.level.name}`;
+    this.levelMetaEl.textContent = `${hud.isHiding ? t.concealed : hud.isCrouching ? t.crouching : t.standing}`;
+    this.camTelemetryEl.textContent = `CELL ${hud.flashlightOn ? `${Math.round(hud.battery)}%` : 'OFF'} • ${hud.glitchIntensity > 0.35 ? t.signalGlitch : t.signalOk}`;
+
+    // Always-visible corner Quest / Objective indicator + connected task checklist (hidden if user clicked Skip during intro)
+    const hideSkippedIntroText =
+      (hud.prologueStage === 'intro' || hud.prologueStage === 'level0_landing') && Boolean(hud.introSkipped);
+    const q = formatQuestText(hud, this.settings.language);
+    const checklist = formatQuestSteps(hud, this.settings.language);
+    this.questKickerEl.textContent = t.questCornerTitle;
+    this.questTextEl.textContent = q.label;
+    this.questBoxEl.className =
+      'quest-corner' +
+      (checklist.tone === 'ready' ? ' ready' : checklist.tone === 'boss' ? ' boss' : '') +
+      (hideSkippedIntroText ? ' hidden' : '');
+    if (checklist.steps.length > 0 && !hideSkippedIntroText) {
+      this.questStepsEl.classList.remove('hidden');
+      this.questStepsEl.innerHTML = checklist.steps
+        .map((st) => `<div class="quest-step-item ${st.done ? 'done' : ''}">${st.done ? '✓' : '○'} ${st.label}</div>`)
+        .join('');
+    } else {
+      this.questStepsEl.classList.add('hidden');
+      this.questStepsEl.innerHTML = '';
+    }
+    this.objectiveEl.textContent = '';
+
+    this.almondLabelEl.textContent = t.itemAlmond;
+    this.medkitLabelEl.textContent = t.itemMedkit;
+    this.batteryLabelEl.textContent = t.itemCell;
+
+    // Glitch tear FX
+    this.glitchLayer.style.opacity = String(Math.min(0.85, hud.glitchIntensity * 0.9));
+    this.glitchLayer.classList.toggle('tearing', hud.glitchIntensity > 0.16);
+
+    // Optional toggles (disabled by default for realism)
+    this.emfPanelEl.classList.toggle('hidden', !this.settings.showEmf);
+    this.minimapWrapEl.classList.toggle('hidden', !this.settings.showMinimap);
+
+    this.emfStatusEl.textContent = hud.emfDanger ? t.emfInterference : t.emfNominal;
+    this.emfStatusEl.style.color = hud.emfDanger ? 'var(--accent-danger)' : 'var(--text-muted)';
+    const activeBars = Math.round(hud.emfValue * 5);
+    this.emfBars.forEach((bar, i) => {
+      bar.className = 'emf-bar';
+      if (i < activeBars) {
+        bar.classList.add(hud.emfDanger ? 'active-danger' : 'active-safe');
+      }
+    });
+
+    const deg = (hud.exitAngleRad * 180) / Math.PI;
+    this.emfArrowEl.style.display = 'inline-block';
+    this.emfArrowEl.style.transform = `rotate(${Math.round(deg)}deg)`;
+    this.emfDistEl.textContent = `${Math.round(hud.exitDistance)}m`;
+
+    // Prompt
+    if (hud.promptText) {
+      this.promptEl.textContent = hud.promptText;
+      this.promptEl.classList.remove('hidden');
+    } else {
+      this.promptEl.classList.add('hidden');
+    }
+
+    // Cutscene film overlay, optical screen blur & HUD dimming during multi-perspective fall
+    const inCutscene = Boolean(hud.cutscene?.active);
+    this.filmOverlayEl.classList.toggle('hidden', !inCutscene);
+    this.hudLayer.classList.toggle('hidden', inCutscene && hud.cutscene.phase !== 'ground_recovery');
+    const gameCanvas = document.getElementById('game-canvas') as HTMLElement | null;
+    if (gameCanvas) {
+      gameCanvas.style.filter = hud.cutsceneBlurPx > 0.15 ? `blur(${hud.cutsceneBlurPx}px)` : '';
+    }
+    if (inCutscene) {
+      this.filmOverlayEl.style.opacity = String(Math.max(0.25, hud.cutscene.filmFlashAlpha));
+      this.filmKickerEl.textContent = `${t.cutsceneKicker} // ${hud.level.code}`;
+      this.filmSubEl.textContent =
+        hud.cutscene.phase === 'noclip_breach'
+          ? hud.cutscene.variant === 'la_road'
+            ? t.cutsceneSubRoadFreeze
+            : t.cutsceneSubCityFall
+          : hud.cutscene.phase === 'reality_descent'
+            ? t.cutsceneSubMemories
+            : t.cutsceneSubWake;
+      this.filmSkipEl.classList.add('hidden');
+      this.filmSkipEl.textContent = t.cutsceneSkip;
+    }
+
+    // Subtle cinematic intro captions for Scenes 1–8 (`intro` & `level0_landing`), omitted if skipped directly to collapsing corridor
+    const inResidentialIntro = hud.prologueStage === 'intro' || hud.prologueStage === 'level0_landing';
+    this.nostalgicEl.classList.toggle('hidden', !inResidentialIntro || Boolean(hud.introSkipped));
+    if (inResidentialIntro && !hud.introSkipped) {
+      const s = hud.introScene ?? 1;
+      const kickers: Record<number, string> = {
+        1: 'LOS ANGELES // LATE EVENING — OAKRIDGE',
+        2: 'OAKRIDGE RESIDENCE // MAIN LOBBY',
+        3: 'APARTMENT 1B // ENTRYWAY',
+        4: 'APARTMENT 1B // KITCHEN & LIVING ROOM',
+        5: 'APARTMENT 1B // 22:18',
+        6: 'CONNECTING HALLWAY // 60 HZ',
+        7: 'CONNECTING HALLWAY // BREACH',
+        8: 'LEVEL 0 // THE LOBBY',
+      };
+      const captions: Record<number, string> = {
+        1: 'Late evening over Los Angeles—the river gleaming beneath the skyline down toward quiet Oakridge Street.',
+        2: 'Front door clicks open. Mailboxes along the wall, dim lobby sconces, apartment 1B down the hall.',
+        3: 'Familiar walls, dropped keys, coat on the rack. Finally home after a long evening on campus.',
+        4: 'Tap water from the sink, a warm lamp in the living room, textbooks still waiting on the table.',
+        5: 'A brief dip in the living room bulb... and a muffled thud somewhere down the dark hall.',
+        6: 'The hallway light came on by itself. The bathroom door sits cracked open. The hall looks longer than before.',
+        7: 'Soft hardwood splinters underfoot—falling straight through the floor toward humming yellow light.',
+        8: 'The street and apartment are gone. Damp yellow carpet and endless 60 Hz fluorescent lights.',
+      };
+      this.laKickerEl.textContent = kickers[s] ?? t.laKicker;
+      this.laBodyEl.textContent = captions[s] ?? t.laMonologue;
+      const canSkipToCorridor = hud.prologueStage === 'intro' && hud.elapsedSeconds < 122.0;
+      const req = hud.introSkipRequired ?? 1;
+      const votes = hud.introSkipVotes ?? 0;
+      this.laSkipEl.classList.toggle('hidden', !canSkipToCorridor);
+      this.laSkipEl.textContent =
+        req > 1 ? `[SPACE / CLICK] SKIP (${votes}/${req})` : t.laSkipHint;
+    }
+
+    // Finite stamina breath gauge (subtle strip when actively exerted or exhausted)
+    const showBreath = hud.stamina < 98.5 || hud.staminaExhausted;
+    this.breathMeterEl.classList.toggle('visible', showBreath);
+    this.breathMeterEl.classList.toggle('exhausted', hud.staminaExhausted);
+    this.breathLblEl.textContent = t.breathLbl;
+    this.breathValEl.textContent = `${Math.round(hud.stamina)}%`;
+    this.breathFillEl.style.width = `${Math.max(0, Math.min(100, hud.stamina)).toFixed(1)}%`;
+
+    // Organic physiological warnings + Cooperative Console status
+    const warnings: string[] = [];
+    if ((hud.coopConsolesTotal ?? 0) > 0 && !hud.coopConsolesUnlocked) {
+      warnings.push(`SYNC CONSOLES (${hud.coopConsolesActive ?? 0}/${hud.coopConsolesTotal})`);
+    }
+    if (hud.localDowned) warnings.push('DOWNED — NEED REVIVE [E]');
+    if (hud.health < hud.maxHealth) warnings.push(hud.health <= 1 ? t.criticalTrauma : t.injured);
+    if (hud.staminaExhausted) warnings.push(t.exhausted);
+    else if (hud.stamina < 30) warnings.push(t.winded);
+    if (hud.sanity < 45) warnings.push(t.disoriented);
+    if (hud.battery < 18 && hud.flashlightOn) warnings.push(t.lowCell);
+    this.camConditionEl.textContent = warnings.join(' • ');
+
+    // Squad Co-Op HUD Roster
+    const hasSquad = Boolean(hud.coopPlayers && hud.coopPlayers.length > 0 && hud.coopRoomCode);
+    this.squadHudEl.classList.toggle('hidden', !hasSquad);
+    if (hasSquad && hud.coopPlayers) {
+      const chatAllowed = !crazyGames.isChatDisabled();
+      this.squadHudEl.innerHTML =
+        `<div style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-bottom:2px;">SQUAD ${hud.coopRoomCode} (${hud.coopPlayers.length}/4)${chatAllowed ? ' · [T] PING' : ''}</div>` +
+        hud.coopPlayers
+          .map((p) => {
+            const spec = SUIT_COLOR_CATALOG[p.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
+            const hpStr = p.downed ? 'DOWN' : `${p.health}/${p.maxHealth}HP`;
+            return `<div class="coop-hud-member ${p.downed ? 'downed' : ''}" style="border-left-color:${spec.cssHex};">
+              <span>${p.name}${p.isHost ? ' ★' : ''}</span>
+              <span style="opacity:0.8;">${hpStr}</span>
+            </div>`;
+          })
+          .join('');
+    }
+
+    const passiveCutscene =
+      hud.prologueStage === 'intro' ||
+      hud.prologueStage === 'level0_landing' ||
+      Boolean(hud.cutscene?.active);
+
+    if (this.touchEnabled) {
+      this.touchLayer.classList.toggle('touch-in-cutscene', passiveCutscene);
+      if (passiveCutscene) {
+        const ctrl = this.engine.getPlayerController();
+        ctrl.setTouchMove(0, 0);
+        ctrl.setTouchSprint(false);
+      } else {
+        const touchStates = this.engine.getPlayerController().getTouchStates();
+        this.touchSprintBtn.classList.toggle('is-active', touchStates.sprint);
+        this.touchCrouchBtn.classList.toggle('is-active', hud.isCrouching);
+        this.touchLightBtn.classList.toggle('is-active', hud.flashlightOn);
+        this.touchUseBtn.classList.toggle('is-prompt-ready', Boolean(hud.promptText));
+      }
+    }
+
+    const showPointerHint =
+      this.overlay === 'hud' &&
+      !this.touchEnabled &&
+      hud.prologueStage !== 'intro' &&
+      hud.prologueStage !== 'level0_landing' &&
+      !hud.cutscene.active &&
+      (Boolean(hud.onboardingHint) || !hud.pointerLocked);
+    if (showPointerHint) {
+      this.pointerHintEl.textContent =
+        hud.onboardingHint ?? 'Click viewport to lock mouse · [Esc] Pause & Settings';
+    }
+    this.pointerHintEl.classList.toggle('hidden', !showPointerHint);
+
+    this.almondCountEl.textContent = String(hud.inventory.almondWater);
+    this.medkitCountEl.textContent = String(hud.inventory.medkits);
+    this.batteryCountEl.textContent = String(hud.inventory.batteries);
+
+    this.damageVig.style.opacity = String(hud.damageFlash * 0.78);
+    this.sanityVig.style.opacity = String(Math.max(hud.sanityGlitch * 0.85, hud.glitchIntensity * 0.45));
+  }
+
+  showLorePopup(title: string, text: string): void {
+    const t = getUiStrings(this.settings.language);
+    if (document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    this.engine.setMode('paused');
+    this.loreHost.innerHTML = `
+      <div class="lore-modal interactive">
+        <div class="lore-card">
+          <div class="menu-kicker">${title}</div>
+          <p>${text}</p>
+          <button class="btn btn-primary" id="btn-close-lore" type="button">
+            <span>${t.storeArchiveBtn}</span>
+            <span class="btn-tag">[CLICK]</span>
+          </button>
+        </div>
+      </div>
+    `;
+    this.loreHost.querySelector('#btn-close-lore')?.addEventListener('click', () => {
+      this.loreHost.innerHTML = '';
+      this.engine.setMode('playing');
+    });
+  }
+
+  private setOverlayMode(next: ActiveOverlay): void {
+    if (next !== 'settings') {
+      this.cancelKeybindCapture();
+    }
+    if (next !== 'coop' && next !== 'join_party') {
+      this.hazmatShowcase.detachAndDispose();
+    }
+    this.overlay = next;
+    this.overlayOpenedAt = performance.now();
+    const isHud = next === 'hud';
+    this.hudLayer.classList.toggle('hidden', !isHud);
+    if (!isHud) {
+      this.filmOverlayEl.classList.add('hidden');
+      this.nostalgicEl.classList.add('hidden');
+      const ctrl = this.engine.getPlayerController();
+      ctrl.setTouchMove(0, 0);
+      ctrl.setTouchSprint(false);
+      const gameCanvas = document.getElementById('game-canvas') as HTMLElement | null;
+      if (gameCanvas) gameCanvas.style.filter = '';
+    }
+    this.syncAutoTouchMode();
+    if (isHud) {
+      this.modalHost.innerHTML = '';
+      this.syncHudKeyLabels();
+    }
+  }
+
+  private cancelKeybindCapture(): void {
+    this.cleanupKeybindCapture?.();
+    this.cleanupKeybindCapture = null;
+    this.listeningBindAction = null;
+  }
+
+  private syncHudKeyLabels(): void {
+    const binds = normalizeKeyBindings(this.settings.keybinds);
+    const kMove = `${formatKeyCodeLabel(binds.moveForward)}${formatKeyCodeLabel(binds.moveLeft)}${formatKeyCodeLabel(binds.moveBackward)}${formatKeyCodeLabel(binds.moveRight)}`;
+    const kSprint = formatKeyCodeLabel(binds.sprint);
+    const kFlash = formatKeyCodeLabel(binds.flashlight);
+    const kUse = formatKeyCodeLabel(binds.interact);
+    const kCrouch = formatKeyCodeLabel(binds.crouch);
+    const kEmf = formatKeyCodeLabel(binds.emf);
+    const kMap = formatKeyCodeLabel(binds.minimap);
+    const kDrink = formatKeyCodeLabel(binds.almondWater);
+    const kMed = formatKeyCodeLabel(binds.medkit);
+    const kBat = formatKeyCodeLabel(binds.battery);
+
+    if (this.emfKeySpanEl) this.emfKeySpanEl.textContent = `EMF [${kEmf}]`;
+    if (this.cellKeySpanEl) this.cellKeySpanEl.textContent = `CELL [${kFlash} / RMB]`;
+    if (this.keyAlmondEl) this.keyAlmondEl.textContent = `[${kDrink}]`;
+    if (this.keyMedkitEl) this.keyMedkitEl.textContent = `[${kMed}]`;
+    if (this.keyBatteryEl) this.keyBatteryEl.textContent = `[${kBat}]`;
+    if (this.controlsStripEl) {
+      this.controlsStripEl.textContent = `[${kMove}] Move · [${kSprint}] Run · [${kFlash} / RMB] Light · [${kUse}] Use · [${kCrouch}] Crouch · [${kEmf}] EMF · [${kMap}] Map · [Esc] Menu`;
+    }
+  }
+
+  /**
+   * Persists active SaveData AND synchronizes the active SaveSlotRecord + checkpoint
+   * safely to localStorage & CrazyGames Data module without overwriting other slots.
+   */
+  persistActiveSave(): void {
+    writeSaveData(this.save);
+    try {
+      crazyGames.setDataItem('backrooms_archive_100_save_v1', JSON.stringify(this.save));
+    } catch {
+      // ignore
+    }
+
+    const activeId = this.save.activeSlotId;
+    if (!activeId) return;
+    const slots = loadSaveSlots();
+    const existing = slots.find((s) => s.slotId === activeId);
+    if (!existing) return;
+
+    const coop = this.engine.getCoopState();
+    const activeLvl = this.engine.getActiveLevelId();
+    const cp = activeLvl >= 0 ? this.engine.captureCheckpoint() : null;
+    const members = coop.active
+      ? coop.players.filter((p) => p.connected).map((p) => p.name)
+      : existing.partyMembers;
+
+    const nextSave: SaveData = {
+      ...this.save,
+      activeSlotId: existing.slotId,
+      currentLevel: activeLvl >= 0 ? activeLvl : this.save.currentLevel,
+      highestUnlocked: Math.max(existing.saveData.highestUnlocked, this.save.highestUnlocked),
+      completedLevels: [...this.save.completedLevels],
+      discoveredNotes: [...this.save.discoveredNotes],
+      collectedRelics: [...this.save.collectedRelics],
+      inventory: { ...this.save.inventory },
+      playerName: this.save.playerName ?? existing.hostName,
+      suitColor: this.save.suitColor ?? existing.saveData.suitColor ?? 'yellow',
+    };
+
+    upsertSaveSlot({
+      ...existing,
+      sessionMode: coop.active ? 'multiplayer' : existing.sessionMode,
+      hostName: this.save.playerName ?? existing.hostName,
+      partyMembers: members,
+      partyRoomCode: coop.active ? coop.roomCode : existing.partyRoomCode,
+      saveData: nextSave,
+      checkpoint: cp ?? existing.checkpoint,
+      lastPlayedAt: Date.now(),
+    });
+  }
+
+  private applySaveSlotToActive(slot: SaveSlotRecord): void {
+    const src = slot.saveData;
+    const nextSave = createDefaultSave();
+    nextSave.activeSlotId = slot.slotId;
+    nextSave.playMode = src.playMode;
+    nextSave.difficulty = src.difficulty;
+    nextSave.currentLevel = src.currentLevel;
+    nextSave.highestUnlocked = Math.max(src.highestUnlocked, src.currentLevel);
+    nextSave.unlockAllExplorer = this.save.unlockAllExplorer || src.playMode === 'test';
+    nextSave.completedLevels = [...src.completedLevels];
+    nextSave.discoveredNotes = [...src.discoveredNotes];
+    nextSave.collectedRelics = [...src.collectedRelics];
+    nextSave.inventory = { ...src.inventory };
+    nextSave.totalDeaths = src.totalDeaths;
+    nextSave.totalEscapes = src.totalEscapes;
+    nextSave.bestRunSeconds = src.bestRunSeconds;
+    nextSave.playerName = this.save.playerName || src.playerName || slot.hostName;
+    nextSave.suitColor = this.save.suitColor || src.suitColor || 'yellow';
+
+    this.save = nextSave;
+    writeSaveData(this.save);
+    this.engine.updateSaveRef(this.save);
+  }
+
+  private escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  showTitle(): void {
+    this.pendingSaveHostSlot = null;
+    this.setOverlayMode('title');
+    this.engine.loadLevelPreview(0);
+    this.engine.resetMenuTransition();
+    crazyGames.hideInviteButton();
+
+    this.modalHost.innerHTML = `
+      <div class="horror-title-backdrop interactive" id="title-backdrop">
+        <div class="horror-rec-badge">
+          <span class="rec-dot"></span>
+          <span>LEVEL 00 // 00:00:00:00</span>
+        </div>
+
+        <div class="title-stage">
+          <div class="title-serial">M.E.G. ARCHIVE // RECOVERED TAPE</div>
+          <h1 class="scary-title">BACKROOMS</h1>
+          <div class="title-rule"></div>
+          <p class="horror-subtitle">600 million square miles of randomly segmented empty rooms.</p>
+
+          <nav class="horror-menu-btns" aria-label="Main Menu">
+            <button class="horror-btn" id="btn-main-start" type="button">
+              <span class="horror-btn-label">START</span>
+            </button>
+
+            <button class="horror-btn" id="btn-main-party" type="button">
+              <span class="horror-btn-label">PARTY</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="title-corner-stamp">ARCHIVE EDITION</div>
+      </div>
+    `;
+
+    let navigating = false;
+    this.modalHost.querySelector('#btn-main-start')?.addEventListener('click', () => {
+      if (navigating) return;
+      navigating = true;
+      this.engine.triggerMenuEnterTransition();
+      const backdrop = this.modalHost.querySelector('#title-backdrop');
+      backdrop?.classList.add('entering');
+      window.setTimeout(() => {
+        if (this.overlay !== 'title') return;
+        if (this.engine.getCoopState().active) {
+          this.engine.leaveCoopRoom();
+        }
+        const savedSlots = loadSaveSlots();
+        const hasContinue = savedSlots.length > 0 || this.save.highestUnlocked > 1 || this.save.currentLevel > 1;
+        if (hasContinue) {
+          this.showPlayScreen();
+          return;
+        }
+        this.save.playMode = 'story';
+        this.save.difficulty = 'survival';
+        const newSlot = createNewSaveSlot({
+          sessionMode: 'singleplayer',
+          hostName: this.save.playerName ?? 'Operative',
+          suitColor: this.save.suitColor ?? 'yellow',
+          playMode: 'story',
+          initialLevel: 0,
+          carryMetaFrom: this.save,
+        });
+        this.applySaveSlotToActive(newSlot);
+        this.engine.resetRunTimer();
+        this.setOverlayMode('hud');
+        this.engine.startLevel(-2, false);
+      }, 420);
+    });
+
+    this.modalHost.querySelector('#btn-main-party')?.addEventListener('click', () => {
+      if (navigating) return;
+      navigating = true;
+      this.returnToAfterModal = 'title';
+      this.pendingSaveHostSlot = null;
+      this.selectedCoopStartLevel = 0;
+      this.showCoopLobby();
+    });
+  }
+
+  showResumeScreen(): void {
+    this.setOverlayMode('resume');
+    this.engine.loadLevelPreview(0);
+    crazyGames.hideInviteButton();
+
+    const { slots, corrupted } = loadSaveSlotsResult();
+    const cardsHtml =
+      slots.length === 0
+        ? `<div class="side-dossier" style="text-align:center; padding:24px;">
+            <div style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);">NO SAVED TAPES FOUND IN ARCHIVE.</div>
+          </div>`
+        : slots
+            .map((slot) => {
+              const sData = slot.saveData;
+              const def = getLevelDefinition(Math.max(0, Math.min(30, sData.currentLevel)));
+              const isMp = slot.sessionMode === 'multiplayer';
+              const dtStr = new Date(slot.lastPlayedAt).toLocaleString(undefined, {
+                month: 'short',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+              });
+              const cleared = sData.completedLevels.filter((id) => id >= 0 && id <= 30).length;
+              const objTxt =
+                slot.checkpoint && slot.checkpoint.levelId === sData.currentLevel && def.requiredFuses > 0
+                  ? ` • Objectives: ${slot.checkpoint.fusesCollected}/${def.requiredFuses}`
+                  : '';
+              const membersTxt = isMp
+                ? `Party: ${(slot.partyMembers.length > 0 ? slot.partyMembers : [slot.hostName]).map((m) => this.escapeHtml(m)).join(', ')}`
+                : `Operative: ${this.escapeHtml(slot.hostName)}`;
+              const isEditing = this.editingRenameSlotId === slot.slotId;
+              const isConfirmDel = this.pendingDeleteSlotId === slot.slotId;
+
+              return `
+                <div class="save-slot-card ${isMp ? 'is-multiplayer' : ''}" data-slot-id="${slot.slotId}">
+                  <div class="save-slot-head">
+                    <div class="save-slot-title-wrap">
+                      ${
+                        isEditing
+                          ? `<input class="coop-input rename-slot-inp" data-rename-inp="${slot.slotId}" type="text" maxlength="28" value="${this.escapeHtml(slot.slotName)}" style="width:200px;padding:4px 8px;font-size:12px;" />
+                             <button class="btn btn-sm btn-primary" data-act="save-rename" data-id="${slot.slotId}" type="button">SAVE NAME</button>`
+                          : `<span class="save-slot-title">${this.escapeHtml(slot.slotName)}</span>`
+                      }
+                      <span class="save-badge ${isMp ? 'mp' : ''}">${isMp ? 'MULTIPLAYER PARTY' : 'SINGLEPLAYER'}</span>
+                      <span class="save-badge">CAMPAIGN</span>
+                    </div>
+                    <span style="font-family:var(--font-mono);font-size:10px;opacity:0.65;">${dtStr}</span>
+                  </div>
+                  <div class="save-slot-meta">
+                    <span><strong>${def.code}:</strong> ${this.escapeHtml(def.name)}</span>
+                    <span>Cleared: ${cleared}/31${objTxt}</span>
+                    <span>${membersTxt}</span>
+                  </div>
+                  <div class="save-slot-actions">
+                    <button class="btn btn-sm btn-primary" data-act="continue" data-id="${slot.slotId}" type="button">
+                      <span>CONTINUE GAME</span>
+                      <span class="btn-tag">${def.code}</span>
+                    </button>
+                    <button class="btn btn-sm" data-act="add-party" data-id="${slot.slotId}" type="button">
+                      <span>ADD PARTY MEMBERS</span>
+                      <span class="btn-tag">CO-OP 1–4</span>
+                    </button>
+                    ${
+                      !isEditing
+                        ? `<button class="btn btn-sm" data-act="rename" data-id="${slot.slotId}" type="button">RENAME</button>`
+                        : ''
+                    }
+                    <button class="btn btn-sm btn-danger" data-act="delete" data-id="${slot.slotId}" type="button">
+                      ${isConfirmDel ? 'CONFIRM DELETE' : 'DELETE'}
+                    </button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:860px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">M.E.G. ARCHIVE // SAVED SESSIONS</div>
+              <h2 class="menu-title">RESUME TAPE</h2>
+            </div>
+            <button class="btn btn-sm" id="btn-resume-back" type="button">← MENU</button>
+          </div>
+
+          ${
+            corrupted
+              ? `<div class="keybind-conflict-banner" style="margin-bottom:10px;">
+                  NOTICE: Corrupted save header recovered — a backup copy was preserved safely in storage.
+                </div>`
+              : ''
+          }
+
+          <div class="save-slots-list">${cardsHtml}</div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-resume-back')?.addEventListener('click', () => {
+      this.pendingDeleteSlotId = null;
+      this.editingRenameSlotId = null;
+      this.showTitle();
+    });
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.act;
+        const id = btn.dataset.id ?? '';
+        const slot = slots.find((s) => s.slotId === id);
+        if (!slot) return;
+
+        if (act === 'continue') {
+          this.pendingDeleteSlotId = null;
+          this.editingRenameSlotId = null;
+          this.pendingSaveHostSlot = null;
+          this.applySaveSlotToActive(slot);
+          this.engine.resetRunTimer();
+          this.setOverlayMode('hud');
+
+          const targetLvl = Math.max(0, Math.min(30, slot.saveData.currentLevel));
+          const cp = slot.checkpoint && slot.checkpoint.levelId === targetLvl ? slot.checkpoint : null;
+          if (slot.sessionMode === 'multiplayer') {
+            const code = this.engine.createCoopRoom(
+              this.save.playerName ?? slot.hostName,
+              this.save.suitColor ?? slot.saveData.suitColor ?? 'yellow',
+              targetLvl,
+            );
+            this.engine.restoreHostSavedLobby(targetLvl, cp, cp?.levelSeed);
+            this.engine.startCoopRun(targetLvl, this.save.playMode, {
+              preserveSavedCheckpoint: Boolean(cp),
+              levelSeed: cp?.levelSeed,
+            });
+            this.showNotification(`Resumed ${slot.slotName} (Party ${code})`);
+          } else {
+            if (this.engine.getCoopState().active) this.engine.leaveCoopRoom();
+            this.engine.startLevel(targetLvl, false, false, cp?.levelSeed, cp);
+            this.showNotification(`Resumed ${slot.slotName}`);
+          }
+          return;
+        }
+
+        if (act === 'add-party') {
+          this.pendingDeleteSlotId = null;
+          this.editingRenameSlotId = null;
+          this.applySaveSlotToActive(slot);
+          const targetLvl = Math.max(0, Math.min(30, slot.saveData.currentLevel));
+          const cp = slot.checkpoint && slot.checkpoint.levelId === targetLvl ? slot.checkpoint : null;
+          this.selectedCoopStartLevel = targetLvl;
+          this.pendingSaveHostSlot = slot;
+          this.returnToAfterModal = 'resume';
+          const code = this.engine.createCoopRoom(
+            this.save.playerName ?? slot.hostName,
+            this.save.suitColor ?? slot.saveData.suitColor ?? 'yellow',
+            targetLvl,
+          );
+          this.engine.restoreHostSavedLobby(targetLvl, cp, cp?.levelSeed);
+          this.showNotification(`Opened ${slot.slotName} Party Lobby (${code})`);
+          this.showCoopLobby();
+          return;
+        }
+
+        if (act === 'rename') {
+          this.editingRenameSlotId = slot.slotId;
+          this.pendingDeleteSlotId = null;
+          this.showResumeScreen();
+          const inp = this.modalHost.querySelector(`[data-rename-inp="${slot.slotId}"]`) as HTMLInputElement | null;
+          inp?.focus();
+          return;
+        }
+
+        if (act === 'save-rename') {
+          const inp = this.modalHost.querySelector(`[data-rename-inp="${slot.slotId}"]`) as HTMLInputElement | null;
+          if (inp) {
+            renameSaveSlot(slot.slotId, inp.value);
+          }
+          this.editingRenameSlotId = null;
+          this.showResumeScreen();
+          return;
+        }
+
+        if (act === 'delete') {
+          if (this.pendingDeleteSlotId !== slot.slotId) {
+            this.pendingDeleteSlotId = slot.slotId;
+            this.showResumeScreen();
+            return;
+          }
+          deleteSaveSlot(slot.slotId);
+          if (this.save.activeSlotId === slot.slotId) {
+            this.save.activeSlotId = undefined;
+            writeSaveData(this.save);
+          }
+          this.pendingDeleteSlotId = null;
+          this.showNotification(`Deleted save "${slot.slotName}"`);
+          this.showResumeScreen();
+        }
+      });
+    });
+  }
+
+  showPlayScreen(): void {
+    this.setOverlayMode('play');
+    this.engine.loadLevelPreview(0);
+    crazyGames.hideInviteButton();
+
+    const t = getUiStrings(this.settings.language);
+    this.save.playMode = 'story';
+    this.save.difficulty = 'survival';
+    const savedSlots = loadSaveSlots();
+    const canContinue = savedSlots.length > 0 || this.save.highestUnlocked > 1 || this.save.currentLevel > 1;
+    const resumeLevel = Math.max(0, Math.min(30, this.save.currentLevel || this.save.highestUnlocked));
+    const resumeDef = getLevelDefinition(resumeLevel);
+    const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
+    const mySpec = SUIT_COLOR_CATALOG[myColor] ?? SUIT_COLOR_CATALOG.yellow;
+    const myName = this.save.playerName ?? 'Operative';
+    const clearedCount = this.save.completedLevels.filter((id) => id >= 0 && id <= 30).length;
+    const logsCount = this.save.discoveredNotes.filter((id) => id >= 0 && id <= 30).length;
+    const coop = this.engine.getCoopState();
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:860px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">M.E.G. TERMINAL // DEPLOYMENT</div>
+              <h2 class="menu-title">SELECT PROTOCOL</h2>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button class="btn btn-sm" id="btn-play-settings" type="button">SETTINGS</button>
+              <button class="btn btn-sm" id="btn-play-back" type="button">
+                <span>← ${t.backBtn}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="play-hub-grid">
+            <div class="play-pillar">
+              <div>
+                <div class="menu-kicker">SOLO ARCHIVE</div>
+                <h3 class="play-pillar-title">SINGLEPLAYER</h3>
+                <p class="play-pillar-desc">
+                  Explore Levels 0–30 alone or begin in Oakridge Residence. Collect keys/breakers, survive entities, and reach the exit.
+                </p>
+              </div>
+
+              <div class="btn-stack">
+                ${
+                  canContinue
+                    ? `<button class="btn btn-primary" id="btn-sp-continue" type="button">
+                        <span>CONTINUE (${resumeDef.code})</span>
+                        <span class="btn-tag">RESUME</span>
+                      </button>`
+                    : ''
+                }
+                <button class="btn ${!canContinue ? 'btn-primary' : ''}" id="btn-sp-new" type="button">
+                  <span>NEW STORY (PROLOGUE)</span>
+                  <span class="btn-tag">INTRO → LVL 0</span>
+                </button>
+                ${
+                  savedSlots.length > 0
+                    ? `<button class="btn" id="btn-sp-saves" type="button">
+                        <span>SAVED TAPES (${savedSlots.length})</span>
+                        <span class="btn-tag">ARCHIVE</span>
+                      </button>`
+                    : ''
+                }
+              </div>
+            </div>
+
+            <div class="play-pillar">
+              <div>
+                <div class="menu-kicker">SQUAD UPLINK // MAX 4</div>
+                <h3 class="play-pillar-title">MULTIPLAYER PARTY</h3>
+                <p class="play-pillar-desc">
+                  Create a 1–4 operative party with a shareable Party Code, customize your Hazmat PPE suit, and survive shared levels together.
+                </p>
+              </div>
+
+              <div class="hazmat-preview-box">
+                <span class="suit-dot" style="width:14px;height:14px;background:${mySpec.cssHex};"></span>
+                <div style="font-family:var(--font-mono);font-size:11px;line-height:1.45;">
+                  <div style="color:#dfd6bc;">${myName}</div>
+                  <div style="color:${mySpec.cssHex};font-size:10px;opacity:0.86;">${mySpec.label.toUpperCase()}</div>
+                </div>
+              </div>
+
+              <div class="btn-stack">
+                ${
+                  coop.active
+                    ? `<button class="btn btn-primary" id="btn-mp-lobby" type="button">
+                        <span>RETURN TO YOUR PARTY (${coop.roomCode})</span>
+                        <span class="btn-tag">${coop.players.filter((p) => p.connected).length}/4</span>
+                      </button>`
+                    : `<button class="btn btn-primary" id="btn-mp-create-party" type="button">
+                        <span>CREATE PARTY</span>
+                        <span class="btn-tag">HOST 1–4</span>
+                      </button>
+                      <button class="btn" id="btn-mp-join-party" type="button">
+                        <span>JOIN PARTY</span>
+                        <span class="btn-tag">ENTER CODE</span>
+                      </button>`
+                }
+              </div>
+            </div>
+          </div>
+
+          <div class="archive-strip">
+            <span>CLEARED SECTORS: ${clearedCount} / 31</span>
+            <span>M.E.G. LOGS: ${logsCount} / 31</span>
+            <span>RELICS: ${this.save.collectedRelics.length} / 5</span>
+            <span>ESCAPES: ${this.save.totalEscapes}</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-play-back')?.addEventListener('click', () => {
+      this.showTitle();
+    });
+
+    this.modalHost.querySelector('#btn-play-settings')?.addEventListener('click', () => {
+      this.returnToAfterModal = 'play';
+      this.showSettings();
+    });
+
+    this.modalHost.querySelector('#btn-sp-saves')?.addEventListener('click', () => {
+      this.pendingDeleteSlotId = null;
+      this.editingRenameSlotId = null;
+      this.showResumeScreen();
+    });
+
+    this.modalHost.querySelector('#btn-sp-continue')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.pendingSaveHostSlot = null;
+      const slots = loadSaveSlots();
+      const latest = slots.find((s) => s.slotId === this.save.activeSlotId) ?? slots[0];
+      if (latest) {
+        this.applySaveSlotToActive(latest);
+        this.save.playMode = 'story';
+        this.save.difficulty = 'survival';
+        const targetLvl = Math.max(0, Math.min(30, latest.saveData.currentLevel));
+        const cp = latest.checkpoint && latest.checkpoint.levelId === targetLvl ? latest.checkpoint : null;
+        this.engine.resetRunTimer();
+        this.setOverlayMode('hud');
+        this.engine.startLevel(targetLvl, false, false, cp?.levelSeed, cp);
+        this.showNotification(`Resumed ${latest.slotName}`);
+        return;
+      }
+      this.save.playMode = 'story';
+      this.save.difficulty = 'survival';
+      writeSaveData(this.save);
+      this.engine.updateSaveRef(this.save);
+      this.setOverlayMode('hud');
+      this.engine.startLevel(resumeLevel, true, false);
+    });
+
+    this.modalHost.querySelector('#btn-sp-new')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.pendingSaveHostSlot = null;
+      this.save.playMode = 'story';
+      this.save.difficulty = 'survival';
+      const newSlot = createNewSaveSlot({
+        sessionMode: 'singleplayer',
+        hostName: this.save.playerName ?? 'Operative',
+        suitColor: this.save.suitColor ?? 'yellow',
+        playMode: 'story',
+        initialLevel: 0,
+        carryMetaFrom: this.save,
+      });
+      this.applySaveSlotToActive(newSlot);
+      this.engine.resetRunTimer();
+      this.setOverlayMode('hud');
+      this.engine.startLevel(-2, false);
+    });
+
+    this.modalHost.querySelector('#btn-mp-lobby')?.addEventListener('click', () => {
+      this.returnToAfterModal = 'play';
+      this.showCoopLobby();
+    });
+
+    this.modalHost.querySelector('#btn-mp-create-party')?.addEventListener('click', () => {
+      this.returnToAfterModal = 'play';
+      this.pendingSaveHostSlot = null;
+      this.selectedCoopStartLevel = 0;
+      const code = this.engine.createCoopRoom(myName, myColor, 0);
+      this.showNotification(`Party created — Code: ${code}`);
+      this.showCoopLobby();
+    });
+
+    this.modalHost.querySelector('#btn-mp-join-party')?.addEventListener('click', () => {
+      this.returnToAfterModal = 'play';
+      this.joinErrorMsg = '';
+      this.showJoinPartyModal();
+    });
+  }
+
+  refreshCoopState(): void {
+    const coop = this.engine.getCoopState();
+    if (coop.active && !coop.inLobby && (this.overlay === 'coop' || this.overlay === 'transition')) {
+      this.setOverlayMode('hud');
+      return;
+    }
+    if (this.overlay === 'coop') {
+      this.showCoopLobby();
+    }
+  }
+
+  private formatJoinFailure(reason: string | undefined, code: string): string {
+    if (reason === 'INVALID_CODE') {
+      return 'Invalid Party Code — enter a 4 to 8 character alphanumeric code (or paste an invite link).';
+    }
+    if (reason === 'ROOM_FULL') {
+      return `Party "${code}" is FULL (maximum 4 players reached).`;
+    }
+    if (reason === 'BAD_ROOM') {
+      return 'Multiplayer transport unavailable in this browser context.';
+    }
+    return `Party "${code}" was not found or has closed. Ask the Host to keep YOUR PARTY open (same browser tab/window or linked via WebRTC P2P below).`;
+  }
+
+  async handleInviteLaunch(roomCode: string): Promise<void> {
+    const clean = normalizePartyCode(roomCode);
+    this.joinCodeDraft = clean || roomCode.trim().toUpperCase();
+    const res = await this.engine.joinCoopRoom(
+      this.joinCodeDraft,
+      this.save.playerName ?? 'Operative',
+      this.save.suitColor ?? 'blue',
+    );
+    if (res.ok) {
+      this.joinErrorMsg = '';
+      this.showNotification(`Joined party ${this.joinCodeDraft}`);
+      if (!this.engine.getCoopState().inLobby) {
+        this.setOverlayMode('hud');
+      } else {
+        this.showCoopLobby();
+      }
+    } else {
+      this.joinErrorMsg = this.formatJoinFailure(res.reason, this.joinCodeDraft);
+      this.returnToAfterModal = 'title';
+      this.showJoinPartyModal();
+    }
+  }
+
+  showJoinPartyModal(): void {
+    this.setOverlayMode('join_party');
+    crazyGames.hideInviteButton();
+
+    const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
+    const myName = this.save.playerName ?? 'Operative';
+    const swatches = Object.values(SUIT_COLOR_CATALOG);
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:620px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">M.E.G. SQUAD UPLINK // MAX 4 OPERATIVES</div>
+              <h2 class="menu-title">JOIN PARTY</h2>
+            </div>
+            <button class="btn btn-sm" id="btn-join-back" type="button">← BACK</button>
+          </div>
+
+          <div class="coop-card">
+            <label style="font-family:var(--font-mono);font-size:10px;opacity:0.78;" for="join-code-inp">PARTY CODE OR INVITE LINK</label>
+            <input
+              class="coop-input"
+              id="join-code-inp"
+              type="text"
+              maxlength="140"
+              placeholder="ENTER PARTY CODE (E.G. BK7429) OR PASTE ?room= LINK"
+              value="${this.joinCodeDraft}"
+              style="font-size:14px; letter-spacing:0.16em; text-transform:uppercase;"
+              autocomplete="off"
+            />
+
+            ${
+              this.joinErrorMsg
+                ? `<div class="party-error-box" id="join-err-banner">${this.joinErrorMsg}</div>`
+                : '<div class="party-error-box hidden" id="join-err-banner"></div>'
+            }
+
+            <label style="font-family:var(--font-mono);font-size:10px;opacity:0.78;" for="join-name-inp">YOUR CALLSIGN</label>
+            <input class="coop-input" id="join-name-inp" type="text" maxlength="18" value="${myName}" />
+
+            <label style="font-family:var(--font-mono);font-size:10px;opacity:0.78;">HAZMAT SUIT PREVIEW & COLOR</label>
+            <div class="hazmat-showcase-wrap">
+              <div class="hazmat-showcase-stage compact" id="join-hazmat-showcase" aria-label="Automatic 360-Degree 3D Hazmat Suit Preview"></div>
+              <div class="hazmat-showcase-badge">360° AUTO-ROTATION // LIVE IN-GAME MODEL</div>
+            </div>
+            <div class="suit-swatch-row">
+              ${swatches
+                .map(
+                  (sw) => `<button class="suit-swatch ${sw.id === myColor ? 'active' : ''}" data-join-suit="${sw.id}" type="button">
+                    <span class="suit-dot" style="background:${sw.cssHex};"></span>
+                    <span>${sw.id.toUpperCase()}</span>
+                  </button>`,
+                )
+                .join('')}
+            </div>
+
+            <div class="btn-stack" style="margin-top:6px;">
+              <button class="btn btn-primary" id="btn-join-submit" type="button" ${this.joinPending ? 'disabled' : ''}>
+                <span>${this.joinPending ? 'CONNECTING TO PARTY...' : 'JOIN PARTY'}</span>
+                <span class="btn-tag">${this.joinPending ? 'WAIT' : 'CONNECT'}</span>
+              </button>
+            </div>
+
+            <details style="font-family:var(--font-mono);font-size:10px;opacity:0.84;margin-top:4px;">
+              <summary style="cursor:pointer;">Cross-Device Join via WebRTC Offer Token (Optional Remote Relay)</summary>
+              <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                <textarea class="coop-input" id="join-rtc-token-box" rows="2" placeholder="Paste Host Offer token here..."></textarea>
+                <button class="btn btn-sm" id="btn-join-rtc-accept" type="button">ACCEPT OFFER → GENERATE ANSWER TOKEN</button>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const joinStageEl = this.modalHost.querySelector('#join-hazmat-showcase') as HTMLElement | null;
+    if (joinStageEl) {
+      this.hazmatShowcase.attachTo(joinStageEl, myColor);
+    }
+
+    const codeInp = this.modalHost.querySelector('#join-code-inp') as HTMLInputElement;
+    const nameInp = this.modalHost.querySelector('#join-name-inp') as HTMLInputElement;
+    const errBox = this.modalHost.querySelector('#join-err-banner') as HTMLDivElement;
+
+    window.setTimeout(() => codeInp?.focus(), 40);
+
+    codeInp?.addEventListener('input', () => {
+      const cleaned = normalizePartyCode(codeInp.value);
+      this.joinCodeDraft = cleaned || codeInp.value.trim().toUpperCase();
+      if (this.joinErrorMsg) {
+        this.joinErrorMsg = '';
+        errBox?.classList.add('hidden');
+      }
+    });
+
+    nameInp?.addEventListener('change', () => {
+      this.engine.setCoopProfile(nameInp.value, this.save.suitColor ?? 'yellow');
+    });
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('[data-join-suit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextColor = btn.dataset.joinSuit as SuitColorId;
+        this.hazmatShowcase.setSuitColor(nextColor);
+        this.modalHost.querySelectorAll<HTMLButtonElement>('[data-join-suit]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.joinSuit === nextColor);
+        });
+        this.engine.setCoopProfile(nameInp?.value ?? myName, nextColor);
+      });
+    });
+
+    const submitJoin = async () => {
+      if (this.joinPending) return;
+      const normalized = normalizePartyCode(codeInp?.value ?? this.joinCodeDraft);
+      this.joinCodeDraft = normalized;
+      if (codeInp) codeInp.value = normalized;
+      if (!isValidPartyCode(normalized)) {
+        this.joinErrorMsg = this.formatJoinFailure('INVALID_CODE', normalized);
+        this.showJoinPartyModal();
+        return;
+      }
+
+      this.joinPending = true;
+      this.joinErrorMsg = '';
+      this.showJoinPartyModal();
+
+      const res = await this.engine.joinCoopRoom(
+        normalized,
+        nameInp?.value ?? myName,
+        this.save.suitColor ?? 'yellow',
+      );
+      this.joinPending = false;
+      if (this.overlay !== 'join_party') return;
+
+      if (res.ok) {
+        this.joinErrorMsg = '';
+        this.showNotification(`Connected to Party ${normalized}`);
+        if (!this.engine.getCoopState().inLobby) {
+          this.setOverlayMode('hud');
+        } else {
+          this.showCoopLobby();
+        }
+      } else {
+        this.joinErrorMsg = this.formatJoinFailure(res.reason, normalized);
+        this.showJoinPartyModal();
+      }
+    };
+
+    this.modalHost.querySelector('#btn-join-submit')?.addEventListener('click', () => {
+      void submitJoin();
+    });
+    codeInp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void submitJoin();
+      }
+    });
+
+    const rtcInp = this.modalHost.querySelector('#join-rtc-token-box') as HTMLTextAreaElement;
+    this.modalHost.querySelector('#btn-join-rtc-accept')?.addEventListener('click', async () => {
+      try {
+        const res = await this.engine.acceptWebRTCOffer(rtcInp?.value ?? '');
+        if (rtcInp) rtcInp.value = res.answerToken;
+        this.joinCodeDraft = res.roomCode;
+        if (codeInp) codeInp.value = res.roomCode;
+        this.showNotification(`Answer created for ${res.roomCode} — send back to Host, then click JOIN PARTY!`);
+      } catch {
+        this.joinErrorMsg = 'Invalid WebRTC Offer token. Copy the full token string from Host.';
+        this.showJoinPartyModal();
+      }
+    });
+
+    this.modalHost.querySelector('#btn-join-back')?.addEventListener('click', () => {
+      this.joinPending = false;
+      this.joinErrorMsg = '';
+      if (this.returnToAfterModal === 'play') this.showPlayScreen();
+      else this.showTitle();
+    });
+  }
+
+  showCoopLobby(): void {
+    this.setOverlayMode('coop');
+    const coop = this.engine.getCoopState();
+    const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
+    const mySpec = SUIT_COLOR_CATALOG[myColor] ?? SUIT_COLOR_CATALOG.yellow;
+    const myName = this.save.playerName ?? 'Operative';
+    const swatches = Object.values(SUIT_COLOR_CATALOG);
+    const localPlayer = coop.players.find((p) => p.id === coop.localId);
+    const connectedList = coop.players.filter((p) => p.connected);
+    const readyCount = connectedList.filter((p) => p.isHost || Boolean(p.ready)).length;
+
+    if (coop.active && coop.roomCode) {
+      crazyGames.showInviteButton(coop.roomCode);
+    } else {
+      crazyGames.hideInviteButton();
+    }
+
+    const maxUnlocked = Math.max(0, Math.min(30, this.save.highestUnlocked));
+    const levelOpts = [
+      { id: 0, label: 'Level 0 — The Lobby (Direct Fall Into Backrooms)' },
+      ...LEVELS_DATA.filter((l) => l.id >= 1 && l.id <= maxUnlocked).map((l) => ({
+        id: l.id,
+        label: `${l.code} — ${l.name}`,
+      })),
+    ];
+    if (!levelOpts.some((o) => o.id === this.selectedCoopStartLevel)) {
+      this.selectedCoopStartLevel = 0;
+    }
+
+    const slotRows = [0, 1, 2, 3].map((slotIdx) => {
+      const member = connectedList.find((p) => p.slotIndex === slotIdx);
+      if (!member) {
+        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1} // EMPTY</span><span>WAITING FOR PLAYER...</span></div>`;
+      }
+      const spec = SUIT_COLOR_CATALOG[member.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
+      const isMe = member.id === coop.localId;
+      const isMemberReady = member.isHost || Boolean(member.ready);
+      const roleTag = member.isHost ? 'HOST' : 'JOINED';
+      return `<div class="coop-slot">
+        <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span class="suit-dot" style="background:${spec.cssHex};"></span>
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${member.name}${isMe ? ' (YOU)' : ''}</strong>
+          <span style="opacity:0.62;font-size:10px;">${roleTag}</span>
+        </span>
+        <span class="ready-pill ${isMemberReady ? 'is-ready' : 'not-ready'}">${
+          member.isHost ? 'HOST ★' : isMemberReady ? 'READY ✓' : 'NOT READY'
+        }</span>
+      </div>`;
+    });
+
+    this.save.playMode = 'story';
+    this.save.difficulty = 'survival';
+    const resumedSlot = this.pendingSaveHostSlot;
+    const resumedDef = resumedSlot ? getLevelDefinition(Math.max(0, Math.min(30, resumedSlot.saveData.currentLevel))) : null;
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:880px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">M.E.G. SQUAD DEPLOYMENT // MAX 4 PLAYERS</div>
+              <h2 class="menu-title">${coop.active ? 'YOUR PARTY' : 'MULTIPLAYER PARTY'}</h2>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button class="btn btn-sm" id="btn-coop-settings" type="button">SETTINGS</button>
+              <button class="btn btn-sm" id="btn-coop-back" type="button">← BACK</button>
+            </div>
+          </div>
+
+          ${
+            resumedSlot && resumedDef
+              ? `<div class="resume-party-banner" style="margin-bottom:12px;">
+                  <span>
+                    <strong>RESUMING SAVED SESSION:</strong> ${this.escapeHtml(resumedSlot.slotName)} // ${resumedDef.code}: ${this.escapeHtml(resumedDef.name)}
+                    ${resumedSlot.checkpoint ? `(${resumedSlot.checkpoint.fusesCollected}/${resumedDef.requiredFuses} objectives preserved)` : ''}
+                  </span>
+                  <button class="btn btn-sm" id="btn-coop-clear-resume" type="button">START NEW SECTOR INSTEAD</button>
+                </div>`
+              : ''
+          }
+
+          <div class="coop-grid">
+            <div class="coop-card">
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">OPERATIVE PROFILE & HAZMAT PPE</div>
+              <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;" for="coop-name-inp">CALLSIGN</label>
+              <input class="coop-input" id="coop-name-inp" type="text" maxlength="18" value="${myName}" />
+
+              <div class="hazmat-showcase-wrap">
+                <div class="hazmat-showcase-stage" id="hazmat-showcase-stage" aria-label="Automatic 360-Degree 3D Hazmat Suit Showcase"></div>
+                <div class="hazmat-showcase-badge">360° AUTO-ROTATION // LIVE IN-GAME MODEL</div>
+                <div class="hazmat-showcase-meta">
+                  <div id="coop-suit-title" style="color:${mySpec.cssHex};font-weight:700;">${mySpec.label.toUpperCase()}</div>
+                  <div style="opacity:0.74;font-size:10px;">Sealed PPE Hood • Polycarbonate Visor • Dual P100 Respirator • PAPR Pack</div>
+                </div>
+              </div>
+
+              <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;">SUIT COLOR (PRESERVES MASK & VISOR)</label>
+              <div class="suit-swatch-row">
+                ${swatches
+                  .map(
+                    (sw) => `<button class="suit-swatch ${sw.id === myColor ? 'active' : ''}" data-suit="${sw.id}" type="button">
+                      <span class="suit-dot" style="background:${sw.cssHex};"></span>
+                      <span>${sw.id.toUpperCase()}</span>
+                    </button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="coop-card">
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">
+                PARTY ROSTER (${connectedList.length}/4 OPERATIVES · ${readyCount}/${connectedList.length} READY)
+              </div>
+
+              ${
+                coop.active
+                  ? `<div class="coop-room-badge">
+                      <div>
+                        <div style="font-size:9px;opacity:0.7;letter-spacing:0.14em;">PARTY CODE</div>
+                        <div class="party-code-display" id="coop-room-code-txt">${coop.roomCode}</div>
+                      </div>
+                      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                        <button class="btn btn-sm" id="btn-coop-copy-code" type="button">COPY PARTY CODE</button>
+                        <button class="btn btn-sm btn-primary" id="btn-coop-copy" type="button">INVITE FRIENDS</button>
+                        <button class="btn btn-sm btn-danger" id="btn-coop-leave" type="button">LEAVE PARTY</button>
+                      </div>
+                    </div>`
+                  : `<div style="display:flex;flex-direction:column;gap:8px;">
+                      <button class="btn btn-primary" id="btn-coop-create" type="button">
+                        <span>CREATE PARTY (1–4 PLAYERS)</span>
+                        <span class="btn-tag">HOST</span>
+                      </button>
+                      <button class="btn" id="btn-coop-open-join" type="button">
+                        <span>JOIN PARTY WITH CODE</span>
+                        <span class="btn-tag">ENTER CODE</span>
+                      </button>
+                    </div>`
+              }
+
+              <div class="coop-roster">
+                ${slotRows.join('')}
+              </div>
+
+              ${
+                coop.active && coop.isHost
+                  ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+                      <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;" for="coop-level-sel">STARTING SECTOR</label>
+                      <select class="coop-input" id="coop-level-sel" ${resumedSlot ? 'disabled' : ''}>
+                        ${levelOpts
+                          .map((o) => `<option value="${o.id}" ${o.id === this.selectedCoopStartLevel ? 'selected' : ''}>${o.label}</option>`)
+                          .join('')}
+                      </select>
+                      <button class="btn btn-primary" id="btn-coop-deploy" type="button" ${coop.startInProgress ? 'disabled' : ''}>
+                        <span>${
+                          coop.startInProgress
+                            ? 'INITIALIZING SESSION...'
+                            : resumedSlot
+                              ? `CONTINUE SAVE (${connectedList.length}/4 READY)`
+                              : coop.allReady
+                                ? `START GAME (${connectedList.length}/4 READY)`
+                                : `START GAME (${readyCount}/${connectedList.length} READY)`
+                        }</span>
+                        <span class="btn-tag">${resumedSlot ? 'RESUME' : 'LAUNCH'}</span>
+                      </button>
+                    </div>`
+                  : coop.active
+                    ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+                        <button class="btn ${localPlayer?.ready ? '' : 'btn-primary'}" id="btn-coop-ready" type="button">
+                          <span>${localPlayer?.ready ? 'READY ✓ (CLICK TO UNREADY)' : 'MARK AS READY'}</span>
+                          <span class="btn-tag">${localPlayer?.ready ? 'READY' : 'WAITING'}</span>
+                        </button>
+                        <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-emerald);">
+                          Connected to ${coop.roomCode} — Waiting for Host to click START GAME...
+                        </div>
+                      </div>`
+                    : ''
+              }
+
+              <details style="font-family:var(--font-mono);font-size:10px;opacity:0.82;margin-top:4px;">
+                <summary style="cursor:pointer;">Connection Guide & Cross-Device WebRTC P2P Relay</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                  <div style="opacity:0.8;line-height:1.45;">
+                    Same-browser tabs & invite links sync automatically. Cross-device remote play uses manual P2P WebRTC Offer/Answer tokens (no external matchmaking server):
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    <button class="btn btn-sm" id="btn-rtc-offer" type="button">1. CREATE OFFER</button>
+                    <button class="btn btn-sm" id="btn-rtc-accept" type="button">2. ACCEPT OFFER → ANSWER</button>
+                    <button class="btn btn-sm" id="btn-rtc-complete" type="button">3. APPLY ANSWER</button>
+                  </div>
+                  <textarea class="coop-input" id="rtc-token-box" rows="2" placeholder="Paste or copy WebRTC P2P Offer / Answer token here..."></textarea>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const coopStageEl = this.modalHost.querySelector('#hazmat-showcase-stage') as HTMLElement | null;
+    if (coopStageEl) {
+      this.hazmatShowcase.attachTo(coopStageEl, myColor);
+    }
+
+    const nameInp = this.modalHost.querySelector('#coop-name-inp') as HTMLInputElement;
+    nameInp?.addEventListener('change', () => {
+      this.engine.setCoopProfile(nameInp.value, this.save.suitColor ?? 'yellow');
+    });
+
+    this.modalHost.querySelector('#btn-coop-clear-resume')?.addEventListener('click', () => {
+      this.pendingSaveHostSlot = null;
+      this.engine.restoreHostSavedLobby(0, null);
+      this.selectedCoopStartLevel = 0;
+      this.showCoopLobby();
+    });
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('[data-suit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextColor = btn.dataset.suit as SuitColorId;
+        this.hazmatShowcase.setSuitColor(nextColor);
+        const nextSpec = SUIT_COLOR_CATALOG[nextColor];
+        const titleEl = this.modalHost.querySelector('#coop-suit-title') as HTMLElement | null;
+        if (titleEl && nextSpec) {
+          titleEl.textContent = nextSpec.label.toUpperCase();
+          titleEl.style.color = nextSpec.cssHex;
+        }
+        this.modalHost.querySelectorAll<HTMLButtonElement>('[data-suit]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.suit === nextColor);
+        });
+        this.engine.setCoopProfile(nameInp?.value ?? myName, nextColor);
+        if (!this.engine.getCoopState().active) {
+          this.showCoopLobby();
+        }
+      });
+    });
+
+    this.modalHost.querySelector('#btn-coop-create')?.addEventListener('click', () => {
+      this.pendingSaveHostSlot = null;
+      this.engine.createCoopRoom(nameInp?.value ?? myName, this.save.suitColor ?? 'yellow', this.selectedCoopStartLevel);
+      this.showCoopLobby();
+    });
+
+    this.modalHost.querySelector('#btn-coop-open-join')?.addEventListener('click', () => {
+      this.joinErrorMsg = '';
+      this.showJoinPartyModal();
+    });
+
+    this.modalHost.querySelector('#btn-coop-copy-code')?.addEventListener('click', () => {
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(coop.roomCode);
+      }
+      this.showNotification(`Party Code copied: ${coop.roomCode}`);
+    });
+
+    this.modalHost.querySelector('#btn-coop-copy')?.addEventListener('click', () => {
+      const url = crazyGames.createInviteUrl(coop.roomCode);
+      crazyGames.showInviteButton(coop.roomCode);
+      const navShare = (navigator as { share?: (d: { title: string; text: string; url: string }) => Promise<void> }).share;
+      if (typeof navShare === 'function') {
+        void navShare({
+          title: 'Join my Backrooms Party',
+          text: `Enter Party Code ${coop.roomCode} to explore together.`,
+          url,
+        }).catch(() => {
+          if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(url);
+        });
+      } else if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(url);
+      }
+      this.showNotification(`Invite link copied for Party ${coop.roomCode}`);
+    });
+
+    this.modalHost.querySelector('#btn-coop-leave')?.addEventListener('click', () => {
+      this.pendingSaveHostSlot = null;
+      this.engine.leaveCoopRoom();
+      this.showNotification('Left party.');
+      if (this.returnToAfterModal === 'play') this.showPlayScreen();
+      else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
+      else this.showTitle();
+    });
+
+    this.modalHost.querySelector('#btn-coop-ready')?.addEventListener('click', () => {
+      const nowReady = this.engine.toggleCoopReady();
+      this.showNotification(nowReady ? 'Marked READY!' : 'Marked NOT READY');
+      this.showCoopLobby();
+    });
+
+    this.modalHost.querySelector('#btn-coop-settings')?.addEventListener('click', () => {
+      this.returnToAfterModal = 'coop';
+      this.showSettings();
+    });
+
+    const lvlSel = this.modalHost.querySelector('#coop-level-sel') as HTMLSelectElement;
+    lvlSel?.addEventListener('change', () => {
+      this.selectedCoopStartLevel = Number(lvlSel.value);
+    });
+
+    this.modalHost.querySelector('#btn-coop-deploy')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().startInProgress) return;
+      const mode = 'story';
+      const activeCoop = this.engine.getCoopState();
+      const memberNames = activeCoop.players.filter((p) => p.connected).map((p) => p.name);
+
+      if (this.pendingSaveHostSlot) {
+        const slot = this.pendingSaveHostSlot;
+        this.pendingSaveHostSlot = null;
+        this.applySaveSlotToActive(slot);
+        this.save.playMode = mode;
+        this.save.difficulty = 'survival';
+        upsertSaveSlot({
+          ...slot,
+          sessionMode: 'multiplayer',
+          partyMembers: memberNames,
+          partyRoomCode: activeCoop.roomCode,
+          lastPlayedAt: Date.now(),
+        });
+        this.engine.updateSaveRef(this.save);
+        this.engine.resetRunTimer();
+        this.setOverlayMode('hud');
+        this.engine.startCoopRun(slot.saveData.currentLevel, mode, {
+          preserveSavedCheckpoint: Boolean(slot.checkpoint && slot.checkpoint.levelId === slot.saveData.currentLevel),
+          levelSeed: slot.checkpoint?.levelSeed,
+        });
+        return;
+      }
+
+      const startLvl = Math.max(0, this.selectedCoopStartLevel);
+      const newSlot = createNewSaveSlot({
+        sessionMode: 'multiplayer',
+        hostName: this.save.playerName ?? 'Operative',
+        suitColor: this.save.suitColor ?? 'yellow',
+        playMode: mode,
+        partyMembers: memberNames,
+        partyRoomCode: activeCoop.roomCode,
+        initialLevel: startLvl,
+        carryMetaFrom: this.save,
+      });
+      this.applySaveSlotToActive(newSlot);
+      this.save.playMode = mode;
+      this.save.difficulty = 'survival';
+      this.engine.resetRunTimer();
+      this.setOverlayMode('hud');
+      this.engine.startCoopRun(startLvl, mode);
+    });
+
+    // Optional manual cross-device WebRTC P2P relay buttons
+    const rtcBox = this.modalHost.querySelector('#rtc-token-box') as HTMLTextAreaElement;
+    this.modalHost.querySelector('#btn-rtc-offer')?.addEventListener('click', async () => {
+      try {
+        if (!this.engine.getCoopState().active) {
+          this.engine.createCoopRoom(nameInp?.value ?? myName, this.save.suitColor ?? 'yellow', this.selectedCoopStartLevel);
+        }
+        const offer = await this.engine.createWebRTCOffer(`peer_${Date.now()}`);
+        if (rtcBox) rtcBox.value = offer;
+        this.showNotification('WebRTC Offer generated — send to friend!');
+      } catch {
+        this.showNotification('WebRTC offer creation failed');
+      }
+    });
+    this.modalHost.querySelector('#btn-rtc-accept')?.addEventListener('click', async () => {
+      try {
+        const res = await this.engine.acceptWebRTCOffer(rtcBox?.value ?? '');
+        if (rtcBox) rtcBox.value = res.answerToken;
+        this.joinCodeDraft = res.roomCode;
+        this.showNotification('Answer token created — send back to Host, then join!');
+      } catch {
+        this.showNotification('Invalid Offer token');
+      }
+    });
+    this.modalHost.querySelector('#btn-rtc-complete')?.addEventListener('click', async () => {
+      try {
+        await this.engine.completeWebRTCAnswer('peer', rtcBox?.value ?? '');
+        this.showNotification('WebRTC P2P channel linked!');
+      } catch {
+        this.showNotification('Invalid Answer token');
+      }
+    });
+
+    this.modalHost.querySelector('#btn-coop-back')?.addEventListener('click', () => {
+      this.pendingSaveHostSlot = null;
+      if (this.returnToAfterModal === 'play') this.showPlayScreen();
+      else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
+      else this.showTitle();
+    });
+  }
+
+  showAtlas(): void {
+    this.setOverlayMode('atlas');
+    const t = getUiStrings(this.settings.language);
+
+    const matchesFilter = (lvl: (typeof LEVELS_DATA)[number]) => {
+      if (this.atlasFilter === 'office') return lvl.biome === 'lobby' || lvl.biome === 'office';
+      if (this.atlasFilter === 'pool') return lvl.biome === 'poolrooms' || lvl.biome === 'flooded';
+      if (this.atlasFilter === 'crimson') return lvl.biome === 'crimson' || lvl.biome === 'carnival';
+      if (this.atlasFilter === 'dark') return lvl.biome === 'darkness' || lvl.biome === 'void';
+      if (this.atlasFilter === 'industrial') return lvl.biome === 'warehouse' || lvl.biome === 'pipes' || lvl.biome === 'electrical';
+      return true;
+    };
+
+    const q = this.atlasSearch.trim().toLowerCase();
+    const filtered = LEVELS_DATA.filter((lvl) => {
+      if (!matchesFilter(lvl)) return false;
+      if (!q) return true;
+      return (
+        lvl.name.toLowerCase().includes(q) ||
+        lvl.code.toLowerCase().includes(q) ||
+        String(lvl.id) === q ||
+        lvl.biome.toLowerCase().includes(q)
+      );
+    });
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">${t.atlasKicker}</div>
+              <h2 class="menu-title">${t.atlasTitle}</h2>
+            </div>
+            <button class="btn btn-sm" id="btn-atlas-back" type="button">← ${t.backBtn}</button>
+          </div>
+
+          <div class="atlas-toolbar">
+            <input class="atlas-search" id="atlas-search" type="text" placeholder="${t.atlasSearchPh}" value="${this.atlasSearch}" />
+          </div>
+
+          <div class="filter-chips">
+            <button class="chip ${this.atlasFilter === 'all' ? 'active' : ''}" data-filter="all" type="button">${t.filterAll}</button>
+            <button class="chip ${this.atlasFilter === 'office' ? 'active' : ''}" data-filter="office" type="button">${t.filterOffice}</button>
+            <button class="chip ${this.atlasFilter === 'industrial' ? 'active' : ''}" data-filter="industrial" type="button">${t.filterIndustrial}</button>
+            <button class="chip ${this.atlasFilter === 'pool' ? 'active' : ''}" data-filter="pool" type="button">${t.filterPool}</button>
+            <button class="chip ${this.atlasFilter === 'crimson' ? 'active' : ''}" data-filter="crimson" type="button">${t.filterCrimson}</button>
+            <button class="chip ${this.atlasFilter === 'dark' ? 'active' : ''}" data-filter="dark" type="button">${t.filterDark}</button>
+          </div>
+
+          <div class="atlas-grid" id="atlas-grid">
+            ${filtered
+              .map((lvl) => {
+                const unlocked = this.save.unlockAllExplorer || lvl.id <= this.save.highestUnlocked;
+                const cleared = this.save.completedLevels.includes(lvl.id);
+                const noted = this.save.discoveredNotes.includes(lvl.id);
+                return `
+                  <div class="level-card ${unlocked ? '' : 'locked'}">
+                    <div>
+                      <div class="level-card-top">
+                        <span>${lvl.code}</span>
+                        <span>${lvl.survivalClass}</span>
+                      </div>
+                      <div class="level-card-name">${lvl.name}</div>
+                      <div class="level-card-desc">${lvl.description}</div>
+                    </div>
+                    <div class="level-card-foot">
+                      <span class="btn-tag">${cleared ? t.statusCleared : unlocked ? t.statusOpen : t.statusLocked}${noted ? ' • LOG' : ''}</span>
+                      ${
+                        unlocked
+                          ? `<button class="btn btn-sm btn-primary deploy-btn" data-id="${lvl.id}" type="button">${t.deployBtn}</button>`
+                          : `<span class="btn-tag">${t.reachLevel} ${lvl.id}</span>`
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    const searchInput = this.modalHost.querySelector('#atlas-search') as HTMLInputElement;
+    searchInput?.addEventListener('input', () => {
+      this.atlasSearch = searchInput.value;
+      this.showAtlas();
+      const refocused = this.modalHost.querySelector('#atlas-search') as HTMLInputElement;
+      if (refocused) {
+        refocused.focus();
+        refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+      }
+    });
+
+    this.modalHost.querySelector('#btn-atlas-back')?.addEventListener('click', () => {
+      if (this.returnToAfterModal === 'pause') this.showPause();
+      else if (this.returnToAfterModal === 'play') this.showPlayScreen();
+      else this.showTitle();
+    });
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        this.atlasFilter = chip.dataset.filter ?? 'all';
+        this.showAtlas();
+      });
+    });
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('.deploy-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.dataset.id);
+        this.setOverlayMode('hud');
+        this.engine.startLevel(id, false);
+      });
+    });
+  }
+
+  private startKeybindCapture(action: KeyBindAction): void {
+    this.cancelKeybindCapture();
+    this.listeningBindAction = action;
+    this.bindConflictMsg = '';
+    this.showSettings();
+
+    const attachAfterClick = window.setTimeout(() => {
+      if (this.overlay !== 'settings' || this.listeningBindAction !== action) return;
+
+      const handleCaptured = (nextCode: string | null) => {
+        if (!nextCode) return;
+        const binds = normalizeKeyBindings(this.settings.keybinds);
+        const conflict = findKeyBindConflict(binds, action, nextCode);
+        if (conflict) {
+          this.bindConflictMsg = `Conflict: ${formatKeyCodeLabel(nextCode)} is already bound to "${KEYBIND_LABELS[conflict].label}".`;
+          this.cancelKeybindCapture();
+          this.showSettings();
+          return;
+        }
+        binds[action] = nextCode;
+        this.settings.keybinds = binds;
+        this.bindConflictMsg = '';
+        this.cancelKeybindCapture();
+        writeSettings(this.settings);
+        this.engine.updateSettings(this.settings);
+        this.syncHudKeyLabels();
+        this.showNotification(`Bound "${KEYBIND_LABELS[action].label}" to ${formatKeyCodeLabel(nextCode)}`);
+        this.showSettings();
+      };
+
+      const onKey = (e: KeyboardEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.code === 'Escape') {
+          this.cancelKeybindCapture();
+          this.showSettings();
+          return;
+        }
+        if (e.code === 'MetaLeft' || e.code === 'MetaRight') return;
+        handleCaptured(e.code);
+      };
+
+      const onMouse = (e: MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const code =
+          e.button === 0 ? 'MouseLeft' : e.button === 1 ? 'MouseMiddle' : e.button === 2 ? 'MouseRight' : null;
+        handleCaptured(code);
+      };
+
+      const onCtx = (e: MouseEvent) => {
+        e.preventDefault();
+      };
+
+      window.addEventListener('keydown', onKey, true);
+      window.addEventListener('mousedown', onMouse, true);
+      window.addEventListener('contextmenu', onCtx, true);
+
+      this.cleanupKeybindCapture = () => {
+        window.removeEventListener('keydown', onKey, true);
+        window.removeEventListener('mousedown', onMouse, true);
+        window.removeEventListener('contextmenu', onCtx, true);
+      };
+    }, 30);
+
+    this.cleanupKeybindCapture = () => {
+      window.clearTimeout(attachAfterClick);
+    };
+  }
+
+  showSettings(): void {
+    this.setOverlayMode('settings');
+    const t = getUiStrings(this.settings.language);
+    const tab = this.settingsTab;
+    const mixer = normalizeAudioMixer(this.settings.audioMixer);
+    this.settings.audioMixer = mixer;
+    const binds = normalizeKeyBindings(this.settings.keybinds);
+    this.settings.keybinds = binds;
+
+    const menuAmbVol = this.settings.menuAmbienceVolume ?? 0.75;
+    const audioHtml = `
+      <div class="setting-row">
+        <div>
+          <label for="set-vol">${t.setVol} (<span id="val-vol">${Math.round(mixer.master * 100)}%</span>)</label>
+          <div class="setting-hint">Overall master gain feeding all channels with soft peak limiting.</div>
+        </div>
+        <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${mixer.master}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mix-ambient">AMBIENT SOUNDSCAPE (<span id="val-mix-ambient">${Math.round(mixer.ambient * 100)}%</span>)</label>
+          <div class="setting-hint">Fluorescent hum, vents, distant building groans, and spatial anomalies.</div>
+        </div>
+        <input id="set-mix-ambient" type="range" min="0" max="1" step="0.05" value="${mixer.ambient}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mix-music">MENU & SCORE MUSIC (<span id="val-mix-music">${Math.round(mixer.music * 100)}%</span>)</label>
+          <div class="setting-hint">Background atmospheric drone and ending soundtrack.</div>
+        </div>
+        <input id="set-mix-music" type="range" min="0" max="1" step="0.05" value="${mixer.music}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mix-entity">ENTITIES & HORROR CUES (<span id="val-mix-entity">${Math.round(mixer.entity * 100)}%</span>)</label>
+          <div class="setting-hint">Entity footsteps, alerts, static glitches, and proximity heartbeat.</div>
+        </div>
+        <input id="set-mix-entity" type="range" min="0" max="1" step="0.05" value="${mixer.entity}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mix-sfx">MOVEMENT, DOORS & WORLD SFX (<span id="val-mix-sfx">${Math.round(mixer.sfx * 100)}%</span>)</label>
+          <div class="setting-hint">Surface footsteps (carpet/concrete/metal/water), flashlight clicks, doors, and pickups.</div>
+        </div>
+        <input id="set-mix-sfx" type="range" min="0" max="1" step="0.05" value="${mixer.sfx}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mix-ui">INTERFACE SOUNDS (<span id="val-mix-ui">${Math.round(mixer.ui * 100)}%</span>)</label>
+          <div class="setting-hint">Subtle terminal hover & button clicks.</div>
+        </div>
+        <input id="set-mix-ui" type="range" min="0" max="1" step="0.05" value="${mixer.ui}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-menu-amb-vol">MENU AMBIENCE VOLUME (<span id="val-menu-amb-vol">${Math.round(menuAmbVol * 100)}%</span>)</label>
+          <div class="setting-hint">Additional menu background drone scale on title & setup overlays.</div>
+        </div>
+        <input id="set-menu-amb-vol" type="range" min="0" max="1" step="0.05" value="${menuAmbVol}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-menu-amb-mute">MUTE MENU AMBIENCE</label>
+          <div class="setting-hint">Silences main menu background drone while keeping quiet hover & click feedback.</div>
+        </div>
+        <input id="set-menu-amb-mute" type="checkbox" ${this.settings.menuAmbienceMuted ? 'checked' : ''} />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-mute">MUTE ALL AUDIO</label>
+          <div class="setting-hint">Silences ambience, entities, and interface ticks completely.</div>
+        </div>
+        <input id="set-mute" type="checkbox" ${this.settings.muted ? 'checked' : ''} />
+      </div>
+      <div style="display:flex;justify-content:flex-end;padding-top:4px;">
+        <button class="btn btn-sm" id="btn-reset-audio" type="button">RESET AUDIO MIXER</button>
+      </div>
+    `;
+
+    const isFs = Boolean(document.fullscreenElement);
+    const graphicsHtml = `
+      <div class="setting-row">
+        <div>
+          <label for="set-qual">${t.setQual}</label>
+          <div class="setting-hint">Controls shadows, resolution scaling, and atmospheric dust particles.</div>
+        </div>
+        <select id="set-qual">
+          <option value="low" ${this.settings.quality === 'low' ? 'selected' : ''}>${t.qualLow}</option>
+          <option value="medium" ${this.settings.quality === 'medium' ? 'selected' : ''}>${t.qualMed}</option>
+          <option value="high" ${this.settings.quality === 'high' ? 'selected' : ''}>${t.qualHigh}</option>
+        </select>
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-fov">${t.setFov} (<span id="val-fov">${this.settings.fov}°</span>)</label>
+          <div class="setting-hint">Optical lens field of view (60° tight camcorder – 100° wide).</div>
+        </div>
+        <input id="set-fov" type="range" min="60" max="100" step="1" value="${this.settings.fov}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-vhs">${t.setVhs}</label>
+          <div class="setting-hint">Subtle peripheral vignette & analog tape grain (keeps center razor-sharp).</div>
+        </div>
+        <input id="set-vhs" type="checkbox" ${this.settings.vhsFilter ? 'checked' : ''} />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label>FULLSCREEN DISPLAY</label>
+          <div class="setting-hint">Expand browser viewport to fullscreen (falls back cleanly if iframe blocks fullscreen).</div>
+        </div>
+        <button class="btn btn-sm" id="btn-set-fullscreen" type="button">${isFs ? 'EXIT FULLSCREEN' : 'ENTER FULLSCREEN'}</button>
+      </div>
+    `;
+
+    const keybindRowsHtml = (Object.keys(DEFAULT_KEYBINDS) as KeyBindAction[]).map((act) => {
+      const listening = this.listeningBindAction === act;
+      const code = binds[act];
+      return `
+        <div class="keybind-row ${listening ? 'is-listening' : ''}">
+          <span class="keybind-lbl">${KEYBIND_LABELS[act].label}</span>
+          <button class="btn btn-sm keybind-btn" data-bind-act="${act}" type="button">
+            ${listening ? 'PRESS KEY / MOUSE...' : formatKeyCodeLabel(code)}
+          </button>
+        </div>
+      `;
+    }).join('');
+
+    const controlsHtml = `
+      <div class="setting-row">
+        <div>
+          <label for="set-sens">${t.setSens} (<span id="val-sens">${this.settings.sensitivity.toFixed(1)}</span>)</label>
+          <div class="setting-hint">Pointer look responsiveness in first-person exploration.</div>
+        </div>
+        <input id="set-sens" type="range" min="0.3" max="2.5" step="0.1" value="${this.settings.sensitivity}" />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-invert">${t.setInvert}</label>
+          <div class="setting-hint">Flip vertical pitch camera input.</div>
+        </div>
+        <input id="set-invert" type="checkbox" ${this.settings.invertY ? 'checked' : ''} />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-minimap">TACTICAL FLOOR RADAR [${formatKeyCodeLabel(binds.minimap)}]</label>
+          <div class="setting-hint">Optional corner navigation map of explored Backrooms sectors.</div>
+        </div>
+        <input id="set-minimap" type="checkbox" ${this.settings.showMinimap ? 'checked' : ''} />
+      </div>
+      <div class="setting-row">
+        <div>
+          <label for="set-emf">EMF SIGNAL DETECTOR [${formatKeyCodeLabel(binds.emf)}]</label>
+          <div class="setting-hint">Displays anomaly proximity bars and exit direction telemetry.</div>
+        </div>
+        <input id="set-emf" type="checkbox" ${this.settings.showEmf ? 'checked' : ''} />
+      </div>
+
+      <div class="keybind-section-title">KEYBINDINGS & MOUSE CONTROLS</div>
+      <div class="setting-hint" style="margin-bottom:6px;">
+        Click any action below and press any keyboard key or mouse button. Flashlight works on both [${formatKeyCodeLabel(binds.flashlight)}] and [RMB] Right-Click.
+      </div>
+      ${this.bindConflictMsg ? `<div class="keybind-conflict-banner" id="keybind-conflict-msg">${this.escapeHtml(this.bindConflictMsg)}</div>` : ''}
+      <div class="keybind-grid">${keybindRowsHtml}</div>
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;padding-top:6px;">
+        <button class="btn btn-sm" id="btn-open-manual" type="button">
+          <span>${t.controlsBtn}</span>
+          <span class="btn-tag">MANUAL</span>
+        </button>
+        <button class="btn btn-sm" id="btn-reset-binds" type="button">RESET DEFAULT KEYBINDS</button>
+      </div>
+    `;
+
+    const archiveHtml = `
+      <div class="setting-row">
+        <div>
+          <label for="set-lang">${t.setLanguage}</label>
+          <div class="setting-hint">Interface language for M.E.G. archive terminals and objectives.</div>
+        </div>
+        <select id="set-lang">
+          <option value="en" ${this.settings.language === 'en' ? 'selected' : ''}>${t.langEn}</option>
+          <option value="sv" ${this.settings.language === 'sv' ? 'selected' : ''}>${t.langSv}</option>
+        </select>
+      </div>
+      <div class="setting-row">
+        <div>
+          <label>ARCHIVE PROGRESS RESET</label>
+          <div class="setting-hint">Erase unlocked levels, collected notes, and relics from local storage.</div>
+        </div>
+        <button class="btn btn-sm btn-danger" id="btn-reset-save" type="button">
+          ${this.confirmResetSave ? 'CONFIRM ERASE ARCHIVE' : 'CLEAR SAVE DATA'}
+        </button>
+      </div>
+    `;
+
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:740px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">${t.settingsKicker}</div>
+              <h2 class="menu-title">${t.settingsTitle}</h2>
+            </div>
+            <button class="btn btn-sm btn-primary" id="btn-set-done" type="button">
+              <span>${t.saveReturn}</span>
+            </button>
+          </div>
+
+          <div class="settings-tabs">
+            <button class="settings-tab ${tab === 'audio' ? 'active' : ''}" data-settab="audio" type="button">AUDIO MIXER</button>
+            <button class="settings-tab ${tab === 'graphics' ? 'active' : ''}" data-settab="graphics" type="button">GRAPHICS & DISPLAY</button>
+            <button class="settings-tab ${tab === 'controls' ? 'active' : ''}" data-settab="controls" type="button">CONTROLS & KEYBINDS</button>
+            <button class="settings-tab ${tab === 'archive' ? 'active' : ''}" data-settab="archive" type="button">LANGUAGE & ARCHIVE</button>
+          </div>
+
+          <div class="settings-list">
+            ${tab === 'audio' ? audioHtml : tab === 'graphics' ? graphicsHtml : tab === 'controls' ? controlsHtml : archiveHtml}
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('[data-settab]').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        this.confirmResetSave = false;
+        this.cancelKeybindCapture();
+        this.bindConflictMsg = '';
+        this.settingsTab = (tabBtn.dataset.settab as typeof this.settingsTab) ?? 'audio';
+        this.showSettings();
+      });
+    });
+
+    const bindRange = (id: string, valId: string, fmt: (v: number) => string, apply: (v: number) => void) => {
+      const inp = this.modalHost.querySelector(id) as HTMLInputElement;
+      const out = this.modalHost.querySelector(valId);
+      inp?.addEventListener('input', () => {
+        const v = Number(inp.value);
+        if (out) out.textContent = fmt(v);
+        apply(v);
+        this.engine.updateSettings(this.settings);
+        writeSettings(this.settings);
+      });
+    };
+
+    bindRange('#set-sens', '#val-sens', (v) => v.toFixed(1), (v) => { this.settings.sensitivity = v; });
+    bindRange('#set-fov', '#val-fov', (v) => `${v}°`, (v) => { this.settings.fov = v; });
+    bindRange('#set-vol', '#val-vol', (v) => `${Math.round(v * 100)}%`, (v) => {
+      this.settings.volume = v;
+      mixer.master = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-mix-ambient', '#val-mix-ambient', (v) => `${Math.round(v * 100)}%`, (v) => {
+      mixer.ambient = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-mix-music', '#val-mix-music', (v) => `${Math.round(v * 100)}%`, (v) => {
+      mixer.music = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-mix-entity', '#val-mix-entity', (v) => `${Math.round(v * 100)}%`, (v) => {
+      mixer.entity = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-mix-sfx', '#val-mix-sfx', (v) => `${Math.round(v * 100)}%`, (v) => {
+      mixer.sfx = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-mix-ui', '#val-mix-ui', (v) => `${Math.round(v * 100)}%`, (v) => {
+      mixer.ui = v;
+      this.settings.audioMixer = { ...mixer };
+    });
+    bindRange('#set-menu-amb-vol', '#val-menu-amb-vol', (v) => `${Math.round(v * 100)}%`, (v) => { this.settings.menuAmbienceVolume = v; });
+
+    this.modalHost.querySelector('#btn-reset-audio')?.addEventListener('click', () => {
+      this.settings.audioMixer = { ...DEFAULT_AUDIO_MIXER };
+      this.settings.volume = DEFAULT_AUDIO_MIXER.master;
+      this.settings.menuAmbienceVolume = 0.75;
+      this.settings.muted = false;
+      this.settings.menuAmbienceMuted = false;
+      this.engine.updateSettings(this.settings);
+      writeSettings(this.settings);
+      this.showNotification('Audio Mixer reset to defaults.');
+      this.showSettings();
+    });
+
+    this.modalHost.querySelectorAll<HTMLButtonElement>('[data-bind-act]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.bindAct as KeyBindAction;
+        if (!act) return;
+        this.startKeybindCapture(act);
+      });
+    });
+
+    this.modalHost.querySelector('#btn-reset-binds')?.addEventListener('click', () => {
+      this.cancelKeybindCapture();
+      this.bindConflictMsg = '';
+      this.settings.keybinds = { ...DEFAULT_KEYBINDS };
+      writeSettings(this.settings);
+      this.engine.updateSettings(this.settings);
+      this.syncHudKeyLabels();
+      this.showNotification('Keybindings reset to defaults.');
+      this.showSettings();
+    });
+
+    const menuAmbMuteEl = this.modalHost.querySelector('#set-menu-amb-mute') as HTMLInputElement;
+    menuAmbMuteEl?.addEventListener('change', () => {
+      this.settings.menuAmbienceMuted = menuAmbMuteEl.checked;
+      this.engine.updateSettings(this.settings);
+      writeSettings(this.settings);
+    });
+
+    const muteEl = this.modalHost.querySelector('#set-mute') as HTMLInputElement;
+    muteEl?.addEventListener('change', () => {
+      this.settings.muted = muteEl.checked;
+      this.engine.updateSettings(this.settings);
+      writeSettings(this.settings);
+    });
+
+    const qualEl = this.modalHost.querySelector('#set-qual') as HTMLSelectElement;
+    qualEl?.addEventListener('change', () => {
+      this.settings.quality = qualEl.value as QualityPreset;
+      this.engine.updateSettings(this.settings);
+      writeSettings(this.settings);
+    });
+
+    const vhsEl = this.modalHost.querySelector('#set-vhs') as HTMLInputElement;
+    vhsEl?.addEventListener('change', () => {
+      this.settings.vhsFilter = vhsEl.checked;
+      this.vhsLayer.classList.toggle('hidden', !this.settings.vhsFilter);
+      this.grainLayer.classList.toggle('hidden', !this.settings.vhsFilter);
+      writeSettings(this.settings);
+    });
+
+    this.modalHost.querySelector('#btn-set-fullscreen')?.addEventListener('click', () => {
+      this.toggleFullscreen(() => {
+        if (this.overlay === 'settings') this.showSettings();
+      });
+    });
+
+    const invEl = this.modalHost.querySelector('#set-invert') as HTMLInputElement;
+    invEl?.addEventListener('change', () => {
+      this.settings.invertY = invEl.checked;
+      writeSettings(this.settings);
+    });
+
+    const mapEl = this.modalHost.querySelector('#set-minimap') as HTMLInputElement;
+    mapEl?.addEventListener('change', () => {
+      this.settings.showMinimap = mapEl.checked;
+      this.minimapWrapEl.classList.toggle('hidden', !this.settings.showMinimap);
+      writeSettings(this.settings);
+    });
+
+    const emfEl = this.modalHost.querySelector('#set-emf') as HTMLInputElement;
+    emfEl?.addEventListener('change', () => {
+      this.settings.showEmf = emfEl.checked;
+      this.emfPanelEl.classList.toggle('hidden', !this.settings.showEmf);
+      writeSettings(this.settings);
+    });
+
+    const langEl = this.modalHost.querySelector('#set-lang') as HTMLSelectElement;
+    langEl?.addEventListener('change', () => {
+      this.settings.language = langEl.value === 'sv' ? 'sv' : 'en';
+      this.engine.updateSettings(this.settings);
+      writeSettings(this.settings);
+      this.showSettings();
+    });
+
+    this.modalHost.querySelector('#btn-open-manual')?.addEventListener('click', () => {
+      this.showControls();
+    });
+
+    this.modalHost.querySelector('#btn-reset-save')?.addEventListener('click', () => {
+      if (!this.confirmResetSave) {
+        this.confirmResetSave = true;
+        this.showSettings();
+        return;
+      }
+      this.confirmResetSave = false;
+      const fresh = createDefaultSave();
+      fresh.playerName = this.save.playerName;
+      fresh.suitColor = this.save.suitColor;
+      this.save = fresh;
+      writeSaveData(this.save);
+      this.engine.updateSaveRef(this.save);
+      this.showNotification('Archive save erased.');
+      this.showSettings();
+    });
+
+    this.modalHost.querySelector('#btn-set-done')?.addEventListener('click', () => {
+      this.confirmResetSave = false;
+      this.cancelKeybindCapture();
+      this.bindConflictMsg = '';
+      if (this.returnToAfterModal === 'pause') this.showPause();
+      else if (this.returnToAfterModal === 'play') this.showPlayScreen();
+      else if (this.returnToAfterModal === 'resume') this.showResumeScreen();
+      else if (this.returnToAfterModal === 'coop') this.showCoopLobby();
+      else this.showTitle();
+    });
+  }
+
+  showControls(): void {
+    this.setOverlayMode('controls');
+    const t = getUiStrings(this.settings.language);
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:680px;">
+          <div class="menu-header-bar">
+            <div>
+              <div class="menu-kicker">${t.manualKicker}</div>
+              <h2 class="menu-title">${t.manualTitle}</h2>
+            </div>
+            <button class="btn btn-sm btn-primary" id="btn-ctrl-back" type="button">← ${t.returnBtn}</button>
+          </div>
+          <div class="settings-list" style="font-family:var(--font-mono); font-size:12px; line-height:1.7;">
+            ${t.manualItems.map((line) => `<div>${line}</div>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    this.modalHost.querySelector('#btn-ctrl-back')?.addEventListener('click', () => {
+      this.showSettings();
+    });
+  }
+
+  private toggleFullscreen(onDone?: () => void): void {
+    try {
+      if (!document.fullscreenElement) {
+        const req = document.documentElement.requestFullscreen?.();
+        if (req && typeof req.then === 'function') {
+          void req
+            .then(() => onDone?.())
+            .catch(() => this.showNotification('Fullscreen blocked by browser or embed sandbox.'));
+        } else {
+          onDone?.();
+        }
+      } else {
+        const ex = document.exitFullscreen?.();
+        if (ex && typeof ex.then === 'function') {
+          void ex.then(() => onDone?.()).catch(() => {});
+        } else {
+          onDone?.();
+        }
+      }
+    } catch {
+      this.showNotification('Fullscreen unavailable in this frame.');
+    }
+  }
+
+  showPause(): void {
+    this.persistActiveSave();
+    this.setOverlayMode('pause');
+    const t = getUiStrings(this.settings.language);
+    const activeId = this.engine.getActiveLevelId();
+    const def = getLevelDefinition(activeId);
+    const coop = this.engine.getCoopState();
+    const canHostReset = !coop.active || coop.isHost;
+
+    this.modalHost.innerHTML = `
+      <div class="pause-backdrop interactive">
+        <div class="pause-panel">
+          <div class="menu-kicker">TAPE PAUSED // ${def.code}</div>
+          <h2 class="pause-title">PAUSED</h2>
+          <div class="pause-sector">${def.name.toUpperCase()}</div>
+          ${
+            coop.active
+              ? `<div class="pause-coop-pill">
+                  <span class="rec-dot"></span>
+                  <span>CO-OP LIVE (${coop.players.filter((p) => p.connected).length}/4) — WORLD SYNC ACTIVE</span>
+                </div>`
+              : ''
+          }
+          <div class="btn-stack">
+            <button class="btn btn-primary" id="btn-resume" type="button">
+              <span>${t.resumeBtn}</span>
+              <span class="btn-tag">PLAY ►</span>
+            </button>
+            <button class="btn" id="btn-pause-settings" type="button">
+              <span>SETTINGS</span>
+              <span class="btn-tag">${t.configTag}</span>
+            </button>
+            <button class="btn" id="btn-quit-menu" type="button">
+              <span>${t.quitMenuBtn}</span>
+              <span class="btn-tag">EJECT</span>
+            </button>
+          </div>
+
+          <div class="pause-secondary-links">
+            ${canHostReset ? `<button class="quiet-link" id="btn-restart-lvl" type="button">${t.restartBtn}</button>` : ''}
+            <button class="quiet-link" id="btn-pause-fullscreen" type="button">${document.fullscreenElement ? 'EXIT FULLSCREEN' : 'FULLSCREEN'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-resume')?.addEventListener('click', () => {
+      this.setOverlayMode('hud');
+      this.engine.setMode('playing');
+    });
+    this.modalHost.querySelector('#btn-restart-lvl')?.addEventListener('click', () => {
+      this.setOverlayMode('hud');
+      if (coop.active) {
+        this.engine.advanceCoopOrSoloNextLevel(activeId);
+      } else {
+        this.engine.startLevel(activeId, false);
+      }
+    });
+    this.modalHost.querySelector('#btn-pause-settings')?.addEventListener('click', () => {
+      this.returnToAfterModal = 'pause';
+      this.showSettings();
+    });
+    this.modalHost.querySelector('#btn-pause-fullscreen')?.addEventListener('click', () => {
+      this.toggleFullscreen(() => {
+        if (this.overlay === 'pause') this.showPause();
+      });
+    });
+    this.modalHost.querySelector('#btn-quit-menu')?.addEventListener('click', () => {
+      this.persistActiveSave();
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.showTitle();
+    });
+  }
+
+  showLevelComplete(completedId: number, elapsed: number): void {
+    this.lastClearedTime = elapsed;
+    const t = getUiStrings(this.settings.language);
+
+    if (completedId === -1) {
+      this.setOverlayMode('transition');
+      this.modalHost.innerHTML = `
+        <div class="screen-backdrop interactive">
+          <div class="menu-shell" style="max-width:560px;">
+            <div class="menu-kicker">${t.sandboxComplete}</div>
+            <h2 class="menu-title" style="font-size:30px;">${t.testRoomCleared}</h2>
+            <p class="menu-subtitle">${t.testRoomClearedBody(elapsed.toFixed(1))}</p>
+            <div class="btn-stack">
+              <button class="btn btn-primary" id="btn-replay-test" type="button">
+                <span>${t.replayTestBtn}</span>
+                <span class="btn-tag">${t.testHereTag}</span>
+              </button>
+              <button class="btn" id="btn-test-to-lvl0" type="button">
+                <span>${t.storyStartBtn}</span>
+                <span class="btn-tag">${t.storyStartTag}</span>
+              </button>
+              <button class="btn" id="btn-test-to-menu" type="button">
+                <span>${t.quitMenuBtn}</span>
+                <span class="btn-tag">MENU</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+      this.modalHost.querySelector('#btn-replay-test')?.addEventListener('click', () => {
+        this.setOverlayMode('hud');
+        this.engine.startLevel(-1, false);
+      });
+      this.modalHost.querySelector('#btn-test-to-lvl0')?.addEventListener('click', () => {
+        this.save.playMode = 'story';
+        this.save.difficulty = 'survival';
+        writeSaveData(this.save);
+        this.engine.updateSaveRef(this.save);
+        this.setOverlayMode('hud');
+        this.engine.startLevel(-2, false);
+      });
+      this.modalHost.querySelector('#btn-test-to-menu')?.addEventListener('click', () => {
+        this.showTitle();
+      });
+      return;
+    }
+
+    if (!this.save.completedLevels.includes(completedId)) {
+      this.save.completedLevels.push(completedId);
+    }
+
+    if (completedId >= 30) {
+      this.save.totalEscapes += 1;
+      const runTotal = this.engine.getRunElapsed();
+      if (this.save.bestRunSeconds === null || runTotal < this.save.bestRunSeconds) {
+        this.save.bestRunSeconds = Math.round(runTotal);
+      }
+      this.persistActiveSave();
+      crazyGames.happytime();
+      this.setOverlayMode('hud');
+      this.engine.advanceCoopOrSoloNextLevel(-4);
+      return;
+    }
+
+    this.pendingNextLevelId = completedId + 1;
+    this.save.highestUnlocked = Math.max(this.save.highestUnlocked, this.pendingNextLevelId);
+    this.save.currentLevel = this.pendingNextLevelId;
+    this.persistActiveSave();
+
+    const clearedDef = getLevelDefinition(completedId);
+    const nextDef = getLevelDefinition(this.pendingNextLevelId);
+    const coop = this.engine.getCoopState();
+    const isClientWaiting = coop.active && !coop.isHost;
+
+    this.setOverlayMode('transition');
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:600px;">
+          <div class="menu-kicker">${t.noclipKicker} // ${clearedDef.code}</div>
+          <h2 class="menu-title" style="font-size:30px;">${t.levelSurvived(clearedDef.name)}</h2>
+          <div class="stats-grid" style="margin:16px 0;">
+            <div class="stat-box">
+              <div class="stat-box-val">${this.lastClearedTime.toFixed(1)}s</div>
+              <div class="stat-box-lbl">${t.clearTimeLbl}</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-box-val">${this.save.completedLevels.filter((id) => id <= 30).length} / 31</div>
+              <div class="stat-box-lbl">${t.archiveCompletionLbl}</div>
+            </div>
+          </div>
+          <div class="side-dossier" style="margin-bottom:18px;">
+            <div class="dossier-heading">${t.approachingLbl} ${nextDef.code}: ${nextDef.name.toUpperCase()}</div>
+            <div style="font-size:13px; color:var(--text-muted); line-height:1.5;">${nextDef.description}</div>
+            <div style="font-family:var(--font-mono); font-size:12px; color:var(--accent-amber);">${t.threatClassLbl}: ${nextDef.survivalClass}</div>
+          </div>
+          <button class="btn btn-primary" id="btn-next-level" type="button" ${isClientWaiting ? 'disabled style="opacity:0.65; cursor:wait;"' : ''}>
+            <span>${isClientWaiting ? 'WAITING FOR HOST TO DESCEND...' : t.enterNextBtn(nextDef.code, nextDef.name)}</span>
+            <span class="btn-tag">${isClientWaiting ? 'CO-OP SYNC' : t.descendTag}</span>
+          </button>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-next-level')?.addEventListener('click', () => {
+      if (isClientWaiting) return;
+      const proceed = () => {
+        this.engine.setAdAudioPaused(false);
+        this.setOverlayMode('hud');
+        this.engine.advanceCoopOrSoloNextLevel(this.pendingNextLevelId);
+      };
+      if (this.pendingNextLevelId % 5 === 0) {
+        crazyGames.requestMidgameAd(
+          () => this.engine.setAdAudioPaused(true),
+          proceed,
+        );
+      } else {
+        proceed();
+      }
+    });
+  }
+
+  showDeath(levelId: number): void {
+    this.setOverlayMode('dead');
+    const t = getUiStrings(this.settings.language);
+    const def = getLevelDefinition(levelId);
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive" style="background:radial-gradient(circle at center, rgba(36, 6, 6, 0.72) 0%, rgba(4, 2, 2, 0.94) 100%);">
+        <div class="menu-shell" style="max-width:520px; border-color:rgba(143, 40, 40, 0.56);">
+          <div class="menu-kicker" style="color:#c44545;">${t.signalLostKicker} // ${def.code}</div>
+          <h2 class="menu-title" style="color:#e6d4ca;">${t.tapeTerminated}</h2>
+          <p class="menu-subtitle">${t.deathBody(def.code, def.name)}</p>
+          <div class="btn-stack">
+            <button class="btn btn-danger" id="btn-retry-lvl" type="button">
+              <span>${t.retryBtn(def.code)}</span>
+              <span class="btn-tag">${t.respawnTag}</span>
+            </button>
+            <button class="btn" id="btn-dead-menu" type="button">
+              <span>${t.quitMenuBtn}</span>
+              <span class="btn-tag">MENU</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-retry-lvl')?.addEventListener('click', () => {
+      this.setOverlayMode('hud');
+      if (this.engine.getCoopState().active) {
+        this.engine.advanceCoopOrSoloNextLevel(levelId);
+      } else {
+        this.engine.startLevel(levelId, false);
+      }
+    });
+    this.modalHost.querySelector('#btn-dead-menu')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.showTitle();
+    });
+  }
+
+  showVictory(stage: 'cinematic' | 'choice_walk' | 'choice_inspect' | 'secret' | 'credits' = 'cinematic', elapsedRunSec?: number): void {
+    if (typeof elapsedRunSec === 'number' && Number.isFinite(elapsedRunSec)) {
+      this.lastClearedTime = elapsedRunSec;
+    }
+    this.setOverlayMode('victory');
+    const t = getUiStrings(this.settings.language);
+    const relicsFound = this.save.collectedRelics.length;
+    const secretUnlocked = relicsFound >= 2 || this.save.discoveredNotes.length >= 10;
+
+    if (stage === 'cinematic') {
+      this.modalHost.innerHTML = `
+        <div class="screen-backdrop interactive" style="background:linear-gradient(180deg, rgba(14,20,26,0.92) 0%, rgba(72,62,46,0.88) 55%, rgba(14,18,14,0.95) 100%);">
+          <div class="menu-shell" style="max-width:680px; border-color:rgba(168, 149, 107, 0.45); background:rgba(10,12,15,0.92);">
+            <div class="menu-kicker" style="color:var(--accent-amber);">${t.victoryKicker}</div>
+            <h2 class="menu-title" style="font-size:32px;">${t.victoryTitle}</h2>
+            <p class="menu-subtitle" style="color:#d8d5cc; line-height:1.65;">${t.victoryBody}</p>
+            <div class="dossier-heading" style="margin-top:14px;">${t.finalChoiceHeading}</div>
+            <div class="btn-stack">
+              <button class="btn btn-primary" id="btn-end-walk" type="button">
+                <span>${t.endingABtn}</span>
+                <span class="btn-tag">BASELINE</span>
+              </button>
+              <button class="btn" id="btn-end-inspect" type="button">
+                <span>${t.endingBBtn}</span>
+                <span class="btn-tag">ANOMALY</span>
+              </button>
+              <button class="btn" id="btn-end-secret" type="button" ${secretUnlocked ? '' : 'disabled style="opacity:0.55;cursor:not-allowed;"'}>
+                <span>${t.endingSecretBtn(relicsFound, 5)}</span>
+                <span class="btn-tag">${secretUnlocked ? 'UNLOCKED' : 'NEED 2+'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+      this.modalHost.querySelector('#btn-end-walk')?.addEventListener('click', () => this.showVictory('choice_walk'));
+      this.modalHost.querySelector('#btn-end-inspect')?.addEventListener('click', () => this.showVictory('choice_inspect'));
+      if (secretUnlocked) {
+        this.modalHost.querySelector('#btn-end-secret')?.addEventListener('click', () => this.showVictory('secret'));
+      }
+      return;
+    }
+
+    if (stage !== 'credits') {
+      const title =
+        stage === 'secret'
+          ? 'TRUE SECRET ENDING: PROJECT LIMINAL OVERRIDE'
+          : stage === 'choice_inspect'
+            ? 'ENDING B: THE DOOR THAT FOLLOWED YOU HOME'
+            : 'ENDING A: SUNLIGHT & STATIC';
+      const body =
+        stage === 'secret'
+          ? `Using the <strong>${relicsFound} Hidden Anomaly Relics</strong> recovered from Secret Sanctums across the deepest Backrooms, you unlock the sealed M.E.G. Root Core. The truth appears on screen: Levels 0 through 30 — and even this sunlit meadow — were simulated containment layers built to test whether consciousness can outrun infinity. The override collapses the yellow doorway into dust.`
+          : stage === 'choice_inspect'
+            ? 'You walk toward the lone wooden frame in the grass. As your hand touches the brass doorknob, the meadow breeze cools, damp beige carpet bleeds over the wildflowers beneath your boots, and the 60-hertz fluorescent buzz returns. Some doors were never meant to open from the inside.'
+            : 'You unclip the humming M.E.G. recorder and leave it in the dew-wet grass. Walking steadily toward the distant hills, the air smells cleanly of pine and rain — yet every few hundred paces, the wind still carries the faint echo of flickering fluorescent tubes behind you.';
+
+      this.modalHost.innerHTML = `
+        <div class="screen-backdrop interactive">
+          <div class="menu-shell" style="max-width:650px; border-color:rgba(52, 211, 153, 0.6);">
+            <div class="menu-kicker" style="color:${stage === 'secret' ? '#38bdf8' : 'var(--accent-emerald)'};">${t.epilogueKicker}</div>
+            <h2 class="menu-title" style="font-size:30px;">${title}</h2>
+            <p class="menu-subtitle" style="color:#eceae0; line-height:1.65;">${body}</p>
+            <div class="stats-grid" style="margin-bottom:20px;">
+              <div class="stat-box">
+                <div class="stat-box-val">${this.save.completedLevels.filter((id) => id <= 30).length} / 31</div>
+                <div class="stat-box-lbl">${t.statCleared}</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-box-val">${relicsFound} / 5</div>
+                <div class="stat-box-lbl">${t.statRelics}</div>
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btn-show-credits" type="button">
+              <span>${t.creditsBtn}</span>
+              <span class="btn-tag">CREDITS</span>
+            </button>
+          </div>
+        </div>
+      `;
+      this.modalHost.querySelector('#btn-show-credits')?.addEventListener('click', () => this.showVictory('credits'));
+      return;
+    }
+
+    const coop = this.engine.getCoopState();
+    const canReplay = !coop.active || coop.isHost;
+    this.modalHost.innerHTML = `
+      <div class="screen-backdrop interactive">
+        <div class="menu-shell" style="max-width:640px; border-color:rgba(232, 185, 84, 0.55);">
+          <div class="menu-kicker">BACKROOMS: ARCHIVE 30 // CREDITS</div>
+          <h2 class="menu-title" style="font-size:32px;">${t.creditsTitle}</h2>
+          <div class="side-dossier" style="margin:14px 0; font-family:var(--font-mono); font-size:12px; line-height:1.7;">
+            <div><strong>CAMPAIGN:</strong> Levels 0–30 (The Lobby → Poolrooms → Red Factory → Underwater Lab → White Infinity → Black Cathedral → The Last Room)</div>
+            <div><strong>FINAL BOSS:</strong> The Architect of the Threshold</div>
+            <div><strong>ENTITIES:</strong> Howler • Smiler • Skin-Stealer • Partygoer • Shadow Lurker • Hound • Faceling</div>
+            <div><strong>STATS:</strong> Clear Time ${this.lastClearedTime.toFixed(1)}s • Logs ${this.save.discoveredNotes.filter((id) => id <= 30).length}/31 • Hidden Relics ${relicsFound}/5</div>
+          </div>
+          <div class="btn-stack">
+            ${
+              canReplay
+                ? `<button class="btn btn-primary" id="btn-vic-replay30" type="button">
+                    <span>${t.creditsReplay30}</span>
+                    <span class="btn-tag">REPLAY</span>
+                  </button>
+                  <button class="btn" id="btn-vic-newrun" type="button">
+                    <span>${t.creditsNewRun}</span>
+                    <span class="btn-tag">NEW RUN</span>
+                  </button>`
+                : ''
+            }
+            <button class="btn" id="btn-vic-menu" type="button">
+              <span>${t.quitMenuBtn}</span>
+              <span class="btn-tag">MENU</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.modalHost.querySelector('#btn-vic-replay30')?.addEventListener('click', () => {
+      this.setOverlayMode('hud');
+      if (coop.active && coop.isHost) {
+        this.engine.advanceCoopOrSoloNextLevel(30);
+      } else {
+        this.engine.startLevel(30, false);
+      }
+    });
+    this.modalHost.querySelector('#btn-vic-newrun')?.addEventListener('click', () => {
+      this.engine.resetRunTimer();
+      this.setOverlayMode('hud');
+      if (coop.active && coop.isHost) {
+        this.engine.advanceCoopOrSoloNextLevel(0);
+      } else {
+        this.engine.startLevel(-2, false);
+      }
+    });
+    this.modalHost.querySelector('#btn-vic-menu')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.showTitle();
+    });
+  }
+}

@@ -1,0 +1,3303 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { SoundEngine } from '../audio/SoundEngine.ts';
+import { crazyGames } from '../crazygames.ts';
+import { EntityManager } from '../entities/EntityManager.ts';
+import { getLevelDefinition } from '../levels/levelsData.ts';
+import type {
+  CoopPlayerState,
+  GamePlayMode,
+  GameSettings,
+  InventoryState,
+  LevelCheckpointState,
+  LevelDefinition,
+  PickupEntity,
+  PlayerPresence,
+  RemoteAnimState,
+  SaveData,
+  SuitColorId,
+  SurfaceMaterial,
+} from '../types.ts';
+import { SUIT_COLOR_CATALOG as SUIT_CATALOG } from '../types.ts';
+import { DEFAULT_KEYBINDS, formatKeyCodeLabel } from '../storage.ts';
+import { buildLevelScene, type BuiltSceneResult } from '../world/LevelBuilder.ts';
+import {
+  buildBlissPrizeScene,
+  buildMenuLostFootageScene,
+  buildPrologueScene,
+  type BlissController,
+  type PrologueController,
+} from '../world/PrologueLevel.ts';
+import { clearBiomeMaterialCache, getIndoorEnvironmentMap } from '../world/TextureFactory.ts';
+import {
+  animateHazmatAvatar,
+  applySuitColor,
+  createHazmatAvatar,
+  disposeHazmatAvatar,
+  type HazmatAvatarRig,
+} from './HazmatAvatar.ts';
+import {
+  CoopSessionManager,
+  computePlayerAnimSeed,
+  type RadioPingKind,
+} from '../net/CoopSessionManager.ts';
+import { BroadcastCoopTransport, CompositeCoopTransport, WebRTCPeerBridge } from '../net/CoopTransport.ts';
+import { PlayerController } from './PlayerController.ts';
+import { PlayerViewModel } from './PlayerViewModel.ts';
+import { NoclipCutscene, type CutsceneStateSnapshot } from './NoclipCutscene.ts';
+import {
+  INTRO_CORRIDOR_SKIP_TARGET_SEC,
+  INTRO_CUTOFF_LEVEL0_SEC,
+  INTRO_TOTAL_DURATION_SEC,
+  IntroSyncController,
+  type IntroSceneId,
+  type IntroSyncSnapshot,
+} from './IntroSyncController.ts';
+
+export type GameModeState = 'menu' | 'playing' | 'paused' | 'transition' | 'dead' | 'victory';
+
+export interface HudSnapshot {
+  level: LevelDefinition;
+  playMode: GamePlayMode;
+  health: number;
+  maxHealth: number;
+  stamina: number;
+  staminaExhausted: boolean;
+  sanity: number;
+  battery: number;
+  flashlightOn: boolean;
+  isCrouching: boolean;
+  isHiding: boolean;
+  fusesCollected: number;
+  fusesRequired: number;
+  valveRequired: boolean;
+  valveActivated: boolean;
+  inventory: InventoryState;
+  emfValue: number; // 0..1
+  emfDanger: boolean;
+  exitAngleRad: number; // relative to player look
+  exitDistance: number;
+  promptText: string | null;
+  damageFlash: number;
+  sanityGlitch: number;
+  glitchIntensity: number;
+  elapsedSeconds: number;
+  hasBoss: boolean;
+  bossHp: number;
+  bossMaxHp: number;
+  relicsCollected: number;
+  relicsTotal: number;
+  cutscene: CutsceneStateSnapshot;
+  prologueStage: 'intro' | 'breakfast' | 'go_outside' | 'road_freeze' | 'home_explore' | 'level0_landing' | null;
+  cutsceneBlurPx: number;
+  introScene?: IntroSceneId;
+  introSkipped?: boolean;
+  introSkipVotes?: number;
+  introSkipRequired?: number;
+  coopPlayers?: CoopPlayerState[];
+  coopRoomCode?: string;
+  coopConsolesTotal?: number;
+  coopConsolesActive?: number;
+  coopConsolesUnlocked?: boolean;
+  localDowned?: boolean;
+  pointerLocked?: boolean;
+  onboardingHint?: string | null;
+}
+
+export interface EngineCallbacks {
+  onHudUpdate: (hud: HudSnapshot) => void;
+  onLoreCollected: (title: string, text: string, levelId: number) => void;
+  onLevelComplete: (completedId: number, levelTime: number) => void;
+  onVictoryTriggered?: (elapsedRunSec: number) => void;
+  onPlayerDeath: (levelId: number) => void;
+  onPauseRequested: () => void;
+  onNotification: (msg: string) => void;
+  onSaveChanged: () => void;
+  onCoopStateChanged?: () => void;
+}
+
+export class GameEngine {
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private gradePass: ShaderPass | null = null;
+  private keyBounce: THREE.DirectionalLight;
+  private flashlight: THREE.SpotLight;
+  private flashlightTarget: THREE.Object3D;
+  private camFillLight: THREE.PointLight;
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+
+  private sound = new SoundEngine();
+  private entities = new EntityManager();
+  private player = new PlayerController();
+  private viewModel = new PlayerViewModel();
+  private noclipCutscene = new NoclipCutscene();
+  private introSync = new IntroSyncController();
+  private coop: CoopSessionManager;
+  private webrtcBridge: WebRTCPeerBridge | null = null;
+  private remoteAvatars = new Map<string, HazmatAvatarRig>();
+  private cleanupPlatformListener: (() => void) | null = null;
+
+  private built: BuiltSceneResult | null = null;
+  private prologue: PrologueController | null = null;
+  private bliss: BlissController | null = null;
+  private prologueLockTriggered = false;
+  private epilogueHomeActive = false;
+  private epilogueUneaseTriggered = false;
+  private epilogueRevealTriggered = false;
+  private epilogueCompleted = false;
+  private scene8LandingActive = false;
+  private noclipLandingAudioPlayed = false;
+  private introPlayerIds: string[] = ['local'];
+  private pendingPostCutsceneLevel: number | null = null;
+  private exploredGrid: Uint8Array | null = null;
+  private mode: GameModeState = 'menu';
+
+  private settings: GameSettings;
+  private save: SaveData;
+  private callbacks: EngineCallbacks;
+
+  private fusesCollected = 0;
+  private currentLevelSeed = 42;
+  private levelElapsed = 0;
+  private autoSaveAccum = 0;
+  private runElapsed = 0;
+  private stuckHintShown = false;
+  private totalMovedOnLevel = 0;
+  private adAudioPaused = false;
+  private damageFlash = 0;
+  private glitchBurst = 0;
+  private nextGlitchTimer = 14;
+  private ambientEventTimer = 10;
+  private menuOrbitTime = 0;
+  private menuEnterActive = false;
+  private menuEnterTimer = 0;
+  private lastTime = performance.now();
+  private lastDt = 0.016;
+  private prevX = 0;
+  private prevZ = 0;
+  private localSpeed = 0;
+  private localDowned = false;
+  private manualInteractPulse = 0;
+  private rafId = 0;
+  private cleanupInput: (() => void) | null = null;
+  private minimapCanvas: HTMLCanvasElement | null = null;
+  private dustParticles: THREE.Points | null = null;
+  private dustSpeedY = 0.04;
+  private dustDriftX = 0.05;
+  private isSoftwareGpu = false;
+  private lastSoftRenderTime = 0;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    settings: GameSettings,
+    save: SaveData,
+    callbacks: EngineCallbacks,
+  ) {
+    this.settings = settings;
+    this.save = save;
+    this.callbacks = callbacks;
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: settings.quality !== 'low',
+      powerPreference: 'high-performance',
+    });
+    const gl = this.renderer.getContext();
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const rendererName = String(
+      dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+    );
+    const isSoftwareGpu = /SwiftShader|llvmpipe|Softpipe/i.test(rendererName);
+    this.isSoftwareGpu = isSoftwareGpu;
+
+    this.renderer.setPixelRatio(
+      isSoftwareGpu
+        ? 0.65
+        : Math.min(window.devicePixelRatio || 1, settings.quality === 'high' ? 2.0 : settings.quality === 'medium' ? 1.5 : 1.0),
+    );
+    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.shadowMap.enabled = !isSoftwareGpu && settings.quality === 'high';
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+
+    this.scene = new THREE.Scene();
+    if (!isSoftwareGpu) {
+      this.scene.environment = getIndoorEnvironmentMap();
+      this.scene.environmentIntensity = 0.72;
+    }
+    this.scene.add(this.noclipCutscene.group);
+    this.camera = new THREE.PerspectiveCamera(
+      settings.fov,
+      window.innerWidth / window.innerHeight,
+      0.06,
+      175,
+    );
+    this.camera.add(this.viewModel.root);
+    this.viewModel.root.visible = false;
+
+    this.camFillLight = new THREE.PointLight(0xf6ebd6, 0.26, 6.2, 1.8);
+    this.camFillLight.position.set(0.08, -0.04, 0.12);
+    if (!isSoftwareGpu) {
+      this.camera.add(this.camFillLight);
+    }
+
+    // Subtle indirect room-bounce directional fill (keeps shadowed crevices rich while preserving silhouette readability)
+    this.keyBounce = new THREE.DirectionalLight(0xf3efe4, 0.26);
+    this.keyBounce.position.set(14, 24, 10);
+    this.scene.add(this.keyBounce, this.keyBounce.target);
+
+    if (!isSoftwareGpu) {
+      const fillBounce = new THREE.DirectionalLight(0xbcc9d8, 0.16);
+      fillBounce.position.set(-16, -8, -14);
+
+      const rimBounce = new THREE.DirectionalLight(0xd4cec2, 0.12);
+      rimBounce.position.set(0, 6, -18);
+
+      this.scene.add(fillBounce, rimBounce);
+    }
+
+    // Handheld warm-tungsten flashlight anchored cleanly to the first-person viewmodel lens
+    this.flashlight = new THREE.SpotLight(0xf7edd8, 3.0, 40, Math.PI * 0.23, 0.86, 1.14);
+    this.flashlight.castShadow = !isSoftwareGpu && settings.quality === 'high';
+    this.flashlight.shadow.mapSize.set(1024, 1024);
+    this.flashlight.shadow.camera.near = 0.20;
+    this.flashlight.shadow.camera.far = 36;
+    this.flashlight.shadow.bias = -0.0005;
+    this.flashlight.shadow.normalBias = 0.022;
+    this.flashlightTarget = new THREE.Object3D();
+    this.scene.add(this.camera);
+    this.scene.add(this.flashlight);
+    this.scene.add(this.flashlightTarget);
+    this.flashlight.target = this.flashlightTarget;
+
+    // GTA 6 / RAGE-style Filmic Post-Processing Stack (halated fluorescent bloom + crisp luma sharpen + warm/cool S-curve)
+    const CinematicShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / Math.max(1, window.innerWidth), 1 / Math.max(1, window.innerHeight)) },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform vec2 uTexel;
+        varying vec2 vUv;
+        void main() {
+          vec4 c = texture2D(tDiffuse, vUv);
+          vec3 n = texture2D(tDiffuse, vUv + vec2(0.0, uTexel.y)).rgb;
+          vec3 s = texture2D(tDiffuse, vUv - vec2(0.0, uTexel.y)).rgb;
+          vec3 e = texture2D(tDiffuse, vUv + vec2(uTexel.x, 0.0)).rgb;
+          vec3 w = texture2D(tDiffuse, vUv - vec2(uTexel.x, 0.0)).rgb;
+          // Crisp micro-sharpening preserving fine carpet, wallpaper & architectural detail without edge halos
+          vec3 sharp = clamp(c.rgb * 1.16 - (n + s + e + w) * 0.04, 0.0, 4.0);
+          // Subtle natural highlight/shadow balance
+          float lum = dot(sharp, vec3(0.2126, 0.7152, 0.0722));
+          vec3 coolShad = vec3(0.98, 0.99, 1.02);
+          vec3 warmHigh = vec3(1.02, 1.01, 0.98);
+          sharp *= mix(coolShad, warmHigh, smoothstep(0.18, 0.78, lum));
+          float d = length(vUv - 0.5) * 1.414;
+          float vig = mix(1.0, 0.93, smoothstep(0.65, 1.38, d));
+          gl_FragColor = vec4(sharp * vig, c.a);
+        }
+      `,
+    };
+
+    try {
+      if (!isSoftwareGpu) {
+        this.composer = new EffectComposer(this.renderer);
+        this.composer.setPixelRatio(this.renderer.getPixelRatio());
+        this.composer.setSize(window.innerWidth, window.innerHeight);
+        this.composer.addPass(new RenderPass(this.scene, this.camera));
+        this.bloomPass = new UnrealBloomPass(
+          new THREE.Vector2(window.innerWidth, window.innerHeight),
+          0.11,
+          0.34,
+          0.90,
+        );
+        this.composer.addPass(this.bloomPass);
+        this.gradePass = new ShaderPass(CinematicShader);
+        this.composer.addPass(this.gradePass);
+        this.composer.addPass(new OutputPass());
+      } else {
+        this.composer = null;
+      }
+    } catch {
+      this.composer = null;
+    }
+
+    this.sound.setVolume(settings.volume);
+    this.sound.setMuted(Boolean(settings.muted));
+    this.sound.setMenuAmbienceVolume(settings.menuAmbienceVolume ?? 0.75);
+    this.sound.setMenuAmbienceMuted(Boolean(settings.menuAmbienceMuted));
+    if (settings.audioMixer) {
+      this.sound.setMixer(settings.audioMixer);
+    }
+    this.cleanupPlatformListener = crazyGames.onPlatformSettingsChange((ps) => {
+      this.sound.setPlatformMuted(ps.muteAudio || this.adAudioPaused);
+    });
+    const onFirstMenuGesture = () => {
+      if (this.mode === 'menu') {
+        this.sound.startMenuAmbience();
+      }
+      window.removeEventListener('pointerdown', onFirstMenuGesture);
+      window.removeEventListener('keydown', onFirstMenuGesture);
+    };
+    window.addEventListener('pointerdown', onFirstMenuGesture, { passive: true });
+    window.addEventListener('keydown', onFirstMenuGesture, { passive: true });
+
+    const peerToken = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+    this.coop = new CoopSessionManager(peerToken, {
+      onRosterChanged: () => {
+        const ids = this.coop.getConnectedPlayers().map((p) => p.id);
+        this.setIntroPlayers(ids.length > 0 ? ids : ['local']);
+        this.callbacks.onCoopStateChanged?.();
+      },
+      onWorldTransition: (lvlId, levelSeed, playMode, options) => {
+        this.save.playMode = playMode;
+        this.save.difficulty = playMode === 'test' ? 'explorer' : 'survival';
+        const cp = options?.savedCheckpoint ?? this.coop.consumeSavedCheckpoint();
+        const shouldFall = Boolean(options?.playFallCutscene) && !cp;
+        this.startLevel(lvlId, lvlId > 0 && !cp, shouldFall, levelSeed, cp);
+        this.coop.markLocalLevelReady(lvlId);
+        this.callbacks.onCoopStateChanged?.();
+      },
+      onPickupCollected: (pickupId, collectorId, kind, sharedFuses) => {
+        if (!this.built) return;
+        const p = this.built.data.pickups.find((x) => x.id === pickupId);
+        if (p && !p.collected) {
+          p.collected = true;
+          const obj = this.built.root.getObjectByName(`pickup_${p.id}`);
+          if (obj) obj.visible = false;
+        }
+        if (kind === 'fuse') {
+          this.fusesCollected = sharedFuses;
+          if (p) this.entities.notifyNoiseEvent(p.x, p.z, 26);
+          const req = this.built.data.definition.requiredFuses;
+          if (this.fusesCollected >= req && (!this.entities.getBossStatus().hasBoss || this.entities.getBossStatus().defeated)) {
+            this.unlockLevelExitVisuals();
+          }
+        }
+        if (collectorId === this.coop.localId && p) {
+          this.applyLocalPickupReward(p);
+        } else if (p) {
+          const sender = this.coop.getAllPlayers().find((pl) => pl.id === collectorId);
+          this.callbacks.onNotification(`${sender?.name ?? 'Teammate'} secured ${this.formatPickupName(p.kind)}`);
+        }
+      },
+      onDoorChanged: (door) => {
+        if (!this.built?.data.sharedDoors) return;
+        const localDoor = this.built.data.sharedDoors.find((d) => d.id === door.id);
+        if (localDoor) {
+          const changed = localDoor.open !== door.open;
+          localDoor.open = door.open;
+          this.sound.playIntroFoley(door.open ? 'door_creak' : 'door_close');
+          if (changed) {
+            this.entities.notifyNoiseEvent(localDoor.x, localDoor.z, 22);
+            this.callbacks.onSaveChanged();
+          }
+        }
+      },
+      onValveActivated: (byId) => {
+        if (!this.built?.data.pumpValve) return;
+        this.built.data.pumpValve.activated = true;
+        if (this.built.waterMesh) this.built.waterMesh.position.y = -2.4;
+        this.built.data.definition.palette.waterLevel = 0;
+        const vObj = this.built.root.getObjectByName('pumpValveObj');
+        if (vObj) vObj.rotation.y += Math.PI * 0.5;
+        this.sound.playUseItem();
+        this.entities.notifyNoiseEvent(this.built.data.pumpValve.x, this.built.data.pumpValve.z, 28);
+        const sender = this.coop.getAllPlayers().find((pl) => pl.id === byId);
+        this.callbacks.onNotification(`${sender?.name ?? 'Teammate'} activated the system valve!`);
+        this.callbacks.onSaveChanged();
+      },
+      onConsolesChanged: (consoles, unlocked) => {
+        if (this.built?.data.coopConsoles) {
+          for (const c of consoles) {
+            const loc = this.built.data.coopConsoles.find((x) => x.id === c.id);
+            if (loc) {
+              const newlyPressed = !loc.activated && c.activated;
+              Object.assign(loc, c);
+              if (newlyPressed) {
+                this.entities.notifyNoiseEvent(loc.x, loc.z, 24);
+              }
+            }
+            const led = this.built.root.getObjectByName(`coopConsoleLed_${c.id}`) as THREE.Mesh | undefined;
+            if (led && led.material instanceof THREE.MeshBasicMaterial) {
+              led.material.color.setHex(unlocked ? 0x34d399 : c.activated ? 0x38bdf8 : 0xf59e0b);
+            }
+          }
+        }
+        if (unlocked) {
+          this.sound.playUseItem();
+          this.callbacks.onNotification('CO-OP SYNC TERMINALS OVERRIDDEN!');
+          if (this.fusesCollected >= (this.built?.data.definition.requiredFuses ?? 0)) {
+            this.unlockLevelExitVisuals();
+          }
+        }
+        this.callbacks.onSaveChanged();
+      },
+      onEntitySnapshots: (snaps) => {
+        if (this.coop.isActive() && !this.coop.isHost()) {
+          this.entities.applySnapshots(snaps, this.lastDt);
+        }
+      },
+      onPlayerDamaged: (targetId, health, downed) => {
+        if (targetId === this.coop.localId) {
+          this.player.health = health;
+          if (downed && !this.localDowned) {
+            this.localDowned = true;
+            this.damageFlash = 1.0;
+            this.sound.playDamageHit();
+            this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you!');
+          }
+        }
+      },
+      onPlayerRevived: (targetId, byId) => {
+        const healer = this.coop.getAllPlayers().find((p) => p.id === byId);
+        if (targetId === this.coop.localId) {
+          this.localDowned = false;
+          this.player.health = Math.max(2, Math.floor(this.player.maxHealth * 0.6));
+          this.sound.playUseItem();
+          this.callbacks.onNotification(`${healer?.name ?? 'Teammate'} stabilized you!`);
+        }
+      },
+      onRadioPing: (ping) => {
+        if (crazyGames.isChatDisabled()) return;
+        this.sound.playRadioPing(ping.x, ping.z, ping.kind);
+        const pingLabel =
+          ping.kind === 'danger'
+            ? 'CONTACT AHEAD!'
+            : ping.kind === 'need_help'
+              ? 'NEED ASSISTANCE!'
+              : ping.kind === 'objective'
+                ? 'OBJECTIVE MARKED HERE'
+                : 'REGROUP ON ME';
+        this.callbacks.onNotification(`[RADIO] ${ping.fromName}: ${pingLabel}`);
+      },
+      onRemoteStepAudio: (_id, rx, rz, sprinting) => {
+        const fy = this.built?.data.sampleFloorHeight(rx, rz) ?? 0;
+        const surf = this.getSurfaceMaterialAt(rx, rz, fy);
+        this.sound.playRemoteFootstep(rx, rz, sprinting, surf);
+      },
+      onRemoteFlashlightAudio: (_id, rx, rz) => {
+        this.sound.playRemoteFlashlight(rx, rz);
+      },
+      onEndingEvent: (stage, elapsedRunSec) => {
+        if (stage === 'bliss_enter_house' && this.bliss && !this.prologueLockTriggered) {
+          this.prologueLockTriggered = true;
+          this.noclipLandingAudioPlayed = false;
+          this.pendingPostCutsceneLevel = -2;
+          this.noclipCutscene.start(
+            this.player.x,
+            this.player.currentFloorY,
+            this.player.z,
+            this.player.yaw,
+            'la_road',
+          );
+          this.sound.playNoclipFallCutscene();
+        } else if (stage === 'epilogue_unease' && this.prologue && !this.epilogueUneaseTriggered) {
+          this.epilogueHomeActive = true;
+          this.epilogueUneaseTriggered = true;
+          this.sound.playIntroFoley('bulb_flicker');
+          this.sound.playStaticGlitch(0.28);
+          this.prologue.setEpilogueStage('unease', this.levelElapsed);
+        } else if (stage === 'epilogue_reveal' && this.prologue && !this.epilogueRevealTriggered) {
+          this.epilogueHomeActive = true;
+          this.epilogueRevealTriggered = true;
+          this.sound.playEntityAlert('filament_strider');
+          this.sound.playStaticGlitch(0.85);
+          this.prologue.setEpilogueStage('reveal', this.levelElapsed);
+        } else if (stage === 'victory_open' && !this.epilogueCompleted) {
+          this.epilogueCompleted = true;
+          this.setMode('victory');
+          this.callbacks.onVictoryTriggered?.(elapsedRunSec ?? this.runElapsed);
+        }
+      },
+      onHostMigrated: (_newHostId, localBecameHost) => {
+        if (localBecameHost) {
+          this.callbacks.onNotification('Previous host left — you are now the authoritative Host.');
+        }
+      },
+      onStatusMessage: (msg) => this.callbacks.onNotification(msg),
+    });
+
+    const bc = new BroadcastCoopTransport();
+    if (typeof RTCPeerConnection !== 'undefined') {
+      this.webrtcBridge = new WebRTCPeerBridge();
+      this.coop.attachTransport(new CompositeCoopTransport(bc, this.webrtcBridge));
+    } else {
+      this.coop.attachTransport(bc);
+    }
+
+    this.cleanupInput = this.player.attach(
+      canvas,
+      () => this.settings,
+      () => this.mode === 'playing',
+      () => {
+        if (this.mode === 'playing') {
+          this.setMode('paused');
+          this.callbacks.onPauseRequested();
+        }
+      },
+      (code) => this.handleActionKey(code),
+    );
+
+    window.addEventListener('resize', this.onResize);
+    this.loadLevelPreview(0);
+    this.startLoop();
+  }
+
+  setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
+    this.minimapCanvas = canvas;
+  }
+
+  createCoopRoom(name: string, suitColor: SuitColorId, levelId = 0): string {
+    this.save.playerName = name.trim().slice(0, 18) || 'Operative';
+    this.save.suitColor = suitColor;
+    this.callbacks.onSaveChanged();
+    const safeLevel = levelId === -2 ? 0 : levelId;
+    return this.coop.createRoom(this.save.playerName, suitColor, undefined, safeLevel, this.save.playMode);
+  }
+
+  restoreHostSavedLobby(levelId: number, checkpoint: LevelCheckpointState | null, levelSeed?: number): void {
+    this.coop.restoreSavedLobbyState(checkpoint, levelSeed);
+    if (checkpoint) {
+      this.save.currentLevel = checkpoint.levelId;
+    } else if (levelId >= 0) {
+      this.save.currentLevel = levelId;
+    }
+  }
+
+  async joinCoopRoom(roomCode: string, name: string, suitColor: SuitColorId): Promise<{ ok: boolean; reason?: string }> {
+    this.save.playerName = name.trim().slice(0, 18) || 'Operative';
+    this.save.suitColor = suitColor;
+    this.callbacks.onSaveChanged();
+    return this.coop.joinRoom(roomCode, this.save.playerName, suitColor);
+  }
+
+  leaveCoopRoom(): void {
+    this.coop.leaveRoom(true);
+    this.clearRemoteAvatars();
+  }
+
+  setCoopProfile(name: string, suitColor: SuitColorId): void {
+    this.save.playerName = name.trim().slice(0, 18) || 'Operative';
+    this.save.suitColor = suitColor;
+    this.viewModel.setHazmatMode((this.built?.data.definition.id ?? 0) >= -1, suitColor);
+    this.coop.updateLocalProfile(this.save.playerName, suitColor);
+    this.callbacks.onSaveChanged();
+  }
+
+  private coopStartInProgress = false;
+
+  startCoopRun(
+    levelId: number,
+    playMode: GamePlayMode,
+    opts?: { preserveSavedCheckpoint?: boolean; levelSeed?: number },
+  ): void {
+    if (this.coopStartInProgress) return;
+    this.coopStartInProgress = true;
+    this.save.playMode = playMode;
+    this.save.difficulty = playMode === 'test' ? 'explorer' : 'survival';
+    const safeLevel = levelId === -2 ? 0 : levelId;
+    this.coop.startOrTransitionLevel(safeLevel, playMode, opts?.levelSeed, {
+      preserveSavedCheckpoint: opts?.preserveSavedCheckpoint,
+    });
+    this.coopStartInProgress = false;
+  }
+
+  toggleCoopReady(): boolean {
+    return this.coop.toggleLocalReady();
+  }
+
+  setCoopReady(ready: boolean): void {
+    this.coop.setLocalReady(ready);
+  }
+
+  getCoopState() {
+    return {
+      active: this.coop.isActive(),
+      inLobby: this.coop.isInLobby(),
+      isHost: this.coop.isHost(),
+      roomCode: this.coop.getRoomCode(),
+      hostId: this.coop.getHostId(),
+      localId: this.coop.localId,
+      players: this.coop.getAllPlayers(),
+      allReady: this.coop.areAllPlayersReady(),
+      startInProgress: this.coopStartInProgress,
+      webrtcPeerCount: this.webrtcBridge?.getConnectedPeerCount() ?? 0,
+    };
+  }
+
+  sendCoopRadioPing(kind: RadioPingKind): void {
+    if (this.coop.isActive() && !crazyGames.isChatDisabled()) {
+      this.coop.sendRadioPing(kind);
+    }
+  }
+
+  advanceCoopOrSoloNextLevel(nextLevelId: number): void {
+    if (this.coop.isActive()) {
+      if (this.coop.isHost()) {
+        this.coop.startOrTransitionLevel(nextLevelId, this.save.playMode);
+      } else {
+        this.coop.requestGroupExit();
+        this.callbacks.onNotification('Waiting for Host to advance squad...');
+      }
+      return;
+    }
+    this.startLevel(nextLevelId, true, false);
+  }
+
+  async createWebRTCOffer(slotHint = 'guest1'): Promise<string> {
+    if (!this.webrtcBridge) throw new Error('WebRTC unavailable');
+    return this.webrtcBridge.createOfferToken(this.coop.getRoomCode(), slotHint);
+  }
+
+  async acceptWebRTCOffer(offerToken: string): Promise<{ roomCode: string; answerToken: string }> {
+    if (!this.webrtcBridge) throw new Error('WebRTC unavailable');
+    return this.webrtcBridge.acceptOfferCreateAnswerToken('host', offerToken);
+  }
+
+  async completeWebRTCAnswer(slotHint: string, answerToken: string): Promise<void> {
+    if (!this.webrtcBridge) throw new Error('WebRTC unavailable');
+    await this.webrtcBridge.completeHostWithAnswerToken(slotHint, answerToken);
+  }
+
+  updateSettings(next: GameSettings): void {
+    this.settings = next;
+    this.sound.setVolume(next.volume);
+    this.sound.setMuted(Boolean(next.muted));
+    this.sound.setMenuAmbienceVolume(next.menuAmbienceVolume ?? 0.75);
+    this.sound.setMenuAmbienceMuted(Boolean(next.menuAmbienceMuted));
+    if (next.audioMixer) {
+      this.sound.setMixer(next.audioMixer);
+    }
+    this.camera.fov = next.fov;
+    this.camera.updateProjectionMatrix();
+    const pr = this.isSoftwareGpu
+      ? 0.65
+      : this.composer
+        ? Math.min(window.devicePixelRatio || 1, next.quality === 'high' ? 2.0 : next.quality === 'medium' ? 1.5 : 1.0)
+        : 1.0;
+    this.renderer.setPixelRatio(pr);
+    this.composer?.setPixelRatio(pr);
+    this.composer?.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.shadowMap.enabled = Boolean(this.composer) && next.quality === 'high';
+    this.flashlight.castShadow = Boolean(this.composer) && next.quality === 'high';
+  }
+
+  updateSaveRef(save: SaveData): void {
+    this.save = save;
+  }
+
+  getPlayerController(): PlayerController {
+    return this.player;
+  }
+
+  getSoundEngine(): SoundEngine {
+    return this.sound;
+  }
+
+  setAdAudioPaused(paused: boolean): void {
+    this.adAudioPaused = paused;
+    this.sound.setPlatformMuted(paused || crazyGames.isPlatformMuted());
+  }
+
+  getActiveLevelId(): number {
+    return this.built?.data.definition.id ?? this.save.currentLevel;
+  }
+
+  setMode(mode: GameModeState): void {
+    this.mode = mode;
+    if (mode === 'playing') {
+      this.sound.ensureContext();
+      if (this.built && this.built.data.definition.id !== -2) {
+        this.sound.startLevelSoundscape(this.built.data.definition.id, this.built.data.definition.biome);
+      }
+      crazyGames.gameplayStart();
+    } else {
+      if (mode === 'menu') {
+        this.sound.startMenuAmbience();
+      } else if (mode === 'dead' || mode === 'victory') {
+        this.sound.stopAmbience();
+      }
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+      crazyGames.gameplayStop();
+    }
+  }
+
+  loadLevelPreview(_levelId: number): void {
+    this.menuEnterActive = false;
+    this.menuEnterTimer = 0;
+    if (this.mode === 'menu' && this.built?.root.name === 'menuLostFootageCorridor') return;
+    const def = getLevelDefinition(0);
+    this.disposeCurrentLevel();
+    this.built = buildMenuLostFootageScene(def);
+    this.scene.add(this.built.root);
+    this.scene.background = new THREE.Color(0x1b170b);
+    this.scene.fog = new THREE.FogExp2(0x1b170b, 0.025);
+    this.rebuildAmbientParticles(def);
+    this.menuOrbitTime = 0;
+    this.mode = 'menu';
+    this.sound.startMenuAmbience();
+  }
+
+  triggerMenuEnterTransition(): void {
+    this.menuEnterActive = true;
+    this.menuEnterTimer = 0;
+  }
+
+  resetMenuTransition(): void {
+    this.menuEnterActive = false;
+    this.menuEnterTimer = 0;
+  }
+
+  startLevel(
+    levelId: number,
+    keepStats: boolean,
+    withCutscene = true,
+    seedOverride?: number,
+    savedCheckpoint?: LevelCheckpointState | null,
+  ): void {
+    const def = getLevelDefinition(levelId);
+    this.disposeCurrentLevel();
+
+    this.prologue = null;
+    this.bliss = null;
+    this.prologueLockTriggered = false;
+    this.epilogueHomeActive = false;
+    this.epilogueUneaseTriggered = false;
+    this.epilogueRevealTriggered = false;
+    this.epilogueCompleted = false;
+    this.scene8LandingActive = false;
+    this.pendingPostCutsceneLevel = null;
+    this.localDowned = false;
+    this.stuckHintShown = false;
+    this.totalMovedOnLevel = 0;
+    this.autoSaveAccum = 0;
+
+    const effectiveSeed =
+      seedOverride ??
+      (savedCheckpoint?.levelId === levelId ? savedCheckpoint.levelSeed : undefined) ??
+      (this.coop.isActive() ? this.coop.getLevelInfo().levelSeed : Date.now() & 0xffff);
+    this.currentLevelSeed = effectiveSeed;
+
+    if (levelId === -4) {
+      this.bliss = buildBlissPrizeScene(def);
+      this.built = this.bliss.built;
+    } else if (levelId === -2) {
+      this.prologue = buildPrologueScene(def);
+      this.built = this.prologue.built;
+    } else {
+      this.built = buildLevelScene(def, this.settings.quality, effectiveSeed);
+    }
+
+    this.scene.add(this.built.root);
+    this.camera.far = levelId === -2 ? 520 : 175;
+    this.camera.updateProjectionMatrix();
+    const initFogColor = levelId === -2 && withCutscene ? 0x765c6f : def.palette.fogColor;
+    const initFogDensity = levelId === -2 && withCutscene ? 0.0022 : def.palette.fogDensity;
+    this.scene.background = new THREE.Color(initFogColor);
+    this.scene.fog = new THREE.FogExp2(initFogColor, initFogDensity);
+    if (levelId >= 0) {
+      this.rebuildAmbientParticles(def);
+    }
+
+    this.exploredGrid = new Uint8Array(def.gridSize * def.gridSize);
+    this.fusesCollected = 0;
+    this.levelElapsed = 0;
+    this.damageFlash = 0;
+
+    if (this.coop.isActive()) {
+      this.coop.bindLevelObjects(this.built.data.sharedDoors ?? [], this.built.data.coopConsoles ?? [], false);
+      const collected = this.coop.getCollectedIds();
+      for (const p of this.built.data.pickups) {
+        if (collected.has(p.id)) {
+          p.collected = true;
+          const obj = this.built.root.getObjectByName(`pickup_${p.id}`);
+          if (obj) obj.visible = false;
+        }
+      }
+      this.fusesCollected = this.coop.getSharedFusesCollected();
+      if (this.coop.isValveActivated() && this.built.data.pumpValve) {
+        this.built.data.pumpValve.activated = true;
+        if (this.built.waterMesh) this.built.waterMesh.position.y = -2.4;
+      }
+    }
+
+    const isTestMode = this.save.playMode === 'test';
+    const maxHealth = isTestMode ? 5 : 3;
+
+    const spawnY = this.built.data.spawnPos.y ?? 0;
+    const slotOff = this.coop.isActive() ? ((this.coop.getLocalState()?.slotIndex ?? 0) - 1.5) * 0.45 : 0;
+    this.player.resetForLevel(
+      this.built.data.spawnPos.x + slotOff,
+      this.built.data.spawnPos.z + Math.abs(slotOff) * 0.25,
+      this.built.data.spawnPos.yaw,
+      maxHealth,
+      keepStats,
+      spawnY,
+    );
+    this.prevX = this.player.x;
+    this.prevZ = this.player.z;
+    this.viewModel.setHazmatMode(levelId >= -1, this.save.suitColor ?? 'yellow');
+
+    if (levelId === -2 || levelId === -4) {
+      this.player.flashlightOn = false;
+    }
+
+    this.entities.spawnForLevel(this.built.data, this.built.root);
+    if (savedCheckpoint && savedCheckpoint.levelId === levelId) {
+      this.applyCheckpoint(savedCheckpoint);
+    }
+    this.setMode('playing');
+    if (levelId >= 0) {
+      this.save.currentLevel = levelId;
+      this.callbacks.onSaveChanged();
+    }
+
+    if (levelId === -2 && this.prologue) {
+      if (withCutscene) {
+        this.introSync.reset(this.introPlayerIds);
+        this.sound.startIntroNightAmbience();
+        this.prologue.updateAtIntroTime(0, 0, 0);
+      } else {
+        this.prologue.skipIntro();
+        this.introSync.forceFinish();
+      }
+      this.noclipCutscene.skip();
+      this.sound.stopFallAudio(false);
+    } else if (withCutscene && levelId >= 0) {
+      this.noclipLandingAudioPlayed = false;
+      this.noclipCutscene.start(
+        this.built.data.spawnPos.x,
+        spawnY,
+        this.built.data.spawnPos.z,
+        this.built.data.spawnPos.yaw,
+        'ny_city',
+      );
+      this.sound.playNoclipFallCutscene();
+    } else {
+      this.noclipCutscene.skip();
+      this.sound.stopFallAudio(false);
+    }
+
+    const objMsg =
+      levelId === -4
+        ? 'Prize Realm reached — walk up the green hill and step inside the house'
+        : levelId === -2
+          ? 'Oakridge Residence // 22:14 — Returning home late after evening study'
+          : savedCheckpoint && savedCheckpoint.levelId === levelId
+            ? `Resumed Saved Sector (${this.fusesCollected}/${def.requiredFuses} objectives)`
+            : isTestMode
+              ? 'Test Mode Active — Immortal & Exit Unlocked'
+              : def.requiredFuses > 0
+                ? `Find ${def.requiredFuses} Breakers to unlock the Exit`
+                : def.objective === 'escape_chase'
+                  ? 'RUN! Reach the Exit Gate!'
+                  : 'Locate the Exit Threshold';
+    if (!(levelId === -2 && withCutscene)) {
+      this.callbacks.onNotification(`${def.code}: ${def.name} — ${objMsg}`);
+    }
+  }
+
+  captureCheckpoint(): LevelCheckpointState | null {
+    if (!this.built) return null;
+    const def = this.built.data.definition;
+    if (def.id < 0) return null;
+    const collectedIds = this.built.data.pickups.filter((p) => p.collected).map((p) => p.id);
+    const doors = (this.built.data.sharedDoors ?? []).map((d) => ({ ...d }));
+    const consoles = (this.built.data.coopConsoles ?? []).map((c) => ({ ...c }));
+    const consolesUnlocked = this.coop.isActive()
+      ? this.coop.areConsolesUnlocked()
+      : consoles.length === 0 || consoles.some((c) => c.activated);
+    return {
+      levelId: def.id,
+      levelSeed: this.currentLevelSeed,
+      fusesCollected: this.fusesCollected,
+      collectedIds,
+      valveActivated: Boolean(this.built.data.pumpValve?.activated),
+      doors,
+      consoles,
+      consolesUnlocked,
+      playerX: this.player.x,
+      playerY: this.player.currentFloorY,
+      playerZ: this.player.z,
+      playerYaw: this.player.yaw,
+      health: this.player.health,
+      sanity: this.player.sanity,
+      battery: this.player.battery,
+      stamina: this.player.stamina,
+      flashlightOn: this.player.flashlightOn,
+    };
+  }
+
+  private applyCheckpoint(cp: LevelCheckpointState): void {
+    if (!this.built || this.built.data.definition.id !== cp.levelId) return;
+    const pickedSet = new Set(cp.collectedIds);
+    for (const p of this.built.data.pickups) {
+      if (pickedSet.has(p.id)) {
+        p.collected = true;
+        const obj = this.built.root.getObjectByName(`pickup_${p.id}`);
+        if (obj) obj.visible = false;
+      }
+    }
+    this.fusesCollected = Math.max(this.fusesCollected, cp.fusesCollected);
+
+    if (cp.valveActivated && this.built.data.pumpValve) {
+      this.built.data.pumpValve.activated = true;
+      if (this.built.waterMesh) this.built.waterMesh.position.y = -2.4;
+      this.built.data.definition.palette.waterLevel = 0;
+      const vObj = this.built.root.getObjectByName('pumpValveObj');
+      if (vObj) vObj.rotation.y += Math.PI * 0.5;
+    }
+
+    if (cp.doors.length > 0 && this.built.data.sharedDoors) {
+      const byId = new Map(cp.doors.map((d) => [d.id, d]));
+      for (const sd of this.built.data.sharedDoors) {
+        const savedDoor = byId.get(sd.id);
+        if (savedDoor) {
+          sd.open = savedDoor.open;
+          const pivot = this.built.root.getObjectByName(`sharedDoor_${sd.id}`);
+          if (pivot) pivot.rotation.y = sd.open ? 1.48 : 0;
+        }
+      }
+    }
+
+    if (cp.consoles.length > 0 && this.built.data.coopConsoles) {
+      const byId = new Map(cp.consoles.map((c) => [c.id, c]));
+      const allAct = cp.consolesUnlocked || cp.consoles.every((c) => c.activated);
+      for (const cc of this.built.data.coopConsoles) {
+        const savedC = byId.get(cc.id);
+        if (savedC) {
+          cc.activated = savedC.activated;
+          const led = this.built.root.getObjectByName(`coopConsoleLed_${cc.id}`) as THREE.Mesh | undefined;
+          if (led && led.material instanceof THREE.MeshBasicMaterial) {
+            led.material.color.setHex(allAct ? 0x34d399 : cc.activated ? 0x38bdf8 : 0xf59e0b);
+          }
+        }
+      }
+    }
+
+    const req = this.built.data.definition.requiredFuses;
+    const consolesReady = this.coop.isActive()
+      ? this.coop.areConsolesUnlocked()
+      : !(this.built.data.coopConsoles?.length) || this.built.data.coopConsoles.some((c) => c.activated);
+    if (this.fusesCollected >= req && consolesReady) {
+      this.unlockLevelExitVisuals();
+    }
+
+    // Restore pose safely (with slot spacing in co-op) if valid & non-colliding
+    const slotIdx = this.coop.isActive() ? (this.coop.getLocalState()?.slotIndex ?? 0) : 0;
+    const offsetAngle = slotIdx * 1.4;
+    const offsetDist = slotIdx === 0 ? 0 : 0.78;
+    const tx = cp.playerX + Math.cos(offsetAngle) * offsetDist;
+    const tz = cp.playerZ + Math.sin(offsetAngle) * offsetDist;
+    const safeSingle = !this.player.isBlocked(cp.playerX, cp.playerZ, this.built.data, 0.36);
+    if (slotIdx > 0 && !this.player.isBlocked(tx, tz, this.built.data, 0.36)) {
+      this.player.x = tx;
+      this.player.z = tz;
+      this.player.yaw = cp.playerYaw;
+      this.player.snapGroundHeight(this.built.data.sampleFloorHeight(tx, tz));
+    } else if (safeSingle) {
+      this.player.x = cp.playerX;
+      this.player.z = cp.playerZ;
+      this.player.yaw = cp.playerYaw;
+      this.player.snapGroundHeight(cp.playerY);
+    }
+
+    if (!this.coop.isActive()) {
+      this.player.health = Math.max(1, Math.min(this.player.maxHealth, cp.health));
+      this.player.sanity = Math.max(0, Math.min(100, cp.sanity));
+      this.player.battery = Math.max(0, Math.min(100, cp.battery));
+      this.player.stamina = Math.max(25, Math.min(100, cp.stamina));
+      this.player.flashlightOn = cp.flashlightOn;
+    }
+    this.prevX = this.player.x;
+    this.prevZ = this.player.z;
+  }
+
+  private getSurfaceMaterialAt(x: number, z: number, floorY: number): SurfaceMaterial {
+    if (!this.built) return 'concrete';
+    const data = this.built.data;
+    const def = data.definition;
+    if (def.id === -4) return 'grass';
+    if (def.id === -2) return floorY < 0.25 ? 'concrete' : 'wood';
+
+    const gs = data.gridSize;
+    const cs = data.cellSize;
+    const half = (gs * cs) / 2;
+    const gx = Math.max(0, Math.min(gs - 1, Math.floor((x + half) / cs)));
+    const gz = Math.max(0, Math.min(gs - 1, Math.floor((z + half) / cs)));
+    const tile = data.grid[gz]?.[gx] ?? 0;
+
+    if (tile === 3 || (def.palette.waterLevel > 0 && floorY < def.palette.waterLevel + 0.08)) {
+      return 'water';
+    }
+    const biome = def.biome;
+    if (biome === 'electrical' || biome === 'warehouse') {
+      return 'metal';
+    }
+    if (biome === 'poolrooms') {
+      return 'tile';
+    }
+    if (biome === 'hotel') {
+      return 'wood';
+    }
+    if (biome === 'lobby' || biome === 'office' || biome === 'carnival') {
+      return 'carpet';
+    }
+    return 'concrete';
+  }
+
+  private transitionPrologueToLevel(levelId: number): void {
+    const def = getLevelDefinition(levelId);
+    this.disposeCurrentLevel();
+    this.prologue = null;
+    this.bliss = null;
+    this.prologueLockTriggered = false;
+    this.pendingPostCutsceneLevel = null;
+
+    if (levelId === -2) {
+      this.prologue = buildPrologueScene(def);
+      this.prologue.skipIntro();
+      this.introSync.forceFinish();
+      this.scene8LandingActive = false;
+      this.built = this.prologue.built;
+      this.currentLevelSeed = 42;
+    } else {
+      const seed = Date.now() & 0xffff;
+      this.currentLevelSeed = seed;
+      this.built = buildLevelScene(def, this.settings.quality, seed);
+    }
+
+    this.scene.add(this.built.root);
+    this.camera.far = levelId === -2 ? 520 : 175;
+    this.camera.updateProjectionMatrix();
+    this.scene.background = new THREE.Color(def.palette.fogColor);
+    this.scene.fog = new THREE.FogExp2(def.palette.fogColor, def.palette.fogDensity);
+    if (levelId >= 0) {
+      this.rebuildAmbientParticles(def);
+    }
+
+    this.exploredGrid = new Uint8Array(def.gridSize * def.gridSize);
+    this.fusesCollected = 0;
+    this.levelElapsed = 0;
+    this.damageFlash = 0;
+    this.stuckHintShown = false;
+    this.totalMovedOnLevel = 0;
+
+    const spawnY = this.built.data.spawnPos.y ?? 0;
+    this.player.resetForLevel(
+      this.built.data.spawnPos.x,
+      this.built.data.spawnPos.z,
+      this.built.data.spawnPos.yaw,
+      this.save.playMode === 'test' ? 5 : 3,
+      true,
+      spawnY,
+    );
+    this.player.flashlightOn = false;
+    this.entities.spawnForLevel(this.built.data, this.built.root);
+
+    if (levelId >= 0) {
+      this.save.currentLevel = levelId;
+      if (this.save.highestUnlocked < levelId) {
+        this.save.highestUnlocked = levelId;
+      }
+      this.callbacks.onSaveChanged();
+    }
+    this.sound.startLevelSoundscape(def.id, def.biome);
+
+    this.noclipCutscene.setSpawnTarget(
+      this.built.data.spawnPos.x,
+      spawnY,
+      this.built.data.spawnPos.z,
+      this.built.data.spawnPos.yaw,
+    );
+
+    this.callbacks.onNotification(
+      levelId === -2
+        ? `${def.code}: Back home in Oakridge Residence Apt 1B — you escaped the Backrooms.`
+        : `${def.code}: ${def.name} — Only the 60 Hz fluorescent hum remains.`,
+    );
+  }
+
+  skipCutscene(): void {
+    if (this.prologue?.isIntroActive()) {
+      if (!this.introSync.canSkipToCorridor()) {
+        // Already inside the corridor/fall sequence — player must watch the fall animation into Backrooms
+        return;
+      }
+      const voteRes = this.introSync.toggleSkipVote('local');
+      if (voteRes.unanimousSkip) {
+        this.prologue.skipToCorridorFall();
+        const mix = this.prologue.getAudioWeights();
+        this.sound.setIntroAudioMix(mix.exterior, mix.indoor, mix.buzz);
+        this.sound.playIntroFoley('bulb_flicker');
+        this.scene8LandingActive = false;
+        this.camera.fov = this.settings.fov;
+        this.camera.updateProjectionMatrix();
+        this.prologue.updateIntroCamera(this.camera, this.settings.fov);
+      } else {
+        this.callbacks.onNotification(`Skip vote ready (${voteRes.votes}/${voteRes.required}) — waiting for teammates`);
+      }
+      return;
+    }
+    // Never skip past active Scene 8 landing or NoclipCutscene fall animation into the Backrooms
+  }
+
+  setIntroPlayers(playerIds: string[]): void {
+    this.introPlayerIds = playerIds.length > 0 ? playerIds.slice(0, 4) : ['local'];
+    this.introSync.setPlayers(this.introPlayerIds);
+  }
+
+  voteIntroSkip(playerId: string): { unanimousSkip: boolean; votes: number; required: number } {
+    if (!this.introSync.canSkipToCorridor()) {
+      return { unanimousSkip: false, votes: 0, required: this.introPlayerIds.length };
+    }
+    const res = this.introSync.toggleSkipVote(playerId);
+    if (res.unanimousSkip && this.prologue?.isIntroActive()) {
+      this.prologue.skipToCorridorFall();
+      const mix = this.prologue.getAudioWeights();
+      this.sound.setIntroAudioMix(mix.exterior, mix.indoor, mix.buzz);
+      this.sound.playIntroFoley('bulb_flicker');
+      this.scene8LandingActive = false;
+      this.camera.fov = this.settings.fov;
+      this.camera.updateProjectionMatrix();
+      this.prologue.updateIntroCamera(this.camera, this.settings.fov);
+    }
+    return res;
+  }
+
+  getIntroSyncSnapshot(): IntroSyncSnapshot {
+    return this.introSync.getSnapshot();
+  }
+
+  applyIntroSyncSnapshot(snap: IntroSyncSnapshot): void {
+    this.introPlayerIds = snap.playerIds.length > 0 ? snap.playerIds.slice(0, 4) : ['local'];
+    this.introSync.applySnapshot(snap);
+    if (snap.elapsedSec >= INTRO_CORRIDOR_SKIP_TARGET_SEC && !snap.skippedOrFinished && this.prologue?.isIntroActive()) {
+      this.prologue.updateAtIntroTime(snap.elapsedSec, 0.016, snap.elapsedSec);
+    }
+    if (snap.skippedOrFinished && this.prologue?.isIntroActive()) {
+      this.prologue.skipIntro();
+      this.scene8LandingActive = false;
+      this.camera.fov = this.settings.fov;
+      this.camera.updateProjectionMatrix();
+      this.transitionPrologueToLevel(0);
+    }
+  }
+
+  resetRunTimer(): void {
+    this.runElapsed = 0;
+  }
+
+  getRunElapsed(): number {
+    return this.runElapsed;
+  }
+
+  toggleFlashlight(): void {
+    if (this.player.battery > 0) {
+      this.player.flashlightOn = !this.player.flashlightOn;
+      this.sound.playFlashlightClick(this.player.flashlightOn);
+    } else {
+      this.callbacks.onNotification('Flashlight battery depleted!');
+    }
+  }
+
+  handleActionKey(code: string): void {
+    if (this.mode !== 'playing') return;
+    const binds = this.settings.keybinds ?? DEFAULT_KEYBINDS;
+
+    if (this.prologue?.isIntroActive()) {
+      if (code === 'Space' || code === 'Enter' || code === binds.interact || code === 'KeyE') {
+        this.skipCutscene();
+      }
+      return;
+    }
+    if (this.noclipCutscene.isActive() || this.prologueLockTriggered) {
+      if (code === 'Space' || code === 'Enter' || code === binds.interact || code === 'KeyE') {
+        this.skipCutscene();
+      }
+      return;
+    }
+
+    // Both F / custom flashlight key AND Right Mouse Button cleanly toggle the unified flashlight state
+    if (code === binds.flashlight || code === 'MouseRight') {
+      this.toggleFlashlight();
+    } else if (code === binds.almondWater || (binds.almondWater === 'KeyQ' && code === 'Digit1')) {
+      this.useAlmondWater();
+    } else if (code === binds.medkit) {
+      this.useMedkit();
+    } else if (code === binds.battery) {
+      this.useBatteryItem();
+    } else if (code === binds.interact) {
+      this.manualInteractPulse = 0.28;
+      this.tryInteract(true);
+    } else if (code === binds.ping) {
+      if (this.localDowned) {
+        this.sendCoopRadioPing('need_help');
+      } else {
+        this.sendCoopRadioPing('objective');
+      }
+    } else if (code === binds.emf) {
+      this.settings.showEmf = !this.settings.showEmf;
+      this.callbacks.onNotification(`EMF Anomaly Tracker: ${this.settings.showEmf ? 'ON' : 'OFF'}`);
+    } else if (code === binds.minimap) {
+      this.settings.showMinimap = !this.settings.showMinimap;
+    }
+  }
+
+  useAlmondWater(): void {
+    if (this.save.inventory.almondWater <= 0) {
+      this.callbacks.onNotification('No Almond Water remaining.');
+      return;
+    }
+    this.save.inventory.almondWater -= 1;
+    this.player.sanity = Math.min(100, this.player.sanity + 48);
+    this.player.stamina = Math.min(100, this.player.stamina + 55);
+    this.player.isExhausted = false;
+    this.sound.playUseItem();
+    this.callbacks.onNotification('Drank Almond Water (+Sanity, +Stamina)');
+    this.callbacks.onSaveChanged();
+  }
+
+  useMedkit(): void {
+    if (this.save.inventory.medkits <= 0) {
+      this.callbacks.onNotification('No Medkits remaining.');
+      return;
+    }
+    if (this.player.health >= this.player.maxHealth) {
+      this.callbacks.onNotification('Health is already full.');
+      return;
+    }
+    this.save.inventory.medkits -= 1;
+    this.player.health = Math.min(this.player.maxHealth, this.player.health + 1);
+    this.sound.playUseItem();
+    this.callbacks.onNotification('Applied Medkit (+1 Health)');
+    this.callbacks.onSaveChanged();
+  }
+
+  useBatteryItem(): void {
+    if (this.save.inventory.batteries <= 0) {
+      this.callbacks.onNotification('No Spare Batteries remaining.');
+      return;
+    }
+    this.save.inventory.batteries -= 1;
+    this.player.battery = Math.min(100, this.player.battery + 65);
+    this.player.flashlightOn = true;
+    this.sound.playPickup('item');
+    this.callbacks.onNotification('Loaded Fresh Battery (+65%)');
+    this.callbacks.onSaveChanged();
+  }
+
+  private clearRemoteAvatars(): void {
+    for (const rig of this.remoteAvatars.values()) {
+      this.scene.remove(rig.root);
+      disposeHazmatAvatar(rig);
+    }
+    this.remoteAvatars.clear();
+  }
+
+  private disposeCurrentLevel(): void {
+    this.entities.clear();
+    this.prologue = null;
+    this.clearRemoteAvatars();
+    if (this.dustParticles) {
+      this.scene.remove(this.dustParticles);
+      this.dustParticles.geometry.dispose();
+      const dm = this.dustParticles.material;
+      if (dm instanceof THREE.Material) dm.dispose();
+      this.dustParticles = null;
+    }
+    if (this.built) {
+      const disposedMats = new Set<THREE.Material>();
+      this.built.root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
+          obj.geometry?.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            if (m && !m.userData?.sharedCached && !disposedMats.has(m)) {
+              disposedMats.add(m);
+              const std = m as THREE.MeshStandardMaterial;
+              std.map?.dispose?.();
+              std.normalMap?.dispose?.();
+              std.roughnessMap?.dispose?.();
+              std.alphaMap?.dispose?.();
+              m.dispose();
+            }
+          }
+        }
+      });
+      this.scene.remove(this.built.root);
+      this.built = null;
+    }
+  }
+
+  private dustSpriteTex: THREE.CanvasTexture | null = null;
+
+  private getDustSpriteTexture(): THREE.CanvasTexture | null {
+    if (this.dustSpriteTex) return this.dustSpriteTex;
+    if (typeof document === 'undefined') return null;
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 30);
+    grad.addColorStop(0, 'rgba(255, 252, 236, 1.0)');
+    grad.addColorStop(0.32, 'rgba(246, 238, 208, 0.55)');
+    grad.addColorStop(0.70, 'rgba(220, 210, 175, 0.14)');
+    grad.addColorStop(1, 'rgba(220, 210, 175, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.dustSpriteTex = tex;
+    return tex;
+  }
+
+  private rebuildAmbientParticles(def: LevelDefinition): void {
+    if (this.dustParticles) {
+      this.scene.remove(this.dustParticles);
+      this.dustParticles.geometry.dispose();
+      if (this.dustParticles.material instanceof THREE.Material) this.dustParticles.material.dispose();
+      this.dustParticles = null;
+    }
+    const count = this.settings.quality === 'low' ? 75 : this.settings.quality === 'medium' ? 140 : 195;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (Math.random() - 0.5) * 20;
+      positions[i * 3 + 1] = Math.random() * 4.5;
+      positions[i * 3 + 2] = (Math.random() - 0.5) * 20;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const col =
+      def.id === 17
+        ? 0xdff4ff
+        : def.id === 11 || def.id === 25
+          ? 0xf59e0b
+          : def.id === 18
+            ? 0xe3c088
+            : def.biome === 'poolrooms' || def.biome === 'flooded' || def.id === 15
+              ? 0x99e0eb
+              : def.id >= 28
+                ? 0xc4b5fd
+                : 0xe8dec0;
+    const size = def.id === 17 ? 0.044 : 0.028;
+    const opacity = def.id === 17 ? 0.45 : def.id === 11 || def.id === 25 ? 0.36 : 0.28;
+    this.dustSpeedY = def.id === 17 ? -0.32 : def.id === 11 || def.id === 25 ? 0.22 : 0.028;
+    this.dustDriftX = def.id === 17 || def.id === 18 ? 0.45 : 0.04;
+
+    const spriteTex = this.getDustSpriteTexture();
+    const mat = new THREE.PointsMaterial({
+      ...(spriteTex ? { map: spriteTex } : {}),
+      color: col,
+      size,
+      transparent: true,
+      opacity,
+      alphaTest: 0.01,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    this.scene.add(pts);
+    this.dustParticles = pts;
+  }
+
+  private onResize = (): void => {
+    this.camera.aspect = window.innerWidth / window.innerHeight;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.composer?.setSize(window.innerWidth, window.innerHeight);
+    this.bloomPass?.setSize(window.innerWidth, window.innerHeight);
+    if (this.gradePass?.uniforms?.uTexel) {
+      this.gradePass.uniforms.uTexel.value.set(1 / Math.max(1, window.innerWidth), 1 / Math.max(1, window.innerHeight));
+    }
+  };
+
+  private startLoop(): void {
+    const tick = (now: number) => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.lastTime = now;
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+      const softInterval = this.prologue?.isIntroActive() ? 85 : this.mode === 'playing' ? 55 : 80;
+      if (this.isSoftwareGpu && now - this.lastSoftRenderTime < softInterval) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+      const maxDt = this.isSoftwareGpu ? 0.14 : 0.05;
+      const dt = Math.min(maxDt, Math.max(0.001, (now - this.lastTime) / 1000));
+      this.lastTime = now;
+      this.step(dt, now * 0.001);
+      if (this.composer && this.settings.quality !== 'low') {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+      this.lastSoftRenderTime = performance.now();
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private step(dt: number, elapsedSec: number): void {
+    this.lastDt = dt;
+    if (!this.built) return;
+
+    // Distance-cull distant ceiling PointLights so shader fillrate stays crisp on low-spec/Chromebook GPUs
+    const maxLightDistSq = this.prologue
+      ? 196
+      : this.settings.quality === 'low'
+        ? 484
+        : this.settings.quality === 'medium'
+          ? 784
+          : 1024;
+    const camX = this.camera.position.x;
+    const camZ = this.camera.position.z;
+    for (const fl of this.built.flickerLights) {
+      const dSq = (fl.light.position.x - camX) ** 2 + (fl.light.position.z - camZ) ** 2;
+      fl.light.visible = fl.baseIntensity > 0.01 && dSq <= maxLightDistSq;
+      if (!fl.light.visible) continue;
+      const wave = Math.sin(elapsedSec * 22 + fl.phase) * Math.cos(elapsedSec * 9.3 + fl.phase);
+      const isDim = wave > 1 - fl.flickerChance * 1.1 && Math.random() < 0.35;
+      const factor = isDim ? 0.08 + Math.random() * 0.35 : 1.0;
+      fl.light.intensity = fl.baseIntensity * factor;
+      if (fl.emissiveMesh && fl.emissiveMesh.material instanceof THREE.MeshStandardMaterial) {
+        fl.emissiveMesh.material.emissiveIntensity = isDim ? 0.12 : 1.05;
+      }
+    }
+
+    if (this.coop.isActive()) {
+      this.coop.tick(dt);
+      if (this.mode === 'playing' || this.mode === 'paused') {
+        this.syncRemoteAvatarsAndDoors(dt, elapsedSec);
+      }
+    } else if (this.mode === 'playing' && this.built.data.sharedDoors?.length) {
+      this.animateSharedDoors(dt);
+    }
+
+    if (this.built.waterMesh) {
+      const drained = this.built.data.pumpValve?.activated || this.built.data.definition.palette.waterLevel <= 0;
+      const baseWaterOffset = drained && this.built.data.pumpValve ? -2.4 : 0;
+      this.built.waterMesh.position.y = baseWaterOffset + Math.sin(elapsedSec * 1.1) * 0.008;
+      const wMat = this.built.waterMesh.material as THREE.MeshStandardMaterial;
+      if (wMat?.bumpMap) {
+        wMat.bumpMap.offset.x = (elapsedSec * 0.018) % 1;
+        wMat.bumpMap.offset.y = (elapsedSec * 0.012) % 1;
+      }
+    }
+
+    // Subtle Living World Animations (hanging cables, exhaust fans, curtains, intermittent water drips & beacons)
+    for (let i = 0; i < this.built.animatedProps.length; i++) {
+      const ap = this.built.animatedProps[i];
+      const ph = ap.phase ?? 0;
+      const spd = ap.speed ?? 1;
+      if (ap.kind === 'cable') {
+        ap.mesh.rotation.z = Math.sin(elapsedSec * spd + ph) * 0.042;
+        ap.mesh.rotation.x = Math.cos(elapsedSec * spd * 0.72 + ph) * 0.024;
+      } else if (ap.kind === 'fan') {
+        ap.mesh.rotation.y += dt * spd;
+      } else if (ap.kind === 'curtain') {
+        ap.mesh.rotation.z = Math.sin(elapsedSec * spd + ph) * 0.026;
+      } else if (ap.kind === 'beacon') {
+        const pulse = 0.75 + 0.25 * Math.sin(elapsedSec * spd * 2.5 + ph);
+        ap.mesh.scale.setScalar(pulse);
+      } else if (ap.kind === 'drip' && ap.groundY !== undefined) {
+        const period = 3.2 / spd;
+        const cycleT = ((elapsedSec + ph) % period) / period;
+        if (cycleT < 0.35) {
+          // Droplet swelling slowly at ceiling pipe before falling
+          ap.mesh.position.y = ap.baseY;
+          const s = 0.35 + (cycleT / 0.35) * 0.7;
+          ap.mesh.scale.set(0.85 * s, 1.3 * s, 0.85 * s);
+          ap.mesh.visible = true;
+        } else if (cycleT < 0.58) {
+          const f = (cycleT - 0.35) / 0.23;
+          ap.mesh.position.y = ap.baseY - (ap.baseY - ap.groundY) * (f * f);
+          ap.mesh.scale.set(0.75, 1.55, 0.75);
+          ap.mesh.visible = true;
+          ap.mesh.userData.drippedCycle = false;
+        } else {
+          ap.mesh.visible = false;
+          if (!ap.mesh.userData.drippedCycle && this.mode === 'playing') {
+            ap.mesh.userData.drippedCycle = true;
+            const dSq =
+              (ap.mesh.position.x - camX) ** 2 + (ap.mesh.position.z - camZ) ** 2;
+            if (dSq < 280) {
+              this.sound.playPositionalAmbientDetail(
+                'water_drip',
+                ap.mesh.position.x,
+                ap.mesh.position.z,
+                ap.groundY,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (this.dustParticles && (this.mode === 'playing' || this.mode === 'menu')) {
+      const posAttr = this.dustParticles.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const arr = posAttr.array as Float32Array;
+      const baseFloor = this.mode === 'menu' ? 0 : this.player.currentFloorY;
+      for (let i = 0; i < arr.length; i += 3) {
+        arr[i] += this.dustDriftX * dt + Math.sin(elapsedSec * 0.6 + i) * 0.008 * dt;
+        arr[i + 1] += this.dustSpeedY * dt + Math.cos(elapsedSec * 0.5 + i * 0.3) * 0.01 * dt;
+        arr[i + 2] += Math.cos(elapsedSec * 0.4 + i) * 0.015 * dt;
+
+        if (arr[i] - camX > 10) arr[i] -= 20;
+        else if (arr[i] - camX < -10) arr[i] += 20;
+        if (arr[i + 2] - camZ > 10) arr[i + 2] -= 20;
+        else if (arr[i + 2] - camZ < -10) arr[i + 2] += 20;
+        if (arr[i + 1] - baseFloor > 4.4) arr[i + 1] -= 4.2;
+        else if (arr[i + 1] - baseFloor < 0.1) arr[i + 1] += 4.2;
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    if (this.mode === 'menu') {
+      this.viewModel.root.visible = false;
+      this.menuOrbitTime += dt;
+      if (this.menuEnterActive) {
+        this.menuEnterTimer = Math.min(0.65, this.menuEnterTimer + dt);
+      }
+      const enterFrac = this.menuEnterActive ? Math.min(1, this.menuEnterTimer / 0.55) : 0;
+      const enterEase = enterFrac * enterFrac * (3 - 2 * enterFrac);
+
+      // Calm, sharp first-person standing eye composition drifting gently down the endless yellow corridor
+      const driftCycle = Math.sin(this.menuOrbitTime * 0.11);
+      const camX = 0.24 + Math.sin(this.menuOrbitTime * 0.14) * 0.08 - enterEase * 0.14;
+      const camY = 1.62 + Math.sin(this.menuOrbitTime * 0.32) * 0.014;
+      const camZ = 3.2 - (driftCycle * 0.5 + 0.5) * 2.2 - enterEase * 3.6;
+      const yaw = 0.025 + Math.sin(this.menuOrbitTime * 0.09) * 0.032 * (1 - enterEase);
+      const pitch = -0.016 + Math.cos(this.menuOrbitTime * 0.18) * 0.006;
+
+      this.camera.position.set(camX, camY, camZ);
+      this.camera.rotation.order = 'YXZ';
+      this.camera.rotation.set(pitch, yaw, 0);
+      const targetFov = 56 - enterEase * 4;
+      if (Math.abs(this.camera.fov - targetFov) > 0.12) {
+        this.camera.fov = targetFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      // Easy-to-miss distant shadow presence crossing silently past far side bay (never in center corridor, zero jumpscares)
+      const distantShadow = this.built.root.getObjectByName('menuDistantShadow');
+      const floorShadow = this.built.root.getObjectByName('menuFloorShadow');
+      const phase22 = this.menuOrbitTime % 22.0;
+      const anomalyWindow = phase22 >= 9.5 && phase22 <= 12.6;
+      if (distantShadow) {
+        if (anomalyWindow) {
+          const ap = (phase22 - 9.5) / 3.1;
+          const arc = Math.sin(ap * Math.PI);
+          distantShadow.visible = true;
+          distantShadow.position.set(-5.7 + arc * 0.72, 0.96, -26.8);
+        } else {
+          distantShadow.visible = false;
+        }
+      }
+      if (floorShadow) {
+        if (anomalyWindow) {
+          const ap = (phase22 - 9.5) / 3.1;
+          floorShadow.visible = true;
+          floorShadow.position.set(-3.1 + ap * 1.4, 0.012, -26.5);
+        } else {
+          floorShadow.visible = false;
+        }
+      }
+
+      this.updateFlashlightTransform(0.08, 0);
+      return;
+    }
+
+    if (this.mode === 'paused' && this.coop.isActive()) {
+      const lookDir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation);
+      this.coop.pushLocalTransform({
+        x: this.player.x,
+        y: this.player.currentFloorY,
+        z: this.player.z,
+        yaw: this.player.yaw,
+        pitch: this.player.pitch,
+        lookDirX: lookDir.x,
+        lookDirY: lookDir.y,
+        lookDirZ: lookDir.z,
+        anim: this.localDowned ? 'downed' : this.player.isCrouching ? 'crouch' : 'idle',
+        speed: 0,
+        velX: 0,
+        velZ: 0,
+        animSeed: computePlayerAnimSeed(this.coop.localId),
+        flashlightOn: this.player.flashlightOn,
+        isCrouching: this.player.isCrouching,
+        isSprinting: false,
+        isHiding: this.player.isHiding,
+        health: this.player.health,
+        maxHealth: this.player.maxHealth,
+        downed: this.localDowned,
+      });
+      if (this.coop.isHost()) {
+        const effectiveDifficulty = this.save.playMode === 'test' ? 'explorer' : this.save.difficulty;
+        const presences: PlayerPresence[] = [
+          {
+            id: this.coop.localId,
+            x: this.player.x,
+            y: this.player.currentFloorY,
+            z: this.player.z,
+            lookDirX: lookDir.x,
+            lookDirY: lookDir.y,
+            lookDirZ: lookDir.z,
+            flashlightOn: this.player.flashlightOn,
+            isCrouching: this.player.isCrouching,
+            isSprinting: false,
+            isHiding: this.player.isHiding || this.localDowned,
+            lowHealth: this.player.health <= 1,
+          },
+        ];
+        for (const r of this.coop.getRemoteRenderStates()) {
+          const rs = r.state;
+          presences.push({
+            id: rs.id,
+            x: r.renderX,
+            y: r.renderY,
+            z: r.renderZ,
+            lookDirX: rs.lookDirX,
+            lookDirY: rs.lookDirY,
+            lookDirZ: rs.lookDirZ,
+            flashlightOn: rs.flashlightOn,
+            isCrouching: rs.isCrouching,
+            isSprinting: rs.isSprinting,
+            isHiding: rs.isHiding || rs.downed,
+            lowHealth: rs.health <= 1,
+          });
+        }
+        const entRes = this.entities.updateMultiPlayer(dt, presences, effectiveDifficulty);
+        this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
+        for (const pid of entRes.hitPlayerIds) {
+          if (pid !== this.coop.localId) {
+            this.coop.applyHostEntityDamage(pid, 1);
+          }
+        }
+      } else {
+        const snaps = this.entities.getSnapshots();
+        if (snaps.length > 0) this.entities.applySnapshots(snaps, dt);
+      }
+      return;
+    }
+
+    if (this.mode !== 'playing') return;
+
+    if (this.scene8LandingActive && this.built) {
+      this.levelElapsed += dt;
+      const step = this.introSync.step(dt);
+      const dur = Math.max(0.1, INTRO_TOTAL_DURATION_SEC - INTRO_CUTOFF_LEVEL0_SEC);
+      const p = THREE.MathUtils.clamp((step.elapsedSec - INTRO_CUTOFF_LEVEL0_SEC) / dur, 0, 1);
+      const easeP = 1 - Math.pow(1 - p, 2.2);
+      const groundY = this.built.data.spawnPos.y ?? 0;
+      const eyeY = groundY + 0.42 + easeP * 1.24;
+      const pitch = THREE.MathUtils.lerp(-0.44, 0.02, easeP);
+      const roll = 0.16 * (1 - easeP);
+      this.camera.position.set(this.player.x, eyeY, this.player.z);
+      this.camera.rotation.set(pitch, this.player.yaw, roll, 'YXZ');
+      this.camera.fov = this.settings.fov;
+      this.camera.updateProjectionMatrix();
+      this.viewModel.root.visible = true;
+      this.viewModel.update(dt, {
+        moved: false,
+        sprinting: false,
+        crouching: p < 0.78,
+        exhausted: false,
+        yawDelta: 0,
+        pitchDelta: 0,
+        strafeInput: 0,
+        forwardInput: 0,
+        flashlightOn: this.player.flashlightOn,
+        flickerThreat: 0,
+        battery: this.player.battery,
+        bobPhase: 0,
+        elapsedSec,
+        fallFactor: 0,
+        landingBrace: Math.max(0, 1 - p * 1.45),
+      });
+      this.updateFlashlightTransform(0, 0);
+      if (step.finished) {
+        this.scene8LandingActive = false;
+      }
+      const skipState = this.introSync.getSkipVoteStatus();
+      this.callbacks.onHudUpdate({
+        level: this.built.data.definition,
+        playMode: this.save.playMode,
+        health: this.player.health,
+        maxHealth: this.player.maxHealth,
+        stamina: this.player.stamina,
+        staminaExhausted: false,
+        sanity: this.player.sanity,
+        battery: this.player.battery,
+        flashlightOn: this.player.flashlightOn,
+        isCrouching: p < 0.78,
+        isHiding: false,
+        fusesCollected: this.fusesCollected,
+        fusesRequired: this.built.data.definition.requiredFuses,
+        valveRequired: false,
+        valveActivated: false,
+        inventory: { ...this.save.inventory },
+        emfValue: 0,
+        emfDanger: false,
+        exitAngleRad: 0,
+        exitDistance: 0,
+        promptText: null,
+        damageFlash: 0,
+        sanityGlitch: 0,
+        glitchIntensity: 0,
+        elapsedSeconds: this.levelElapsed,
+        hasBoss: false,
+        bossHp: 0,
+        bossMaxHp: 0,
+        relicsCollected: this.save.collectedRelics.length,
+        relicsTotal: 5,
+        cutscene: {
+          active: false,
+          progress: 1,
+          phase: 'ground_recovery',
+          filmFlashAlpha: 0,
+          glitchPulse: 0,
+          blurFactor: 0,
+          variant: 'ny_city',
+          fallFactor: 0,
+          landingBrace: 0,
+          velocityFrac: 0,
+          stratumIndex: 6,
+        },
+        prologueStage: 'level0_landing',
+        cutsceneBlurPx: 0,
+        introScene: 8,
+        introSkipped: this.introSync.wasSkippedByVote(),
+        introSkipVotes: skipState.votes,
+        introSkipRequired: skipState.required,
+      });
+      return;
+    }
+
+    if (this.noclipCutscene.isActive()) {
+      const cut = this.noclipCutscene.update(dt, this.camera, this.settings.fov);
+      if (this.pendingPostCutsceneLevel !== null && cut.phase === 'ground_recovery') {
+        this.transitionPrologueToLevel(this.pendingPostCutsceneLevel);
+      }
+      if (!cut.active && this.pendingPostCutsceneLevel !== null) {
+        const nextPost = this.pendingPostCutsceneLevel;
+        this.sound.stopFallAudio(false);
+        this.startLevel(nextPost, true, false);
+        if (nextPost === -2) {
+          this.epilogueHomeActive = true;
+          this.prologue?.setEpilogueStage('calm', 0);
+          this.callbacks.onNotification('Oakridge Residence — You are finally home.');
+        }
+        return;
+      }
+      if (cut.phase === 'ground_recovery') {
+        if (!this.noclipLandingAudioPlayed) {
+          this.noclipLandingAudioPlayed = true;
+          this.sound.stopFallAudio(true);
+        }
+      } else {
+        this.sound.updateFallAudio(cut.velocityFrac, cut.stratumIndex, elapsedSec);
+      }
+
+      this.viewModel.root.visible = true;
+      this.viewModel.update(dt, {
+        moved: false,
+        sprinting: false,
+        crouching: cut.phase === 'ground_recovery',
+        exhausted: false,
+        yawDelta: 0,
+        pitchDelta: 0,
+        strafeInput: 0,
+        forwardInput: 0,
+        flashlightOn: cut.phase === 'ground_recovery' ? this.player.flashlightOn : false,
+        flickerThreat: cut.glitchPulse,
+        battery: this.player.battery,
+        bobPhase: 0,
+        elapsedSec,
+        fallFactor: cut.fallFactor,
+        landingBrace: cut.landingBrace,
+      });
+      this.updateFlashlightTransform(cut.phase === 'ground_recovery' ? 0.85 : 0, cut.glitchPulse);
+      this.callbacks.onHudUpdate({
+        level: this.built.data.definition,
+        playMode: this.save.playMode,
+        health: this.player.health,
+        maxHealth: this.player.maxHealth,
+        stamina: this.player.stamina,
+        staminaExhausted: this.player.isExhausted,
+        sanity: this.player.sanity,
+        battery: this.player.battery,
+        flashlightOn: this.player.flashlightOn,
+        isCrouching: false,
+        isHiding: false,
+        fusesCollected: this.fusesCollected,
+        fusesRequired: this.built.data.definition.requiredFuses,
+        valveRequired: Boolean(this.built.data.pumpValve),
+        valveActivated: Boolean(this.built.data.pumpValve?.activated),
+        inventory: { ...this.save.inventory },
+        emfValue: 0,
+        emfDanger: false,
+        exitAngleRad: 0,
+        exitDistance: 0,
+        promptText: null,
+        damageFlash: 0,
+        sanityGlitch: 0,
+        glitchIntensity: cut.glitchPulse,
+        elapsedSeconds: 0,
+        hasBoss: false,
+        bossHp: 0,
+        bossMaxHp: 0,
+        relicsCollected: this.save.collectedRelics.length,
+        relicsTotal: 5,
+        cutscene: cut,
+        prologueStage: this.prologueLockTriggered ? 'road_freeze' : null,
+        cutsceneBlurPx: Number((cut.blurFactor * 9.5).toFixed(2)),
+      });
+      return;
+    }
+
+    // Story Mode Oakridge Residence Intro (`id === -2`) & Return Home Free Explore
+    if (this.prologue) {
+      this.levelElapsed += dt;
+
+      if (this.prologue.isIntroActive()) {
+        const step = this.introSync.step(dt);
+        this.prologue.updateAtIntroTime(step.elapsedSec, dt, elapsedSec);
+        const mix = this.prologue.getAudioWeights();
+        this.sound.setIntroAudioMix(mix.exterior, mix.indoor, mix.buzz);
+
+        const fogMix = this.prologue.getExteriorFogMix();
+        const extCol = new THREE.Color(0x765c6f);
+        const intCol = new THREE.Color(this.built.data.definition.palette.fogColor);
+        extCol.lerp(intCol, fogMix);
+        if (this.scene.background instanceof THREE.Color) {
+          this.scene.background.copy(extCol);
+        }
+        if (this.scene.fog instanceof THREE.FogExp2) {
+          this.scene.fog.color.copy(extCol);
+          this.scene.fog.density = 0.0022 + (this.built.data.definition.palette.fogDensity - 0.0022) * fogMix;
+        }
+
+        for (const ev of step.newlyFired) {
+          if (ev === 'main_door_open' || ev === 'apt_unlock') {
+            this.sound.playIntroFoley('door_unlock');
+            this.sound.playIntroFoley('door_creak');
+          } else if (ev === 'main_door_close' || ev === 'apt_door_close') {
+            this.sound.playIntroFoley('door_close');
+          } else if (ev === 'kitchen_sip') {
+            this.sound.playIntroFoley('cup_sip');
+          } else if (ev === 'first_flicker' || ev === 'hallway_wrong') {
+            this.sound.playIntroFoley('bulb_flicker');
+          } else if (ev === 'distant_thud') {
+            this.sound.playIntroFoley('distant_thud');
+          } else if (ev === 'floor_crack') {
+            this.sound.playIntroFoley('floor_crack');
+            this.sound.startFallAudioSequence();
+          }
+        }
+
+        const fallState = this.prologue.getFirstPersonFallState();
+        if (fallState.velocityFrac > 0.01) {
+          this.sound.updateFallAudio(fallState.velocityFrac, fallState.stratumIndex, elapsedSec);
+        }
+
+        if (step.enteredLevel0) {
+          this.sound.stopFallAudio(true);
+          this.transitionPrologueToLevel(0);
+          this.scene8LandingActive = true;
+          const spawnY = this.built?.data.spawnPos.y ?? 0;
+          this.camera.position.set(this.player.x, spawnY + 0.42, this.player.z);
+          this.camera.rotation.set(-0.44, this.player.yaw, 0.16, 'YXZ');
+          this.camera.fov = this.settings.fov;
+          this.camera.updateProjectionMatrix();
+          return;
+        }
+
+        this.prologue.updateIntroCamera(this.camera, this.settings.fov);
+        this.viewModel.root.visible = fallState.active;
+        if (fallState.active) {
+          this.viewModel.setHazmatMode(false);
+          this.viewModel.update(dt, {
+            moved: fallState.velocityFrac <= 0.01,
+            sprinting: false,
+            crouching: false,
+            exhausted: false,
+            yawDelta: 0,
+            pitchDelta: 0,
+            strafeInput: 0,
+            forwardInput: 0,
+            flashlightOn: false,
+            flickerThreat: 0,
+            battery: 100,
+            bobPhase: elapsedSec * 5.2,
+            elapsedSec,
+            fallFactor: fallState.fallFactor,
+            landingBrace: fallState.landingBrace,
+          });
+        }
+        this.updateFlashlightTransform(0, 0);
+        const skipState = this.introSync.getSkipVoteStatus();
+        this.callbacks.onHudUpdate({
+          level: this.built.data.definition,
+          playMode: this.save.playMode,
+          health: this.player.health,
+          maxHealth: this.player.maxHealth,
+          stamina: this.player.stamina,
+          staminaExhausted: false,
+          sanity: 100,
+          battery: 100,
+          flashlightOn: false,
+          isCrouching: false,
+          isHiding: false,
+          fusesCollected: 0,
+          fusesRequired: 1,
+          valveRequired: false,
+          valveActivated: false,
+          inventory: { ...this.save.inventory },
+          emfValue: 0,
+          emfDanger: false,
+          exitAngleRad: 0,
+          exitDistance: 0,
+          promptText: null,
+          damageFlash: 0,
+          sanityGlitch: 0,
+          glitchIntensity: 0,
+          elapsedSeconds: step.elapsedSec,
+          hasBoss: false,
+          bossHp: 0,
+          bossMaxHp: 0,
+          relicsCollected: this.save.collectedRelics.length,
+          relicsTotal: 5,
+          cutscene: {
+            active: false,
+            progress: 1,
+            phase: 'ground_recovery',
+            filmFlashAlpha: 0,
+            glitchPulse: 0,
+            blurFactor: 0,
+            variant: 'ny_city',
+            fallFactor: 0,
+            landingBrace: 0,
+            velocityFrac: 0,
+            stratumIndex: 6,
+          },
+          prologueStage: 'intro',
+          cutsceneBlurPx: 0,
+          introScene: step.scene,
+          introSkipped: this.introSync.wasSkippedByVote(),
+          introSkipVotes: skipState.votes,
+          introSkipRequired: skipState.required,
+        });
+        return;
+      }
+
+      // Free Exploration mode (Return Home from Bliss Hills -> Epilogue Reality Reveal -> Credits)
+      this.prologue.updateDynamic(dt, elapsedSec, this.player.x, this.player.currentFloorY, this.player.z);
+      const moveRes = this.player.update(
+        dt,
+        this.built.data,
+        this.camera,
+        this.settings.fov,
+        this.save.playMode === 'test',
+        this.settings.keybinds,
+      );
+      if (moveRes.moved) {
+        this.sound.playFootstep(
+          this.player.isSprinting,
+          this.player.currentFloorY < 0.25 ? 'concrete' : 'wood',
+          this.player.isCrouching,
+        );
+      }
+      if (moveRes.becameExhausted) {
+        this.sound.playExhaustedBreath();
+      }
+      if (this.coop.isActive()) {
+        const lookDir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation).normalize();
+        const vel = this.player.getVelocityXZ();
+        const spd = Math.hypot(vel.vx, vel.vz);
+        this.coop.pushLocalTransform({
+          x: this.player.x,
+          y: this.player.currentFloorY,
+          z: this.player.z,
+          yaw: this.player.yaw,
+          pitch: this.player.pitch,
+          lookDirX: lookDir.x,
+          lookDirY: lookDir.y,
+          lookDirZ: lookDir.z,
+          anim: this.player.isCrouching ? (spd > 0.25 ? 'crouch_walk' : 'crouch') : spd > 4.6 ? 'run' : spd > 0.25 ? 'walk' : 'idle',
+          speed: spd,
+          velX: vel.vx,
+          velZ: vel.vz,
+          animSeed: computePlayerAnimSeed(this.coop.localId),
+          flashlightOn: this.player.flashlightOn,
+          isCrouching: this.player.isCrouching,
+          isSprinting: this.player.isSprinting,
+          isHiding: false,
+          health: this.player.health,
+          maxHealth: this.player.maxHealth,
+          downed: false,
+        });
+        if (this.coop.isHost()) {
+          this.coop.broadcastWorldSnapshot([]);
+        }
+      }
+      this.viewModel.root.visible = true;
+      this.viewModel.update(dt, {
+        moved: moveRes.moved,
+        sprinting: this.player.isSprinting,
+        crouching: this.player.isCrouching,
+        exhausted: this.player.isExhausted,
+        yawDelta: this.player.lastYawDelta,
+        pitchDelta: this.player.lastPitchDelta,
+        strafeInput: this.player.lastStrafeInput,
+        forwardInput: this.player.lastForwardInput,
+        flashlightOn: this.player.flashlightOn,
+        flickerThreat: this.epilogueRevealTriggered ? 0.65 : this.epilogueUneaseTriggered ? 0.22 : 0,
+        battery: this.player.battery,
+        bobPhase: this.player.currentBobPhase,
+        elapsedSec,
+      });
+      this.updateFlashlightTransform(this.player.flashlightOn ? 0.9 : 0, 0);
+
+      let epiloguePrompt: string | null = null;
+      let epilogueGlitch = 0;
+      if (this.epilogueHomeActive) {
+        const isHostOrSolo = !this.coop.isActive() || this.coop.isHost();
+        if (this.levelElapsed < 8.5) {
+          this.prologue.setEpilogueStage('calm', elapsedSec);
+          if (this.levelElapsed < 4.5) {
+            epiloguePrompt = 'You made it back to Oakridge Residence. Everything looks normal...';
+          }
+        } else if (this.levelElapsed < 12.2) {
+          if (isHostOrSolo && !this.epilogueUneaseTriggered) {
+            this.epilogueUneaseTriggered = true;
+            this.coop.broadcastEndingEvent('epilogue_unease');
+            this.sound.playIntroFoley('bulb_flicker');
+            this.sound.playStaticGlitch(0.28);
+          }
+          this.prologue.setEpilogueStage('unease', elapsedSec);
+          epilogueGlitch = 0.2;
+          epiloguePrompt = 'Wait... did the hallway light just start buzzing?';
+        } else if (this.levelElapsed < 14.9) {
+          if (isHostOrSolo && !this.epilogueRevealTriggered) {
+            this.epilogueRevealTriggered = true;
+            this.coop.broadcastEndingEvent('epilogue_reveal');
+            this.sound.playEntityAlert('filament_strider');
+            this.sound.playStaticGlitch(0.85);
+          }
+          this.prologue.setEpilogueStage('reveal', elapsedSec);
+          epilogueGlitch = 0.72;
+          epiloguePrompt = 'Something followed you out of the yellow rooms.';
+        } else if (isHostOrSolo && !this.epilogueCompleted) {
+          this.epilogueCompleted = true;
+          this.setMode('victory');
+          this.coop.broadcastEndingEvent('victory_open', this.runElapsed);
+          this.callbacks.onVictoryTriggered?.(this.runElapsed);
+          return;
+        }
+      }
+
+      const promptText = epiloguePrompt ?? this.tryInteract(false);
+      this.callbacks.onHudUpdate({
+        level: this.built.data.definition,
+        playMode: this.save.playMode,
+        health: this.player.health,
+        maxHealth: this.player.maxHealth,
+        stamina: this.player.stamina,
+        staminaExhausted: this.player.isExhausted,
+        sanity: 100,
+        battery: this.player.battery,
+        flashlightOn: this.player.flashlightOn,
+        isCrouching: this.player.isCrouching,
+        isHiding: false,
+        fusesCollected: 1,
+        fusesRequired: 1,
+        valveRequired: false,
+        valveActivated: false,
+        inventory: { ...this.save.inventory },
+        emfValue: this.epilogueRevealTriggered ? 0.92 : this.epilogueUneaseTriggered ? 0.42 : 0,
+        emfDanger: this.epilogueRevealTriggered,
+        exitAngleRad: 0,
+        exitDistance: 0,
+        promptText,
+        damageFlash: 0,
+        sanityGlitch: 0,
+        glitchIntensity: epilogueGlitch,
+        elapsedSeconds: this.levelElapsed,
+        hasBoss: false,
+        bossHp: 0,
+        bossMaxHp: 0,
+        relicsCollected: this.save.collectedRelics.length,
+        relicsTotal: 5,
+        cutscene: { active: false, progress: 1, phase: 'ground_recovery', filmFlashAlpha: 0, glitchPulse: 0, blurFactor: 0, variant: 'la_road', fallFactor: 0, landingBrace: 0, velocityFrac: 0, stratumIndex: 6 },
+        prologueStage: 'home_explore',
+        cutsceneBlurPx: 0,
+      });
+      return;
+    }
+
+    // Playable Windows XP "Bliss" Prize Realm (`id === -4`)
+    if (this.bliss) {
+      this.levelElapsed += dt;
+      this.bliss.updateDynamic(dt, elapsedSec, this.player.x, this.player.currentFloorY, this.player.z);
+
+      if (!this.prologueLockTriggered) {
+        const moveRes = this.player.update(
+          dt,
+          this.built.data,
+          this.camera,
+          this.settings.fov,
+          this.save.playMode === 'test',
+          this.settings.keybinds,
+        );
+        if (moveRes.moved) {
+          this.sound.playFootstep(this.player.isSprinting, 'grass', this.player.isCrouching);
+        }
+        if (moveRes.becameExhausted) {
+          this.sound.playExhaustedBreath();
+        }
+        if (this.coop.isActive()) {
+          const lookDir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation).normalize();
+          const vel = this.player.getVelocityXZ();
+          const spd = Math.hypot(vel.vx, vel.vz);
+          this.coop.pushLocalTransform({
+            x: this.player.x,
+            y: this.player.currentFloorY,
+            z: this.player.z,
+            yaw: this.player.yaw,
+            pitch: this.player.pitch,
+            lookDirX: lookDir.x,
+            lookDirY: lookDir.y,
+            lookDirZ: lookDir.z,
+            anim: this.player.isCrouching ? (spd > 0.25 ? 'crouch_walk' : 'crouch') : spd > 4.6 ? 'run' : spd > 0.25 ? 'walk' : 'idle',
+            speed: spd,
+            velX: vel.vx,
+            velZ: vel.vz,
+            animSeed: computePlayerAnimSeed(this.coop.localId),
+            flashlightOn: this.player.flashlightOn,
+            isCrouching: this.player.isCrouching,
+            isSprinting: this.player.isSprinting,
+            isHiding: false,
+            health: this.player.health,
+            maxHealth: this.player.maxHealth,
+            downed: false,
+          });
+          if (this.coop.isHost()) {
+            this.coop.broadcastWorldSnapshot([]);
+          }
+        }
+        this.viewModel.root.visible = true;
+        this.viewModel.update(dt, {
+          moved: moveRes.moved,
+          sprinting: this.player.isSprinting,
+          crouching: this.player.isCrouching,
+          exhausted: this.player.isExhausted,
+          yawDelta: this.player.lastYawDelta,
+          pitchDelta: this.player.lastPitchDelta,
+          strafeInput: this.player.lastStrafeInput,
+          forwardInput: this.player.lastForwardInput,
+          flashlightOn: this.player.flashlightOn,
+          flickerThreat: 0,
+          battery: this.player.battery,
+          bobPhase: this.player.currentBobPhase,
+          elapsedSec,
+        });
+        this.updateFlashlightTransform(this.player.flashlightOn ? 0.9 : 0, 0);
+
+        if (this.bliss.enteredHouse && (!this.coop.isActive() || this.coop.isHost())) {
+          this.prologueLockTriggered = true;
+          this.noclipLandingAudioPlayed = false;
+          this.pendingPostCutsceneLevel = -2;
+          this.coop.broadcastEndingEvent('bliss_enter_house');
+          this.noclipCutscene.start(
+            this.player.x,
+            this.player.currentFloorY,
+            this.player.z,
+            this.player.yaw,
+            'la_road',
+          );
+          this.sound.playNoclipFallCutscene();
+        }
+      }
+
+      const ex = this.bliss.houseDoorPos.x - this.player.x;
+      const ez = this.bliss.houseDoorPos.z - this.player.z;
+      let relAngle = Math.atan2(-ex, -ez) - this.player.yaw;
+      while (relAngle > Math.PI) relAngle -= Math.PI * 2;
+      while (relAngle < -Math.PI) relAngle += Math.PI * 2;
+      const houseDist = Math.hypot(ex, ez);
+
+      this.callbacks.onHudUpdate({
+        level: this.built.data.definition,
+        playMode: this.save.playMode,
+        health: this.player.health,
+        maxHealth: this.player.maxHealth,
+        stamina: this.player.stamina,
+        staminaExhausted: this.player.isExhausted,
+        sanity: 100,
+        battery: this.player.battery,
+        flashlightOn: this.player.flashlightOn,
+        isCrouching: this.player.isCrouching,
+        isHiding: false,
+        fusesCollected: 0,
+        fusesRequired: 0,
+        valveRequired: false,
+        valveActivated: false,
+        inventory: { ...this.save.inventory },
+        emfValue: 0,
+        emfDanger: false,
+        exitAngleRad: relAngle,
+        exitDistance: houseDist,
+        promptText: houseDist < 3.6 ? 'Walk through the open front door to return home' : null,
+        damageFlash: 0,
+        sanityGlitch: 0,
+        glitchIntensity: this.prologueLockTriggered ? 0.55 : 0,
+        elapsedSeconds: this.levelElapsed,
+        hasBoss: false,
+        bossHp: 0,
+        bossMaxHp: 0,
+        relicsCollected: this.save.collectedRelics.length,
+        relicsTotal: 5,
+        cutscene: { active: false, progress: 1, phase: 'ground_recovery', filmFlashAlpha: 0, glitchPulse: 0, blurFactor: 0, variant: 'la_road', fallFactor: 0, landingBrace: 0, velocityFrac: 0, stratumIndex: 6 },
+        prologueStage: this.prologueLockTriggered ? 'road_freeze' : null,
+        cutsceneBlurPx: 0,
+        coopPlayers: this.coop.isActive() ? this.coop.getConnectedPlayers() : undefined,
+      });
+      return;
+    }
+
+    this.viewModel.root.visible = !this.localDowned;
+
+    this.levelElapsed += dt;
+    this.runElapsed += dt;
+    this.autoSaveAccum += dt;
+    if (this.autoSaveAccum >= 8.0 && this.built.data.definition.id >= 0) {
+      this.autoSaveAccum = 0;
+      this.callbacks.onSaveChanged();
+    }
+    this.damageFlash = Math.max(0, this.damageFlash - dt * 1.4);
+    this.manualInteractPulse = Math.max(0, this.manualInteractPulse - dt);
+
+    // Update Player (if downed in co-op, immobilize movement while allowing camera look & teammate rescue!)
+    let moveRes = { moved: false, wetFloor: false, steppedWaterSlow: false, becameExhausted: false };
+    if (this.localDowned) {
+      this.camera.position.set(this.player.x, this.player.currentFloorY + 0.45, this.player.z);
+      this.camera.rotation.set(this.player.pitch, this.player.yaw, 0.14, 'YXZ');
+      this.localSpeed = 0;
+    } else {
+      moveRes = this.player.update(
+        dt,
+        this.built.data,
+        this.camera,
+        this.settings.fov,
+        this.save.playMode === 'test',
+        this.settings.keybinds,
+      );
+      const sep = this.entities.resolvePlayerSeparation(this.player.x, this.player.currentFloorY, this.player.z, 0.36);
+      if (sep.x !== this.player.x || sep.z !== this.player.z) {
+        const sdx = sep.x - this.player.x;
+        const sdz = sep.z - this.player.z;
+        this.player.x = sep.x;
+        this.player.z = sep.z;
+        this.camera.position.x += sdx;
+        this.camera.position.z += sdz;
+      }
+      if (this.coop.isActive()) {
+        const mates = this.coop.getRemoteRenderStates().map((r) => ({
+          x: r.renderX,
+          y: r.renderY,
+          z: r.renderZ,
+          downed: r.state.downed,
+          hiding: r.state.isHiding,
+        }));
+        if (mates.length > 0) {
+          const preX = this.player.x;
+          const preZ = this.player.z;
+          this.player.applyTeammateSeparation(mates, this.built.data, 0.72);
+          this.camera.position.x += this.player.x - preX;
+          this.camera.position.z += this.player.z - preZ;
+        }
+      }
+      const disp = Math.hypot(this.player.x - this.prevX, this.player.z - this.prevZ);
+      this.localSpeed = dt > 0.0001 ? disp / dt : 0;
+      this.prevX = this.player.x;
+      this.prevZ = this.player.z;
+      if (moveRes.moved) {
+        const surf = this.getSurfaceMaterialAt(this.player.x, this.player.z, this.player.currentFloorY);
+        this.sound.playFootstep(this.player.isSprinting, surf, this.player.isCrouching);
+      }
+      if (moveRes.becameExhausted) {
+        this.sound.playExhaustedBreath();
+      }
+    }
+
+    // Update Explored Minimap cells
+    this.markExplored(this.player.x, this.player.z);
+
+    // Flashlight battery drain
+    if (this.player.flashlightOn) {
+      const drainRate = this.built.data.definition.biome === 'darkness' ? 0.85 : 0.48;
+      this.player.battery = Math.max(0, this.player.battery - drainRate * dt);
+      if (this.player.battery <= 0) {
+        if (this.save.inventory.batteries > 0) {
+          this.useBatteryItem();
+        } else {
+          this.player.flashlightOn = false;
+          this.sound.playFlashlightClick(false);
+          this.callbacks.onNotification('Flashlight battery exhausted.');
+        }
+      }
+    } else {
+      if (this.player.battery < 12) {
+        this.player.battery = Math.min(12, this.player.battery + 1.4 * dt);
+      }
+    }
+
+    const lookDir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation);
+    this.sound.updateListener(this.player.x, this.player.z, lookDir.x, lookDir.z, this.camera.position.y);
+
+    // Push local transform & animation to Co-op mesh (`20 Hz` throttled cleanly)
+    if (this.coop.isActive()) {
+      const anim: RemoteAnimState = this.localDowned
+        ? 'downed'
+        : this.manualInteractPulse > 0
+          ? 'interact'
+          : this.player.isCrouching
+            ? (moveRes.moved ? 'crouch_walk' : 'crouch')
+            : moveRes.moved
+              ? (this.player.isSprinting ? 'run' : 'walk')
+              : 'idle';
+      const vel = this.localDowned ? { vx: 0, vz: 0 } : this.player.getVelocityXZ();
+      this.coop.pushLocalTransform({
+        x: this.player.x,
+        y: this.player.currentFloorY,
+        z: this.player.z,
+        yaw: this.player.yaw,
+        pitch: this.player.pitch,
+        lookDirX: lookDir.x,
+        lookDirY: lookDir.y,
+        lookDirZ: lookDir.z,
+        anim,
+        speed: this.localSpeed,
+        velX: vel.vx,
+        velZ: vel.vz,
+        animSeed: computePlayerAnimSeed(this.coop.localId),
+        flashlightOn: this.player.flashlightOn,
+        isCrouching: this.player.isCrouching,
+        isSprinting: this.player.isSprinting,
+        isHiding: this.player.isHiding,
+        health: this.player.health,
+        maxHealth: this.player.maxHealth,
+        downed: this.localDowned,
+      });
+    }
+
+    // Authoritative Entity AI update (Solo OR Co-op Host runs AI across up to 4 connected players; clients interpolate Host snapshots!)
+    const effectiveDifficulty = this.save.playMode === 'test' ? 'explorer' : this.save.difficulty;
+    const isClientOnly = this.coop.isActive() && !this.coop.isHost();
+
+    let entRes: ReturnType<EntityManager['updateMultiPlayer']>;
+    if (!isClientOnly) {
+      const presences: PlayerPresence[] = [
+        {
+          id: this.coop.isActive() ? this.coop.localId : 'local',
+          x: this.player.x,
+          y: this.player.currentFloorY,
+          z: this.player.z,
+          lookDirX: lookDir.x,
+          lookDirY: lookDir.y,
+          lookDirZ: lookDir.z,
+          flashlightOn: this.player.flashlightOn,
+          isCrouching: this.player.isCrouching,
+          isSprinting: this.player.isSprinting,
+          isHiding: this.player.isHiding || this.localDowned,
+          lowHealth: this.player.health <= 1,
+        },
+      ];
+      if (this.coop.isActive()) {
+        for (const r of this.coop.getRemoteRenderStates()) {
+          const rs = r.state;
+          presences.push({
+            id: rs.id,
+            x: r.renderX,
+            y: r.renderY,
+            z: r.renderZ,
+            lookDirX: rs.lookDirX,
+            lookDirY: rs.lookDirY,
+            lookDirZ: rs.lookDirZ,
+            flashlightOn: rs.flashlightOn,
+            isCrouching: rs.isCrouching,
+            isSprinting: rs.isSprinting,
+            isHiding: rs.isHiding || rs.downed,
+            lowHealth: rs.health <= 1,
+          });
+        }
+      }
+      entRes = this.entities.updateMultiPlayer(dt, presences, effectiveDifficulty);
+      if (this.coop.isActive()) {
+        this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
+        for (const pid of entRes.hitPlayerIds) {
+          if (pid !== this.coop.localId) {
+            this.coop.applyHostEntityDamage(pid, 1);
+          }
+        }
+      }
+    } else {
+      // Client smooth visual entity state + proximity flicker estimation from latest host snapshots
+      const snaps = this.entities.getSnapshots();
+      if (snaps.length > 0) this.entities.applySnapshots(snaps, dt);
+      let near = 999;
+      let anyCh = false;
+      for (const s of snaps) {
+        if (s.defeated) continue;
+        if (s.state === 'chase') anyCh = true;
+        const d = Math.hypot(s.x - this.player.x, s.z - this.player.z);
+        if (d < near) near = d;
+      }
+      const bStat = this.entities.getBossStatus();
+      entRes = {
+        nearestDistance: near,
+        anyChasing: anyCh,
+        newlyAlerted: false,
+        alertedKind: null,
+        hitPlayer: false,
+        hitPlayerIds: [],
+        flashlightFlicker: near < 14 ? Math.max(0, 1 - near / 14) : 0,
+        hasBoss: bStat.hasBoss,
+        bossHp: bStat.hp,
+        bossMaxHp: bStat.maxHp,
+        bossDamaged: false,
+        bossDefeated: bStat.defeated,
+        audioCues: [],
+      };
+    }
+
+    for (const cue of entRes.audioCues) {
+      if (cue.cue !== 'alert') {
+        this.sound.playEntityCue(cue);
+      }
+    }
+
+    this.ambientEventTimer -= dt;
+    if (this.ambientEventTimer <= 0) {
+      const lvlId = this.built.data.definition.id;
+      const biome = this.built.data.definition.biome;
+      const isQuietLvl =
+        lvlId === 1 || lvlId === 3 || lvlId === 6 || lvlId === 9 || lvlId === 13 ||
+        lvlId === 17 || lvlId === 22 || lvlId === 24 || lvlId === 28;
+      this.ambientEventTimer = isQuietLvl ? 21 + Math.random() * 18 : 12 + Math.random() * 12;
+
+      // Pick either a real 3D physical anchor (HVAC, leaky pipe, ballast) or a rear-corridor unconfirmed sound spot
+      const anchors = (this.built.ambientSoundAnchors ?? []).filter(
+        (a) => Math.hypot(a.x - this.player.x, a.z - this.player.z) <= 25,
+      );
+      if (anchors.length > 0 && Math.random() < 0.65) {
+        const anchor = anchors[Math.floor(Math.random() * anchors.length)];
+        this.sound.playPositionalAmbientDetail(anchor.kind, anchor.x, anchor.z, anchor.y);
+      } else {
+        // Synthesize positional cue behind or obliquely down an unseen adjacent hall (13-22m away)
+        const rearBiasAngle = this.player.yaw + Math.PI + (Math.random() - 0.5) * Math.PI * 0.9;
+        const dist = 13 + Math.random() * 9;
+        const sx = this.player.x - Math.sin(rearBiasAngle) * dist;
+        const sz = this.player.z - Math.cos(rearBiasAngle) * dist;
+        const sy = this.player.currentFloorY + (Math.random() < 0.5 ? 2.4 : 0.4);
+
+        if (isQuietLvl) {
+          const r = Math.random();
+          if (r < 0.34) this.sound.playAtmosphericEvent('footstep', sx, sz, this.player.currentFloorY);
+          else if (r < 0.66) this.sound.playPositionalAmbientDetail('unexplained_knock', sx, sz, sy);
+          else if (lvlId === 3 || lvlId === 22 || lvlId === 24) this.sound.playPositionalAmbientDetail('elevator_chime', sx, sz, sy);
+          else this.sound.playPositionalAmbientDetail('vent_tick', sx, sz, sy);
+        } else if (lvlId === 4 || lvlId === 21 || lvlId === 24 || lvlId === 27 || biome === 'crimson') {
+          this.sound.playAtmosphericEvent(Math.random() < 0.55 ? 'alarm' : 'clang', sx, sz, sy);
+        } else if (lvlId === 5 || lvlId === 12 || lvlId === 14 || lvlId === 19) {
+          this.sound.playAtmosphericEvent(Math.random() < 0.6 ? 'chime' : 'footstep', sx, sz, sy);
+        } else if (lvlId === 20 || lvlId === 23 || lvlId === 25 || lvlId === 26 || lvlId === 29 || lvlId === 30) {
+          this.sound.playAtmosphericEvent(Math.random() < 0.65 ? 'tremor' : 'clang', sx, sz, sy);
+        } else if (biome === 'pipes' || biome === 'flooded' || biome === 'warehouse') {
+          this.sound.playAtmosphericEvent('clang', sx, sz, sy);
+        } else {
+          this.sound.playPositionalAmbientDetail('fluorescent_buzz', sx, sz, sy);
+        }
+      }
+    }
+
+    if (this.built.data.definition.id === 25) {
+      this.camera.position.y += Math.sin(elapsedSec * 1.1) * 0.035;
+    }
+
+    if (entRes.newlyAlerted) {
+      const alertCue = entRes.audioCues.find((c) => c.cue === 'alert');
+      if (alertCue) {
+        this.sound.playEntityAlert(alertCue.kind, alertCue.x, alertCue.z);
+      } else {
+        this.sound.playEntityAlert(entRes.alertedKind ?? undefined);
+      }
+    }
+
+    if (entRes.bossDamaged) {
+      this.sound.playUseItem();
+      if (entRes.bossDefeated) {
+        this.callbacks.onNotification('The presence at the threshold has dissolved.');
+        if (this.fusesCollected >= this.built.data.definition.requiredFuses) {
+          this.unlockLevelExitVisuals();
+        }
+      } else {
+        this.callbacks.onNotification(`The figure recoils from the beam (${entRes.bossHp}/${entRes.bossMaxHp}).`);
+      }
+    }
+
+    // Level 30 dynamic atmospheric lighting reacting to player Z movement
+    if (this.built.data.definition.id === 30 && this.scene.fog instanceof THREE.FogExp2) {
+      const halfSpan = (this.built.data.gridSize * this.built.data.cellSize) / 2;
+      const t = Math.max(0, Math.min(1, (this.player.z + halfSpan) / (halfSpan * 2)));
+      const colA = new THREE.Color(t < 0.5 ? 0xb4bac2 : 0x2b1812);
+      const colB = new THREE.Color(t < 0.5 ? 0x2b1812 : 0x160a1c);
+      const lerpT = t < 0.5 ? t * 2 : (t - 0.5) * 2;
+      const dynamicCol = colA.lerp(colB, lerpT);
+      this.scene.background = dynamicCol;
+      this.scene.fog.color.copy(dynamicCol);
+    }
+
+    this.glitchBurst = Math.max(0, this.glitchBurst - dt * 2.8);
+    this.nextGlitchTimer -= dt;
+    if (this.nextGlitchTimer <= 0) {
+      this.nextGlitchTimer = 14 + Math.random() * 16;
+      this.glitchBurst = 0.65 + Math.random() * 0.35;
+      this.sound.playStaticGlitch(0.45);
+    }
+
+    const localHit =
+      this.save.playMode !== 'test' &&
+      !this.localDowned &&
+      (this.coop.isActive() ? entRes.hitPlayerIds.includes(this.coop.localId) : entRes.hitPlayer);
+
+    if (localHit) {
+      this.player.health = Math.max(0, this.player.health - 1);
+      this.player.adrenalineTimer = 1.6;
+      this.damageFlash = 0.85;
+      this.glitchBurst = 1.0;
+      this.sound.playDamageHit();
+      this.sound.playStaticGlitch(0.95);
+      if (this.player.health <= 0) {
+        const aliveTeammates = this.coop.isActive()
+          ? this.coop.getConnectedPlayers().filter((pl) => pl.id !== this.coop.localId && !pl.downed).length
+          : 0;
+        if (aliveTeammates > 0) {
+          this.localDowned = true;
+          this.coop.reportHealthChange(0, true);
+          this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you [E] or press [T] for Help!');
+        } else {
+          this.save.totalDeaths += 1;
+          this.callbacks.onSaveChanged();
+          this.setMode('dead');
+          this.callbacks.onPlayerDeath(this.built.data.definition.id);
+          return;
+        }
+      } else {
+        this.coop.reportHealthChange(this.player.health, false);
+        this.callbacks.onNotification('You are wounded.');
+      }
+    }
+
+    // Sanity update (no sanity death / drain in Test Mode)
+    const darkPenalty = this.player.flashlightOn ? 0 : 1.1;
+    const dangerPenalty = entRes.nearestDistance < 10 ? (10 - entRes.nearestDistance) * 0.45 : 0;
+    const totalDrain =
+      this.save.playMode === 'test'
+        ? 0
+        : (this.built.data.definition.sanityDrain + darkPenalty + dangerPenalty) *
+          (this.save.difficulty === 'explorer' ? 0.35 : this.save.difficulty === 'nightmare' ? 1.35 : 1.0);
+    this.player.sanity = Math.max(0, this.player.sanity - totalDrain * dt);
+
+    const sanityGlitch = Math.max(0, (55 - this.player.sanity) / 55);
+    const proxGlitch = entRes.nearestDistance < 11 ? (11 - entRes.nearestDistance) / 11 : 0;
+    const glitchIntensity = Math.min(1, Math.max(this.glitchBurst, proxGlitch * 0.82, sanityGlitch * 0.65));
+    if (glitchIntensity > 0.16) {
+      this.camera.rotation.z += Math.sin(elapsedSec * 2.1) * glitchIntensity * 0.004;
+    }
+
+    // Heartbeat audio when danger close or low sanity
+    const heartUrgency = Math.max(
+      entRes.nearestDistance < 12 ? 1 - entRes.nearestDistance / 12 : 0,
+      this.player.sanity < 35 ? (35 - this.player.sanity) / 35 : 0,
+    );
+    this.sound.playHeartbeat(heartUrgency);
+
+    // Viewmodel arms/flashlight & beam update
+    const flickerThreat = Math.max(entRes.flashlightFlicker, this.glitchBurst * 0.6);
+    this.viewModel.update(dt, {
+      moved: moveRes.moved,
+      sprinting: this.player.isSprinting,
+      crouching: this.player.isCrouching,
+      exhausted: this.player.isExhausted,
+      yawDelta: this.player.lastYawDelta,
+      pitchDelta: this.player.lastPitchDelta,
+      strafeInput: this.player.lastStrafeInput,
+      forwardInput: this.player.lastForwardInput,
+      flashlightOn: this.player.flashlightOn,
+      flickerThreat,
+      battery: this.player.battery,
+      bobPhase: this.player.currentBobPhase,
+      elapsedSec,
+    });
+
+    this.updateFlashlightTransform(this.player.flashlightOn ? 1.0 : 0, flickerThreat);
+
+    this.totalMovedOnLevel += this.localSpeed * dt;
+    const consoles = this.built.data.coopConsoles ?? [];
+    const activeConsoles = consoles.filter((c) => c.activated).length;
+    const consolesReady = this.coop.isActive() ? this.coop.areConsolesUnlocked() : consoles.length === 0 || activeConsoles > 0;
+    const valvePending = Boolean(this.built.data.pumpValve && !this.built.data.pumpValve.activated);
+    const fusesPending = this.fusesCollected < this.built.data.definition.requiredFuses;
+
+    const binds = this.settings.keybinds ?? DEFAULT_KEYBINDS;
+    const keyInteract = formatKeyCodeLabel(binds.interact);
+    const keyFlash = formatKeyCodeLabel(binds.flashlight);
+    const keySprint = formatKeyCodeLabel(binds.sprint);
+    const keyPing = formatKeyCodeLabel(binds.ping);
+    const keyEmf = formatKeyCodeLabel(binds.emf);
+    const keyMap = formatKeyCodeLabel(binds.minimap);
+
+    if (
+      !this.stuckHintShown &&
+      this.save.playMode !== 'test' &&
+      this.built.data.definition.id >= 0 &&
+      this.levelElapsed >= 55 &&
+      (fusesPending || valvePending || !consolesReady)
+    ) {
+      this.stuckHintShown = true;
+      this.callbacks.onNotification(`Hint: Press [${keyEmf}] for EMF Signal Bearing or [${keyMap}] to check explored corridors.`);
+    }
+
+    let onboardingHint: string | null = null;
+    if (
+      (this.built.data.definition.id === 0 || this.built.data.definition.id === -1) &&
+      this.levelElapsed < 14 &&
+      this.totalMovedOnLevel < 3.5
+    ) {
+      const moveKeys = `${formatKeyCodeLabel(binds.moveForward)}/${formatKeyCodeLabel(binds.moveLeft)}/${formatKeyCodeLabel(binds.moveBackward)}/${formatKeyCodeLabel(binds.moveRight)}`;
+      onboardingHint =
+        this.coop.isActive()
+          ? `[${moveKeys}] Move · Mouse Look · [${keyFlash} / RMB] Flashlight · [${keyInteract}] Interact · [${keyPing}] Radio Ping`
+          : `[${moveKeys}] Move · Mouse Look · [${keySprint}] Sprint · [${keyFlash} / RMB] Flashlight · [${keyInteract}] Interact`;
+    }
+
+    const promptText = this.tryInteract(false);
+
+    // EMF calculations
+    const ex = this.built.data.exitPos.x - this.player.x;
+    const ez = this.built.data.exitPos.z - this.player.z;
+    const exitDistance = Math.hypot(ex, ez);
+    const angleToExit = Math.atan2(-ex, -ez);
+    let relAngle = angleToExit - this.player.yaw;
+    while (relAngle > Math.PI) relAngle -= Math.PI * 2;
+    while (relAngle < -Math.PI) relAngle += Math.PI * 2;
+
+    const emfDanger = entRes.nearestDistance < 11;
+    const emfValue = emfDanger
+      ? Math.max(0.25, 1 - entRes.nearestDistance / 11)
+      : Math.max(0.08, 1 - exitDistance / (this.built.data.gridSize * this.built.data.cellSize * 0.9));
+
+    if (this.settings.showEmf) {
+      this.sound.playEmfPing(emfValue, emfDanger);
+    }
+
+    if (this.settings.showMinimap && this.minimapCanvas) {
+      this.drawMinimap(this.minimapCanvas);
+    }
+
+    this.callbacks.onHudUpdate({
+      level: this.built.data.definition,
+      playMode: this.save.playMode,
+      health: this.player.health,
+      maxHealth: this.player.maxHealth,
+      stamina: this.player.stamina,
+      staminaExhausted: this.player.isExhausted,
+      sanity: this.player.sanity,
+      battery: this.player.battery,
+      flashlightOn: this.player.flashlightOn,
+      isCrouching: this.player.isCrouching,
+      isHiding: this.player.isHiding,
+      fusesCollected: this.fusesCollected,
+      fusesRequired: this.built.data.definition.requiredFuses,
+      valveRequired: Boolean(this.built.data.pumpValve),
+      valveActivated: Boolean(this.built.data.pumpValve?.activated),
+      inventory: { ...this.save.inventory },
+      emfValue,
+      emfDanger,
+      exitAngleRad: relAngle,
+      exitDistance,
+      promptText,
+      damageFlash: this.damageFlash,
+      sanityGlitch,
+      glitchIntensity,
+      elapsedSeconds: this.levelElapsed,
+      hasBoss: entRes.hasBoss,
+      bossHp: entRes.bossHp,
+      bossMaxHp: entRes.bossMaxHp,
+      relicsCollected: this.save.collectedRelics.length,
+      relicsTotal: 5,
+      cutscene: { active: false, progress: 1, phase: 'ground_recovery', filmFlashAlpha: 0, glitchPulse: 0, blurFactor: 0, variant: 'ny_city', fallFactor: 0, landingBrace: 0, velocityFrac: 0, stratumIndex: 6 },
+      prologueStage: null,
+      cutsceneBlurPx: 0,
+      coopPlayers: this.coop.isActive() ? this.coop.getConnectedPlayers() : undefined,
+      coopRoomCode: this.coop.isActive() ? this.coop.getRoomCode() : undefined,
+      coopConsolesTotal: consoles.length,
+      coopConsolesActive: activeConsoles,
+      coopConsolesUnlocked: consolesReady,
+      localDowned: this.localDowned,
+      pointerLocked: document.pointerLockElement === this.renderer.domElement,
+      onboardingHint,
+    });
+  }
+
+  private updateFlashlightTransform(onFactor: number, flickerThreat: number): void {
+    const forward = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation);
+    const right = new THREE.Vector3(1, 0, 0).applyEuler(this.camera.rotation);
+    const up = new THREE.Vector3(0, 1, 0).applyEuler(this.camera.rotation);
+
+    if (this.viewModel.root.visible) {
+      this.camera.updateMatrixWorld(true);
+      const beamPos = new THREE.Vector3();
+      const beamDir = new THREE.Vector3();
+      this.viewModel.getBeamWorldPose(beamPos, beamDir);
+      this.flashlight.position.copy(beamPos);
+      // Blend toward camera center look axis so aiming remains crisp while casting natural hand-held shadows
+      const aimDir = beamDir.lerp(forward, 0.42).normalize();
+      this.flashlightTarget.position.copy(beamPos).addScaledVector(aimDir, 10);
+    } else {
+      // Slight right-hand grip offset reveals realistic oblique 3D shadows across furniture, ribs & doorways
+      this.flashlight.position
+        .copy(this.camera.position)
+        .addScaledVector(right, 0.13)
+        .addScaledVector(up, -0.10)
+        .addScaledVector(forward, 0.06);
+      this.flashlightTarget.position.copy(this.camera.position).addScaledVector(forward, 10);
+    }
+    this.flashlightTarget.updateMatrixWorld();
+
+    if (onFactor <= 0) {
+      this.flashlight.intensity = 0;
+      this.flashlight.visible = false;
+      return;
+    }
+    this.flashlight.visible = true;
+    const lowBatFlicker =
+      this.player.battery < 18 && Math.random() < 0.14 ? 0.25 : 1.0;
+    const threatFlicker =
+      flickerThreat > 0.1 && Math.random() < flickerThreat * 0.45
+        ? 0.15 + Math.random() * 0.5
+        : 1.0;
+    this.flashlight.intensity = 3.2 * lowBatFlicker * threatFlicker;
+  }
+
+  private syncRemoteAvatarsAndDoors(dt: number, elapsedSec: number): void {
+    if (!this.built) return;
+    this.animateSharedDoors(dt);
+
+    const remotes = this.coop.getRemoteRenderStates();
+    const activeIds = new Set(remotes.map((r) => r.state.id));
+
+    for (const [id, rig] of Array.from(this.remoteAvatars.entries())) {
+      if (!activeIds.has(id)) {
+        this.scene.remove(rig.root);
+        disposeHazmatAvatar(rig);
+        this.remoteAvatars.delete(id);
+      }
+    }
+
+    for (const rem of remotes) {
+      const s = rem.state;
+      let rig = this.remoteAvatars.get(s.id);
+      if (!rig) {
+        rig = createHazmatAvatar(s.suitColor);
+        this.scene.add(rig.root);
+        this.remoteAvatars.set(s.id, rig);
+      } else if (rig.suitColor !== s.suitColor) {
+        applySuitColor(rig, s.suitColor);
+      }
+      rig.root.position.set(rem.renderX, rem.renderY, rem.renderZ);
+      rig.root.rotation.y = rem.renderYaw + Math.PI;
+      const cameraDist = this.camera.position.distanceTo(rig.root.position);
+      animateHazmatAvatar(
+        rig,
+        dt,
+        s.anim,
+        rem.renderSpeed,
+        rem.renderPitch,
+        rem.turnDeltaYaw,
+        s.flashlightOn,
+        elapsedSec,
+        {
+          velX: rem.renderVelX,
+          velZ: rem.renderVelZ,
+          facingYaw: rem.renderYaw,
+          accelX: rem.renderAccelX,
+          accelZ: rem.renderAccelZ,
+          animSeed: s.animSeed,
+          cameraDist,
+        },
+      );
+    }
+  }
+
+  private animateSharedDoors(dt: number): void {
+    if (!this.built?.data.sharedDoors) return;
+    for (const door of this.built.data.sharedDoors) {
+      const pivot = this.built.root.getObjectByName(`sharedDoor_${door.id}`);
+      if (pivot) {
+        const targetRot = door.open ? 1.48 : 0;
+        pivot.rotation.y += (targetRot - pivot.rotation.y) * Math.min(1, dt * 8.5);
+      }
+    }
+  }
+
+  private unlockLevelExitVisuals(): void {
+    if (!this.built) return;
+    this.built.exitLight.color.setHex(0x6fb88a);
+    this.built.exitBeaconMat.color.setHex(0x4d8263);
+    this.built.exitBeaconMat.emissive.setHex(0x1f3a2a);
+    const portal = this.built.root.getObjectByName('exitPortalPlane') as THREE.Mesh | undefined;
+    if (portal && portal.material instanceof THREE.MeshStandardMaterial) {
+      portal.material.color.setHex(0x28382f);
+      portal.material.emissive.setHex(0x14261c);
+    }
+  }
+
+  private tryInteract(manualPress: boolean): string | null {
+    if (!this.built) return null;
+    const def = this.built.data.definition;
+    const pY = this.player.currentFloorY;
+    const binds = this.settings.keybinds ?? DEFAULT_KEYBINDS;
+    const kUse = formatKeyCodeLabel(binds.interact);
+    const kPing = formatKeyCodeLabel(binds.ping);
+    const kFlash = formatKeyCodeLabel(binds.flashlight);
+
+    // Oakridge Residence Return Home free exploration (`id === -2`)
+    if (this.prologue) {
+      return null;
+    }
+
+    if (this.localDowned) {
+      return `DOWNED — Waiting for teammate rescue [${kPing} to ping]`;
+    }
+
+    // Revive downed teammate nearby
+    if (this.coop.isActive()) {
+      for (const rem of this.coop.getRemoteRenderStates()) {
+        if (!rem.state.downed) continue;
+        const d = Math.hypot(rem.renderX - this.player.x, rem.renderZ - this.player.z);
+        if (d < 2.4 && Math.abs(pY - rem.renderY) < 2.2) {
+          if (manualPress) {
+            this.coop.requestReviveTeammate(rem.state.id);
+            this.sound.playUseItem();
+            this.callbacks.onNotification(`Stabilized ${rem.state.name}!`);
+            return null;
+          }
+          return `[${kUse}] Stabilize & Revive ${rem.state.name}`;
+        }
+      }
+    }
+
+    // Secret Zone discovery
+    for (const sz of this.built.data.secretZones) {
+      const dY = Math.abs(pY - (sz.y ?? pY));
+      if (!sz.found && Math.hypot(sz.x - this.player.x, sz.z - this.player.z) < 2.4 && dY < 2.2) {
+        sz.found = true;
+        this.sound.playPickup('note');
+        this.callbacks.onNotification(`SECRET DISCOVERED: ${sz.label}!`);
+      }
+    }
+
+    // Shared Interactive Hinged Facility Doors
+    if (this.built.data.sharedDoors) {
+      for (const sd of this.built.data.sharedDoors) {
+        const dd = Math.hypot(sd.x - this.player.x, sd.z - this.player.z);
+        if (dd < 2.25 && Math.abs(pY - sd.y) < 2.2) {
+          if (manualPress) {
+            if (this.coop.isActive()) {
+              this.coop.requestDoorToggle(sd.id);
+            } else {
+              sd.open = !sd.open;
+              this.sound.playIntroFoley(sd.open ? 'door_creak' : 'door_close');
+              this.entities.notifyNoiseEvent(sd.x, sd.z, 22);
+              this.callbacks.onSaveChanged();
+            }
+            return null;
+          }
+          return `[${kUse}] ${sd.open ? 'Close' : 'Open'} Security Door`;
+        }
+      }
+    }
+
+    // Cooperative Twin-Sync Consoles (solo auto-overrides on 1 console; 2–4P syncs across consoles!)
+    if (this.built.data.coopConsoles && this.built.data.coopConsoles.length > 0) {
+      const consolesDone = this.coop.isActive()
+        ? this.coop.areConsolesUnlocked()
+        : this.built.data.coopConsoles.some((c) => c.activated);
+      if (!consolesDone) {
+        for (const cc of this.built.data.coopConsoles) {
+          if (cc.activated) continue;
+          const cd = Math.hypot(cc.x - this.player.x, cc.z - this.player.z);
+          if (cd < 2.3 && Math.abs(pY - cc.y) < 2.2) {
+            if (manualPress) {
+              if (this.coop.isActive()) {
+                this.coop.requestConsolePress(cc.id);
+                this.sound.playPickup('fuse');
+              } else {
+                cc.activated = true;
+                for (const other of this.built.data.coopConsoles) other.activated = true;
+                const led = this.built.root.getObjectByName(`coopConsoleLed_${cc.id}`) as THREE.Mesh | undefined;
+                if (led && led.material instanceof THREE.MeshBasicMaterial) led.material.color.setHex(0x34d399);
+                this.sound.playUseItem();
+                this.entities.notifyNoiseEvent(cc.x, cc.z, 24);
+                this.callbacks.onNotification('Sync Console activated!');
+                if (this.fusesCollected >= def.requiredFuses) this.unlockLevelExitVisuals();
+                this.callbacks.onSaveChanged();
+              }
+              return null;
+            }
+            return `[${kUse}] Activate ${cc.label}`;
+          }
+        }
+      }
+    }
+
+    // Pump Valve / Lab Power / Temple Mechanism interaction
+    const valve = this.built.data.pumpValve;
+    if (valve && !valve.activated) {
+      const vd = Math.hypot(valve.x - this.player.x, valve.z - this.player.z);
+      if (vd < 2.4 && Math.abs(pY - (valve.y ?? pY)) < 2.2) {
+        if (manualPress) {
+          if (this.coop.isActive()) {
+            this.coop.requestValveActivate();
+            return null;
+          }
+          valve.activated = true;
+          this.sound.playUseItem();
+          this.entities.notifyNoiseEvent(valve.x, valve.z, 28);
+          if (this.built.waterMesh) {
+            this.built.waterMesh.position.y = -2.4;
+          }
+          this.built.data.definition.palette.waterLevel = 0;
+          const vObj = this.built.root.getObjectByName('pumpValveObj');
+          if (vObj) vObj.rotation.y += Math.PI * 0.5;
+          const actMsg =
+            def.id === 27
+              ? 'MAIN POWER RESTORED! Laboratory lockdown seals lifted.'
+              : def.id === 26
+                ? 'TEMPLE MECHANISM TRIGGERED! Ancient water channels drained.'
+                : 'PUMP SYSTEM ACTIVATED! Water drained from tunnels.';
+          this.callbacks.onNotification(actMsg);
+          this.callbacks.onSaveChanged();
+          return null;
+        }
+        return def.id === 27
+          ? `[${kUse}] Restore Main Lab Backup Power`
+          : def.id === 26
+            ? `[${kUse}] Activate Ancient Temple Mechanism`
+            : `[${kUse}] Activate Drainage Pump Valve`;
+      }
+    }
+
+    // Warp Doors
+    for (const wd of this.built.data.warpDoors) {
+      if (Math.hypot(wd.fromX - this.player.x, wd.fromZ - this.player.z) < 2.1 && Math.abs(pY - (wd.fromY ?? pY)) < 2.2) {
+        if (manualPress) {
+          this.player.x = wd.toX;
+          this.player.z = wd.toZ;
+          this.player.snapGroundHeight(wd.toY ?? this.built.data.sampleFloorHeight(wd.toX, wd.toZ));
+          this.sound.playNoclipExit();
+          this.callbacks.onNotification(wd.label);
+          return null;
+        }
+        return `[${kUse}] Open Door (${wd.label})`;
+      }
+    }
+
+    // Check pickups (routed through Host when Co-op active to prevent duplicated pickups!)
+    let nearestPrompt: string | null = null;
+    for (const p of this.built.data.pickups) {
+      if (p.collected) continue;
+      if (Math.abs(p.y - pY) > 2.4) continue;
+      const d = Math.hypot(p.x - this.player.x, p.z - this.player.z);
+      if (d < 1.35 || (manualPress && d < 2.45)) {
+        this.collectPickup(p);
+      } else if (d < 2.55) {
+        nearestPrompt = `[${kUse}] ${p.label ? p.label : 'Pick up ' + this.formatPickupName(p.kind)}`;
+      }
+    }
+
+    // Check Exit Threshold (Test Mode skips mandatory tasks/boss checks)
+    const exitDist = Math.hypot(
+      this.built.data.exitPos.x - this.player.x,
+      this.built.data.exitPos.z - this.player.z,
+    );
+    const exitDY = Math.abs((this.built.data.exitPos.y ?? pY) - pY);
+    const bossStatus = this.entities.getBossStatus();
+    const isTestMode = this.save.playMode === 'test';
+    const consolesReady = this.coop.isActive()
+      ? this.coop.areConsolesUnlocked()
+      : !(this.built.data.coopConsoles?.length) || this.built.data.coopConsoles.some((c) => c.activated);
+    const unlocked =
+      isTestMode ||
+      (this.fusesCollected >= def.requiredFuses && consolesReady && (!bossStatus.hasBoss || bossStatus.defeated));
+
+    if (exitDist < 2.45 && exitDY < 2.4) {
+      if (!unlocked) {
+        if (this.fusesCollected < def.requiredFuses) {
+          const left = def.requiredFuses - this.fusesCollected;
+          return `EXIT LOCKED — Need ${left} more Key/Relic(s)`;
+        }
+        if (!consolesReady) {
+          return 'EXIT LOCKED — Synchronize Twin Security Consoles!';
+        }
+        return `LAST DOOR SEALED — Shine Flashlight [${kFlash}] on The Architect to banish it!`;
+      }
+      if (exitDist < 1.25 || manualPress) {
+        if (this.coop.isActive() && !this.coop.isHost()) {
+          if (manualPress) {
+            this.coop.requestGroupExit();
+            this.callbacks.onNotification('Signaling squad Host to enter Exit Threshold!');
+          }
+          return `[${kUse}] Signal Host to Exit Level Together`;
+        }
+        this.sound.playNoclipExit();
+        this.setMode('transition');
+        this.callbacks.onLevelComplete(def.id, this.levelElapsed);
+        return null;
+      }
+      return def.id === 30 ? `[${kUse}] Step Into The Last Door` : `[${kUse}] Enter Exit Threshold`;
+    }
+
+    if (this.player.isHiding && !nearestPrompt) {
+      return 'HIDING IN ALCOVE — Entities cannot see you';
+    }
+
+    return nearestPrompt;
+  }
+
+  private formatPickupName(kind: PickupEntity['kind']): string {
+    switch (kind) {
+      case 'almond_water':
+        return 'Almond Water';
+      case 'battery':
+        return 'Battery Cell';
+      case 'medkit':
+        return 'Medkit';
+      case 'fuse':
+        return 'Breaker / Key';
+      case 'relic':
+        return 'Hidden Anomaly Relic';
+      case 'lore_note':
+        return 'Document';
+    }
+  }
+
+  private collectPickup(p: PickupEntity): void {
+    if (!this.built || p.collected) return;
+    if (this.coop.isActive()) {
+      this.coop.requestPickup(p);
+      return;
+    }
+    p.collected = true;
+    const obj = this.built.root.getObjectByName(`pickup_${p.id}`);
+    if (obj) obj.visible = false;
+    this.applyLocalPickupReward(p, true);
+  }
+
+  private applyLocalPickupReward(p: PickupEntity, countLocalFuse = false): void {
+    if (!this.built) return;
+    const binds = this.settings.keybinds ?? DEFAULT_KEYBINDS;
+    if (p.kind === 'almond_water') {
+      this.save.inventory.almondWater += 1;
+      this.sound.playPickup('item');
+      this.callbacks.onNotification(`+1 Almond Water ([${formatKeyCodeLabel(binds.almondWater)}] to drink)`);
+    } else if (p.kind === 'battery') {
+      this.save.inventory.batteries += 1;
+      this.player.battery = Math.min(100, this.player.battery + 30);
+      this.sound.playPickup('item');
+      this.callbacks.onNotification('+1 Battery Cell (+30% charge)');
+    } else if (p.kind === 'medkit') {
+      this.save.inventory.medkits += 1;
+      this.sound.playPickup('item');
+      this.callbacks.onNotification(`+1 Medkit ([${formatKeyCodeLabel(binds.medkit)}] to heal)`);
+    } else if (p.kind === 'relic') {
+      const key = p.label ?? `Relic Level ${this.built.data.definition.id}`;
+      if (!this.save.collectedRelics.includes(key)) {
+        this.save.collectedRelics.push(key);
+      }
+      this.sound.playNoclipExit();
+      this.callbacks.onNotification(
+        `${key} FOUND! (${this.save.collectedRelics.length}/5 Hidden Relics for Secret Ending)`,
+      );
+    } else if (p.kind === 'fuse') {
+      if (countLocalFuse) {
+        this.fusesCollected += 1;
+      }
+      this.sound.playPickup('fuse');
+      this.entities.notifyNoiseEvent(p.x, p.z, 26);
+      const req = this.built.data.definition.requiredFuses;
+      const lbl = p.label ?? 'Objective';
+      const bossStatus = this.entities.getBossStatus();
+      if (this.fusesCollected >= req && (!bossStatus.hasBoss || bossStatus.defeated)) {
+        this.unlockLevelExitVisuals();
+        this.callbacks.onNotification('A heavy bolt disengages somewhere nearby.');
+      } else if (this.fusesCollected >= req && bossStatus.hasBoss && !bossStatus.defeated) {
+        this.callbacks.onNotification(
+          `${lbl} (${this.fusesCollected}/${req}) — Now banish The Architect with your Flashlight [${formatKeyCodeLabel(binds.flashlight)}]!`,
+        );
+      } else {
+        this.callbacks.onNotification(`${lbl} (${this.fusesCollected}/${req})`);
+      }
+    } else if (p.kind === 'lore_note') {
+      this.sound.playPickup('note');
+      const def = this.built.data.definition;
+      if (!this.save.discoveredNotes.includes(def.id)) {
+        this.save.discoveredNotes.push(def.id);
+      }
+      this.callbacks.onLoreCollected(p.noteTitle ?? def.loreNoteTitle, p.noteText ?? def.loreNoteText, def.id);
+    }
+
+    this.callbacks.onSaveChanged();
+  }
+
+  private markExplored(wx: number, wz: number): void {
+    if (!this.built || !this.exploredGrid) return;
+    const n = this.built.data.gridSize;
+    const cs = this.built.data.cellSize;
+    const half = (n * cs) / 2;
+    const gx = Math.floor((wx + half) / cs);
+    const gz = Math.floor((wz + half) / cs);
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const cx = gx + dx;
+        const cz = gz + dz;
+        if (cx >= 0 && cx < n && cz >= 0 && cz < n) {
+          this.exploredGrid[cz * n + cx] = 1;
+        }
+      }
+    }
+  }
+
+  private drawMinimap(canvas: HTMLCanvasElement): void {
+    if (!this.built || !this.exploredGrid) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const n = this.built.data.gridSize;
+    const cs = this.built.data.cellSize;
+    const half = (n * cs) / 2;
+    const tilePx = w / n;
+
+    ctx.fillStyle = 'rgba(10, 12, 16, 0.88)';
+    ctx.fillRect(0, 0, w, h);
+
+    for (let gz = 0; gz < n; gz++) {
+      for (let gx = 0; gx < n; gx++) {
+        if (!this.exploredGrid[gz * n + gx]) continue;
+        const t = this.built.data.grid[gz][gx];
+        if (t === 1) {
+          ctx.fillStyle = '#3e4652';
+        } else if (t === 2) {
+          ctx.fillStyle = '#6b5c42';
+        } else if (t === 3) {
+          ctx.fillStyle = '#1b5f73';
+        } else {
+          ctx.fillStyle = '#181e26';
+        }
+        ctx.fillRect(gx * tilePx, gz * tilePx, Math.ceil(tilePx), Math.ceil(tilePx));
+      }
+    }
+
+    // Draw uncollected fuses
+    for (const p of this.built.data.pickups) {
+      if (p.collected || p.kind !== 'fuse') continue;
+      const fx = ((p.x + half) / (n * cs)) * w;
+      const fz = ((p.z + half) / (n * cs)) * h;
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(fx, fz, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Draw Exit beacon
+    const ex = ((this.built.data.exitPos.x + half) / (n * cs)) * w;
+    const ez = ((this.built.data.exitPos.z + half) / (n * cs)) * h;
+    ctx.fillStyle = this.fusesCollected >= this.built.data.definition.requiredFuses ? '#34d399' : '#f97316';
+    ctx.beginPath();
+    ctx.arc(ex, ez, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Draw connected Co-op Teammates with suit colors
+    if (this.coop.isActive()) {
+      for (const rem of this.coop.getRemoteRenderStates()) {
+        const rx = ((rem.renderX + half) / (n * cs)) * w;
+        const rz = ((rem.renderZ + half) / (n * cs)) * h;
+        ctx.fillStyle = SUIT_CATALOG[rem.state.suitColor]?.cssHex ?? '#60a5fa';
+        ctx.beginPath();
+        ctx.arc(rx, rz, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Draw Local Player arrow
+    const px = ((this.player.x + half) / (n * cs)) * w;
+    const pz = ((this.player.z + half) / (n * cs)) * h;
+    ctx.save();
+    ctx.translate(px, pz);
+    ctx.rotate(-this.player.yaw);
+    ctx.fillStyle = SUIT_CATALOG[this.save.suitColor ?? 'yellow']?.cssHex ?? '#f8fafc';
+    ctx.beginPath();
+    ctx.moveTo(0, -5);
+    ctx.lineTo(3.5, 4);
+    ctx.lineTo(-3.5, 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  destroy(): void {
+    cancelAnimationFrame(this.rafId);
+    window.removeEventListener('resize', this.onResize);
+    this.cleanupPlatformListener?.();
+    this.cleanupInput?.();
+    this.coop.leaveRoom(true);
+    this.disposeCurrentLevel();
+    clearBiomeMaterialCache();
+    this.sound.stopAmbience();
+    this.envRenderTarget?.dispose();
+    this.bloomPass?.dispose();
+    this.composer?.dispose();
+    this.renderer.dispose();
+  }
+}
