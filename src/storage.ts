@@ -9,7 +9,10 @@ import type {
 } from './types.ts';
 
 const SAVE_KEY = 'backrooms_archive_100_save_v1';
-const SLOTS_KEY = 'backrooms_archive_100_slots_v2';
+const LEGACY_SLOTS_KEY = 'backrooms_archive_100_slots_v2';
+const SOLO_SLOTS_KEY = 'backrooms_archive_100_solo_slots_v3';
+const PARTY_SLOTS_KEY = 'backrooms_archive_100_party_slots_v3';
+const MIGRATED_V3_KEY = 'backrooms_archive_100_migrated_v3';
 const SLOTS_CORRUPT_BACKUP_KEY = 'backrooms_archive_100_slots_v2_corrupt_backup';
 const SETTINGS_KEY = 'backrooms_archive_100_settings_v1';
 
@@ -255,19 +258,35 @@ function sanitizeCheckpoint(raw?: Partial<LevelCheckpointState> | null): LevelCh
   };
 }
 
-function sanitizeSaveSlot(raw?: Partial<SaveSlotRecord> | null): SaveSlotRecord | null {
+function resolveSaveCategory(raw?: Partial<SaveSlotRecord> | null): 'solo' | 'party' {
+  if (raw?.saveCategory === 'party' || raw?.sessionMode === 'multiplayer') return 'party';
+  return 'solo';
+}
+
+function sanitizeSaveSlot(raw?: Partial<SaveSlotRecord> | null, forceCategory?: 'solo' | 'party'): SaveSlotRecord | null {
   if (!raw || typeof raw !== 'object' || typeof raw.slotId !== 'string' || !raw.slotId.trim()) return null;
+  const cat = forceCategory ?? resolveSaveCategory(raw);
   const cleanSave = sanitizeSaveData(raw.saveData);
   cleanSave.activeSlotId = raw.slotId;
   return {
     slotId: raw.slotId,
-    slotName: typeof raw.slotName === 'string' && raw.slotName.trim() ? raw.slotName.trim().slice(0, 32) : 'Expedition',
-    sessionMode: raw.sessionMode === 'multiplayer' ? 'multiplayer' : 'singleplayer',
-    hostName: typeof raw.hostName === 'string' && raw.hostName.trim() ? raw.hostName.trim().slice(0, 18) : cleanSave.playerName ?? 'Operative',
+    slotName:
+      typeof raw.slotName === 'string' && raw.slotName.trim()
+        ? raw.slotName.trim().slice(0, 32)
+        : cat === 'party'
+          ? 'Party Game'
+          : 'Solo Game',
+    saveCategory: cat,
+    sessionMode: cat === 'party' ? 'multiplayer' : 'singleplayer',
+    hostName:
+      typeof raw.hostName === 'string' && raw.hostName.trim()
+        ? raw.hostName.trim().slice(0, 18)
+        : cleanSave.playerName ?? 'Operative',
     partyMembers: Array.isArray(raw.partyMembers)
       ? raw.partyMembers.filter((m) => typeof m === 'string' && m.trim()).slice(0, 8)
       : [cleanSave.playerName ?? 'Operative'],
-    partyRoomCode: typeof raw.partyRoomCode === 'string' ? raw.partyRoomCode : undefined,
+    partyRoomCode: cat === 'party' && typeof raw.partyRoomCode === 'string' ? raw.partyRoomCode : undefined,
+    backendSyncedAt: typeof raw.backendSyncedAt === 'number' && Number.isFinite(raw.backendSyncedAt) ? raw.backendSyncedAt : undefined,
     createdAt: typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
     lastPlayedAt: typeof raw.lastPlayedAt === 'number' && Number.isFinite(raw.lastPlayedAt) ? raw.lastPlayedAt : Date.now(),
     saveData: cleanSave,
@@ -280,63 +299,151 @@ export interface SaveSlotsLoadResult {
   corrupted: boolean;
 }
 
-export function loadSaveSlotsResult(): SaveSlotsLoadResult {
-  const rawSlots = storageGet(SLOTS_KEY);
-  if (rawSlots) {
+function parseBucket(key: string, forceCategory: 'solo' | 'party'): { slots: SaveSlotRecord[]; corrupted: boolean } {
+  const raw = storageGet(key);
+  if (!raw) return { slots: [], corrupted: false };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      const clean = parsed
+        .map((item) => sanitizeSaveSlot(item as Partial<SaveSlotRecord>, forceCategory))
+        .filter((item): item is SaveSlotRecord => item !== null)
+        .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
+      return { slots: clean, corrupted: false };
+    }
+    storageSet(SLOTS_CORRUPT_BACKUP_KEY, raw);
+    return { slots: [], corrupted: true };
+  } catch {
+    storageSet(SLOTS_CORRUPT_BACKUP_KEY, raw);
+    return { slots: [], corrupted: true };
+  }
+}
+
+function ensureLegacyMigration(): { corrupted: boolean } {
+  if (storageGet(MIGRATED_V3_KEY) === '1') {
+    return { corrupted: false };
+  }
+  const hasSoloAlready = storageGet(SOLO_SLOTS_KEY) !== null;
+  const hasPartyAlready = storageGet(PARTY_SLOTS_KEY) !== null;
+  if (hasSoloAlready || hasPartyAlready) {
+    storageSet(MIGRATED_V3_KEY, '1');
+    return { corrupted: false };
+  }
+
+  let corrupted = false;
+  const soloMigrated: SaveSlotRecord[] = [];
+  const partyMigrated: SaveSlotRecord[] = [];
+
+  const legacySlotsRaw = storageGet(LEGACY_SLOTS_KEY);
+  if (legacySlotsRaw) {
     try {
-      const parsed = JSON.parse(rawSlots) as unknown;
+      const parsed = JSON.parse(legacySlotsRaw) as unknown;
       if (Array.isArray(parsed)) {
-        const clean = parsed
-          .map((item) => sanitizeSaveSlot(item as Partial<SaveSlotRecord>))
-          .filter((item): item is SaveSlotRecord => item !== null)
-          .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
-        return { slots: clean, corrupted: false };
+        for (const item of parsed) {
+          const clean = sanitizeSaveSlot(item as Partial<SaveSlotRecord>);
+          if (!clean) continue;
+          if (clean.saveCategory === 'party') {
+            partyMigrated.push(clean);
+          } else {
+            soloMigrated.push(clean);
+          }
+        }
+      } else {
+        storageSet(SLOTS_CORRUPT_BACKUP_KEY, legacySlotsRaw);
+        corrupted = true;
       }
-      // Valid JSON but unexpected shape -> back up safely
-      storageSet(SLOTS_CORRUPT_BACKUP_KEY, rawSlots);
-      return { slots: [], corrupted: true };
     } catch {
-      storageSet(SLOTS_CORRUPT_BACKUP_KEY, rawSlots);
-      return { slots: [], corrupted: true };
+      storageSet(SLOTS_CORRUPT_BACKUP_KEY, legacySlotsRaw);
+      corrupted = true;
     }
   }
 
-  // Safely migrate existing legacy v1 save into Slot 1 if meaningful progress exists
-  const legacyRaw = storageGet(SAVE_KEY);
-  if (legacyRaw) {
-    try {
-      const legacy = sanitizeSaveData(JSON.parse(legacyRaw) as Partial<SaveData>);
-      const hasProgress =
-        legacy.highestUnlocked > 1 ||
-        legacy.currentLevel > 1 ||
-        legacy.completedLevels.length > 0 ||
-        legacy.discoveredNotes.length > 0 ||
-        legacy.collectedRelics.length > 0 ||
-        legacy.totalEscapes > 0 ||
-        legacy.totalDeaths > 0;
-      if (hasProgress) {
-        const now = Date.now();
-        const migratedId = 'slot_legacy_1';
-        legacy.activeSlotId = migratedId;
-        const migrated: SaveSlotRecord = {
-          slotId: migratedId,
-          slotName: 'Game 1',
-          sessionMode: 'singleplayer',
-          hostName: legacy.playerName ?? 'Operative',
-          partyMembers: [legacy.playerName ?? 'Operative'],
-          createdAt: now,
-          lastPlayedAt: now,
-          saveData: legacy,
-          checkpoint: null,
-        };
-        storageSet(SLOTS_KEY, JSON.stringify([migrated]));
-        return { slots: [migrated], corrupted: false };
+  // Safely migrate legacy v1 save into Solo Games if no Solo save slots existed yet
+  if (soloMigrated.length === 0) {
+    const legacyV1Raw = storageGet(SAVE_KEY);
+    if (legacyV1Raw) {
+      try {
+        const legacy = sanitizeSaveData(JSON.parse(legacyV1Raw) as Partial<SaveData>);
+        const hasProgress =
+          legacy.highestUnlocked > 1 ||
+          legacy.currentLevel > 1 ||
+          legacy.completedLevels.length > 0 ||
+          legacy.discoveredNotes.length > 0 ||
+          legacy.collectedRelics.length > 0 ||
+          legacy.totalEscapes > 0 ||
+          legacy.totalDeaths > 0;
+        if (hasProgress) {
+          const now = Date.now();
+          const migratedId = 'solo_legacy_1';
+          legacy.activeSlotId = migratedId;
+          soloMigrated.push({
+            slotId: migratedId,
+            slotName: 'Solo Game 1',
+            saveCategory: 'solo',
+            sessionMode: 'singleplayer',
+            hostName: legacy.playerName ?? 'Operative',
+            partyMembers: [legacy.playerName ?? 'Operative'],
+            createdAt: now,
+            lastPlayedAt: now,
+            saveData: legacy,
+            checkpoint: null,
+          });
+        }
+      } catch {
+        // Ignore corrupt legacy fallback without throwing
       }
-    } catch {
-      // Ignore corrupt legacy fallback without throwing
     }
   }
-  return { slots: [], corrupted: false };
+
+  if (soloMigrated.length > 0) {
+    storageSet(SOLO_SLOTS_KEY, JSON.stringify(soloMigrated.sort((a, b) => b.lastPlayedAt - a.lastPlayedAt).slice(0, 16)));
+  }
+  if (partyMigrated.length > 0) {
+    storageSet(PARTY_SLOTS_KEY, JSON.stringify(partyMigrated.sort((a, b) => b.lastPlayedAt - a.lastPlayedAt).slice(0, 16)));
+  }
+  storageSet(MIGRATED_V3_KEY, '1');
+  return { corrupted };
+}
+
+export function loadSoloSaveSlots(): SaveSlotRecord[] {
+  ensureLegacyMigration();
+  return parseBucket(SOLO_SLOTS_KEY, 'solo').slots;
+}
+
+export function loadPartySaveSlots(): SaveSlotRecord[] {
+  ensureLegacyMigration();
+  return parseBucket(PARTY_SLOTS_KEY, 'party').slots;
+}
+
+export function writeSoloSaveSlots(slots: SaveSlotRecord[]): void {
+  const clean = slots
+    .map((s) => sanitizeSaveSlot(s, 'solo'))
+    .filter((s): s is SaveSlotRecord => s !== null)
+    .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
+    .slice(0, 16);
+  storageSet(SOLO_SLOTS_KEY, JSON.stringify(clean));
+  storageSet(MIGRATED_V3_KEY, '1');
+}
+
+export function writePartySaveSlots(slots: SaveSlotRecord[]): void {
+  const clean = slots
+    .map((s) => sanitizeSaveSlot(s, 'party'))
+    .filter((s): s is SaveSlotRecord => s !== null)
+    .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
+    .slice(0, 16);
+  storageSet(PARTY_SLOTS_KEY, JSON.stringify(clean));
+  storageSet(MIGRATED_V3_KEY, '1');
+}
+
+export function loadSaveSlotsResult(): SaveSlotsLoadResult {
+  const mig = ensureLegacyMigration();
+  const soloRes = parseBucket(SOLO_SLOTS_KEY, 'solo');
+  const partyRes = parseBucket(PARTY_SLOTS_KEY, 'party');
+  const merged = [...soloRes.slots, ...partyRes.slots].sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
+  return {
+    slots: merged,
+    corrupted: mig.corrupted || soloRes.corrupted || partyRes.corrupted,
+  };
 }
 
 export function loadSaveSlots(): SaveSlotRecord[] {
@@ -344,28 +451,33 @@ export function loadSaveSlots(): SaveSlotRecord[] {
 }
 
 export function writeSaveSlots(slots: SaveSlotRecord[]): void {
-  const ordered = [...slots].sort((a, b) => b.lastPlayedAt - a.lastPlayedAt).slice(0, 24);
-  storageSet(SLOTS_KEY, JSON.stringify(ordered));
+  const solo = slots.filter((s) => resolveSaveCategory(s) === 'solo');
+  const party = slots.filter((s) => resolveSaveCategory(s) === 'party');
+  writeSoloSaveSlots(solo);
+  writePartySaveSlots(party);
 }
 
 export function getSaveSlotById(slotId: string): SaveSlotRecord | null {
   return loadSaveSlots().find((s) => s.slotId === slotId) ?? null;
 }
 
-export function createNewSaveSlot(opts: {
+function generateUniqueSlotId(cat: 'solo' | 'party'): string {
+  const rand = Math.random().toString(36).slice(2, 7);
+  const ts = Date.now().toString(36);
+  return `${cat}_${ts}_${rand}`;
+}
+
+export function createNewSoloSaveSlot(opts: {
   slotName?: string;
-  sessionMode: 'singleplayer' | 'multiplayer';
   hostName: string;
   suitColor?: SaveData['suitColor'];
   playMode?: SaveData['playMode'];
-  partyMembers?: string[];
-  partyRoomCode?: string;
   initialLevel?: number;
   carryMetaFrom?: SaveData;
 }): SaveSlotRecord {
-  const existing = loadSaveSlots();
-  const nextIndex = existing.length + 1;
-  const slotId = `game_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const existingSolo = loadSoloSaveSlots();
+  const nextIndex = existingSolo.length + 1;
+  const slotId = generateUniqueSlotId('solo');
   const cleanHost = opts.hostName.trim().slice(0, 18) || 'Operative';
   const base = createDefaultSave();
   base.activeSlotId = slotId;
@@ -386,8 +498,55 @@ export function createNewSaveSlot(opts: {
   const now = Date.now();
   const record: SaveSlotRecord = {
     slotId,
-    slotName: opts.slotName?.trim().slice(0, 32) || `Game ${nextIndex}`,
-    sessionMode: opts.sessionMode,
+    slotName: opts.slotName?.trim().slice(0, 32) || `Solo Game ${nextIndex}`,
+    saveCategory: 'solo',
+    sessionMode: 'singleplayer',
+    hostName: cleanHost,
+    partyMembers: [cleanHost],
+    createdAt: now,
+    lastPlayedAt: now,
+    saveData: base,
+    checkpoint: null,
+  };
+  writeSoloSaveSlots([record, ...existingSolo]);
+  writeSaveData(base);
+  return record;
+}
+
+export function createNewPartySaveSlot(opts: {
+  slotName?: string;
+  hostName: string;
+  suitColor?: SaveData['suitColor'];
+  playMode?: SaveData['playMode'];
+  partyMembers?: string[];
+  partyRoomCode?: string;
+  initialLevel?: number;
+  carryMetaFrom?: SaveData;
+}): SaveSlotRecord {
+  const existingParty = loadPartySaveSlots();
+  const nextIndex = existingParty.length + 1;
+  const slotId = generateUniqueSlotId('party');
+  const cleanHost = opts.hostName.trim().slice(0, 18) || 'Operative';
+  const base = createDefaultSave();
+  base.activeSlotId = slotId;
+  base.playerName = cleanHost;
+  base.suitColor = opts.suitColor ?? opts.carryMetaFrom?.suitColor ?? 'yellow';
+  base.playMode = opts.playMode ?? 'story';
+  base.difficulty = base.playMode === 'test' ? 'explorer' : 'survival';
+  base.unlockAllExplorer = true;
+  base.currentLevel = Math.max(0, opts.initialLevel ?? 0);
+  base.highestUnlocked = Math.max(1, base.currentLevel, opts.carryMetaFrom?.highestUnlocked ?? 1);
+  if (opts.carryMetaFrom) {
+    base.discoveredNotes = [...opts.carryMetaFrom.discoveredNotes];
+    base.collectedRelics = [...opts.carryMetaFrom.collectedRelics];
+  }
+
+  const now = Date.now();
+  const record: SaveSlotRecord = {
+    slotId,
+    slotName: opts.slotName?.trim().slice(0, 32) || `Party Game ${nextIndex}`,
+    saveCategory: 'party',
+    sessionMode: 'multiplayer',
     hostName: cleanHost,
     partyMembers:
       opts.partyMembers && opts.partyMembers.length > 0
@@ -399,39 +558,94 @@ export function createNewSaveSlot(opts: {
     saveData: base,
     checkpoint: null,
   };
-  writeSaveSlots([record, ...existing]);
-  writeSaveData(base);
+  writePartySaveSlots([record, ...existingParty]);
   return record;
 }
 
+export function createNewSaveSlot(opts: {
+  slotName?: string;
+  sessionMode: 'singleplayer' | 'multiplayer';
+  hostName: string;
+  suitColor?: SaveData['suitColor'];
+  playMode?: SaveData['playMode'];
+  partyMembers?: string[];
+  partyRoomCode?: string;
+  initialLevel?: number;
+  carryMetaFrom?: SaveData;
+}): SaveSlotRecord {
+  if (opts.sessionMode === 'multiplayer') {
+    return createNewPartySaveSlot(opts);
+  }
+  return createNewSoloSaveSlot(opts);
+}
+
 export function upsertSaveSlot(record: SaveSlotRecord): SaveSlotRecord {
-  const res = loadSaveSlotsResult();
-  const nextList = res.slots.filter((s) => s.slotId !== record.slotId);
-  const clean = sanitizeSaveSlot({
-    ...record,
-    lastPlayedAt: record.lastPlayedAt || Date.now(),
-  })!;
-  nextList.unshift(clean);
-  writeSaveSlots(nextList);
-  writeSaveData(clean.saveData);
+  const existingSolo = loadSoloSaveSlots();
+  const existingParty = loadPartySaveSlots();
+  const foundInSolo = existingSolo.find((s) => s.slotId === record.slotId);
+  const foundInParty = existingParty.find((s) => s.slotId === record.slotId);
+  // Category is strictly immutable once created so Solo and Party progression NEVER cross-contaminate!
+  const category: 'solo' | 'party' = foundInSolo
+    ? 'solo'
+    : foundInParty
+      ? 'party'
+      : resolveSaveCategory(record);
+
+  const clean = sanitizeSaveSlot(
+    {
+      ...record,
+      saveCategory: category,
+      sessionMode: category === 'party' ? 'multiplayer' : 'singleplayer',
+      lastPlayedAt: record.lastPlayedAt || Date.now(),
+    },
+    category,
+  )!;
+
+  if (category === 'party') {
+    const nextParty = existingParty.filter((s) => s.slotId !== clean.slotId);
+    nextParty.unshift(clean);
+    writePartySaveSlots(nextParty);
+  } else {
+    const nextSolo = existingSolo.filter((s) => s.slotId !== clean.slotId);
+    nextSolo.unshift(clean);
+    writeSoloSaveSlots(nextSolo);
+    writeSaveData(clean.saveData);
+  }
   return clean;
 }
 
 export function renameSaveSlot(slotId: string, nextName: string): SaveSlotRecord | null {
-  const slots = loadSaveSlots();
-  const target = slots.find((s) => s.slotId === slotId);
-  if (!target) return null;
-  target.slotName = nextName.trim().slice(0, 32) || target.slotName;
-  writeSaveSlots(slots);
-  return target;
+  const solo = loadSoloSaveSlots();
+  const soloHit = solo.find((s) => s.slotId === slotId);
+  if (soloHit) {
+    soloHit.slotName = nextName.trim().slice(0, 32) || soloHit.slotName;
+    writeSoloSaveSlots(solo);
+    return soloHit;
+  }
+  const party = loadPartySaveSlots();
+  const partyHit = party.find((s) => s.slotId === slotId);
+  if (partyHit) {
+    partyHit.slotName = nextName.trim().slice(0, 32) || partyHit.slotName;
+    writePartySaveSlots(party);
+    return partyHit;
+  }
+  return null;
 }
 
 export function deleteSaveSlot(slotId: string): boolean {
-  const slots = loadSaveSlots();
-  const filtered = slots.filter((s) => s.slotId !== slotId);
-  if (filtered.length === slots.length) return false;
-  writeSaveSlots(filtered);
-  return true;
+  const solo = loadSoloSaveSlots();
+  const filteredSolo = solo.filter((s) => s.slotId !== slotId);
+  if (filteredSolo.length !== solo.length) {
+    writeSoloSaveSlots(filteredSolo);
+    return true;
+  }
+  const party = loadPartySaveSlots();
+  const filteredParty = party.filter((s) => s.slotId !== slotId);
+  if (filteredParty.length !== party.length) {
+    writePartySaveSlots(filteredParty);
+    return true;
+  }
+  return false;
 }
 
 export function clearAllSaveSlotsForTesting(): void {
@@ -439,7 +653,10 @@ export function clearAllSaveSlotsForTesting(): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(SAVE_KEY);
-      localStorage.removeItem(SLOTS_KEY);
+      localStorage.removeItem(LEGACY_SLOTS_KEY);
+      localStorage.removeItem(SOLO_SLOTS_KEY);
+      localStorage.removeItem(PARTY_SLOTS_KEY);
+      localStorage.removeItem(MIGRATED_V3_KEY);
     }
   } catch {
     // ignore

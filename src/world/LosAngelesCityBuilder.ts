@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getWaterBumpTexture } from './TextureFactory.ts';
 
 export interface LosAngelesBackdropResult {
   group: THREE.Group;
@@ -195,20 +196,32 @@ export function buildLosAngelesCityBackdrop(): LosAngelesBackdropResult {
   );
   group.add(skyDome);
 
-  // Sunset directional key light + twilight hemisphere fill
-  const sunsetDir = new THREE.DirectionalLight(0xffbe8a, 1.35);
+  // Sunset directional key light (casts evening shadows across Oakridge street & facade) + twilight hemisphere fill
+  const sunsetDir = new THREE.DirectionalLight(0xffbe8a, 1.38);
   sunsetDir.position.set(-140, 58, -110);
-  const skyHemi = new THREE.HemisphereLight(0x9a8fb8, 0x3b3545, 0.92);
+  sunsetDir.castShadow = true;
+  sunsetDir.shadow.mapSize.set(1024, 1024);
+  sunsetDir.shadow.camera.near = 60;
+  sunsetDir.shadow.camera.far = 320;
+  sunsetDir.shadow.camera.left = -28;
+  sunsetDir.shadow.camera.right = 28;
+  sunsetDir.shadow.camera.top = 24;
+  sunsetDir.shadow.camera.bottom = -24;
+  sunsetDir.shadow.bias = -0.0005;
+  sunsetDir.shadow.normalBias = 0.028;
+  const skyHemi = new THREE.HemisphereLight(0x9a8fb8, 0x3b3545, 0.94);
   group.add(sunsetDir, skyHemi);
 
   // 2. Vast Urban Basin Ground Planes (split cleanly north & south of the L.A. River channel at Z = -90..-66)
-  const basinGroundMat = new THREE.MeshLambertMaterial({ color: 0x2a2c38 });
+  const basinGroundMat = new THREE.MeshStandardMaterial({ color: 0x2a2c38, roughness: 0.92, envMapIntensity: 0.35 });
   const southGround = new THREE.Mesh(new THREE.PlaneGeometry(760, 366), basinGroundMat);
   southGround.rotation.x = -Math.PI / 2;
   southGround.position.set(0, -0.35, 117); // z = -66 .. +300
+  southGround.receiveShadow = true;
   const northGround = new THREE.Mesh(new THREE.PlaneGeometry(760, 370), basinGroundMat);
   northGround.rotation.x = -Math.PI / 2;
   northGround.position.set(0, -0.35, -275); // z = -460 .. -90
+  northGround.receiveShadow = true;
   farCityGroup.add(southGround, northGround);
 
   const roadSpecs: Array<{ x: number; z: number; w: number; d: number }> = [];
@@ -277,11 +290,16 @@ export function buildLosAngelesCityBackdrop(): LosAngelesBackdropResult {
   const riverCenterZ = -78;
   const riverWidth = 24;
   const riverTex = makeRiverWaterTexture();
-  const waterMat = new THREE.MeshLambertMaterial({
+  const riverBump = typeof document !== 'undefined' ? getWaterBumpTexture() : null;
+  const waterMat = new THREE.MeshStandardMaterial({
     ...(riverTex ? { map: riverTex } : {}),
+    ...(riverBump ? { bumpMap: riverBump, bumpScale: 0.065 } : {}),
     color: riverTex ? 0xf5dce2 : 0x8d7ea0,
-    emissive: 0xa66e7b,
-    emissiveIntensity: 0.68,
+    roughness: 0.14,
+    metalness: 0.24,
+    emissive: 0x8e5665,
+    emissiveIntensity: 0.46,
+    envMapIntensity: 0.95,
   });
   const waterMesh = new THREE.Mesh(new THREE.PlaneGeometry(580, riverWidth), waterMat);
   waterMesh.rotation.x = -Math.PI / 2;
@@ -306,8 +324,8 @@ export function buildLosAngelesCityBackdrop(): LosAngelesBackdropResult {
   riverCoreGlint.position.set(0, -0.68, riverCenterZ - 2.4);
   farCityGroup.add(riverGlint, riverCoreGlint);
 
-  const concreteBankMat = new THREE.MeshLambertMaterial({ color: 0x5c5c64 });
-  const bankTopMat = new THREE.MeshLambertMaterial({ color: 0x45474f });
+  const concreteBankMat = new THREE.MeshStandardMaterial({ color: 0x5c5c64, roughness: 0.88, envMapIntensity: 0.35 });
+  const bankTopMat = new THREE.MeshStandardMaterial({ color: 0x45474f, roughness: 0.84, envMapIntensity: 0.35 });
   for (const side of [-1, 1]) {
     const bankSlope = new THREE.Mesh(new THREE.BoxGeometry(580, 4.2, 6.2), concreteBankMat);
     bankSlope.position.set(0, -0.95, riverCenterZ + side * (riverWidth * 0.5 + 1.8));
@@ -317,8 +335,8 @@ export function buildLosAngelesCityBackdrop(): LosAngelesBackdropResult {
     farCityGroup.add(bankSlope, bankPromenade);
   }
 
-  const bridgeMat = new THREE.MeshLambertMaterial({ color: 0x80797d });
-  const deckRoadMat = new THREE.MeshLambertMaterial({ color: 0x24262e });
+  const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x80797d, roughness: 0.78, envMapIntensity: 0.45 });
+  const deckRoadMat = new THREE.MeshStandardMaterial({ color: 0x24262e, roughness: 0.65, envMapIntensity: 0.4 });
   const bridgeLampMat = new THREE.MeshBasicMaterial({ color: 0xffd08a });
   const headlightMat = new THREE.MeshBasicMaterial({ color: 0xfff0c8 });
   const taillightMat = new THREE.MeshBasicMaterial({ color: 0xff493b });

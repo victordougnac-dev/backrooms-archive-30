@@ -160,6 +160,7 @@ interface FullRoomSnapshot {
   levelId: number;
   levelSeed: number;
   playMode: GamePlayMode;
+  partySaveId?: string;
   players: CoopPlayerState[];
   collectedIds: string[];
   fusesCollected: number;
@@ -179,6 +180,7 @@ export class CoopSessionManager {
   readonly localId: string;
   private roomCode = '';
   private hostId = '';
+  private partySaveId = '';
   private active = false;
   private inLobby = false;
   private levelId = 0;
@@ -458,12 +460,25 @@ export class CoopSessionManager {
     return connected.length > 0 && connected.every((p) => p.isHost || Boolean(p.ready));
   }
 
+  setPartySaveId(saveId: string): void {
+    this.partySaveId = saveId.trim();
+  }
+
+  getPartySaveId(): string {
+    return this.partySaveId;
+  }
+
+  getTransport(): CoopTransport | null {
+    return this.transport;
+  }
+
   /**
    * Restores a saved checkpoint onto a newly opened Host lobby before party members
    * join so late joiners receive exact saved progress in join_ack and level_transition.
    */
-  restoreSavedLobbyState(checkpoint: LevelCheckpointState | null, levelSeed?: number): void {
+  restoreSavedLobbyState(checkpoint: LevelCheckpointState | null, levelSeed?: number, partySaveId?: string): void {
     if (!this.active || !this.isHost()) return;
+    if (partySaveId !== undefined) this.partySaveId = partySaveId.trim();
     if (levelSeed !== undefined) this.levelSeed = levelSeed;
     this.savedCheckpoint = checkpoint ? { ...checkpoint } : null;
     if (checkpoint) {
@@ -1453,6 +1468,29 @@ export class CoopSessionManager {
   }
 
   private makeFullSnapshot(): FullRoomSnapshot {
+    const me = this.players.get(this.hostId) ?? this.players.get(this.localId);
+    let cp: LevelCheckpointState | null = this.savedCheckpoint ? { ...this.savedCheckpoint } : null;
+    if (!this.inLobby) {
+      cp = {
+        levelId: this.levelId,
+        levelSeed: this.levelSeed,
+        playerX: cp?.playerX ?? me?.x ?? 0,
+        playerY: cp?.playerY ?? me?.y ?? 0,
+        playerZ: cp?.playerZ ?? me?.z ?? 0,
+        playerYaw: cp?.playerYaw ?? me?.yaw ?? 0,
+        health: cp?.health ?? me?.health ?? (this.playMode === 'test' ? 5 : 3),
+        stamina: cp?.stamina ?? 100,
+        sanity: cp?.sanity ?? 100,
+        battery: cp?.battery ?? 100,
+        flashlightOn: cp?.flashlightOn ?? me?.flashlightOn ?? true,
+        collectedIds: Array.from(this.collectedIds),
+        fusesCollected: this.fusesCollected,
+        valveActivated: this.valveActivated,
+        doors: this.getSharedDoors(),
+        consoles: this.getCoopConsoles(),
+        consolesUnlocked: this.consolesUnlocked,
+      };
+    }
     return {
       roomCode: this.roomCode,
       hostId: this.hostId,
@@ -1461,6 +1499,7 @@ export class CoopSessionManager {
       levelId: this.levelId,
       levelSeed: this.levelSeed,
       playMode: this.playMode,
+      partySaveId: this.partySaveId || undefined,
       players: this.getAllPlayers(),
       collectedIds: Array.from(this.collectedIds),
       fusesCollected: this.fusesCollected,
@@ -1469,7 +1508,7 @@ export class CoopSessionManager {
       consoles: this.getCoopConsoles(),
       consolesUnlocked: this.consolesUnlocked,
       entities: this.lastEntities,
-      savedCheckpoint: this.savedCheckpoint,
+      savedCheckpoint: cp,
     };
   }
 
@@ -1488,6 +1527,7 @@ export class CoopSessionManager {
 
   private applyFullSnapshot(snap: FullRoomSnapshot): void {
     this.roomCode = snap.roomCode;
+    if (snap.partySaveId) this.partySaveId = snap.partySaveId;
     this.rosterVersion = Math.max(this.rosterVersion, snap.rosterVersion);
     this.levelId = snap.levelId;
     this.levelSeed = snap.levelSeed;
@@ -1533,6 +1573,7 @@ export class CoopSessionManager {
     this.inLobby = false;
     this.roomCode = '';
     this.hostId = '';
+    this.partySaveId = '';
     this.rosterVersion = 0;
     this.lastAppliedRosterVersion = -1;
     this.savedCheckpoint = null;

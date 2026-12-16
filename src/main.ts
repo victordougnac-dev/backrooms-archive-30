@@ -1,7 +1,7 @@
 import './style.css';
 import { crazyGames } from './crazygames.ts';
 import { GameEngine } from './game/GameEngine.ts';
-import { loadSaveData, loadSettings, writeSaveData } from './storage.ts';
+import { loadSaveData, loadSettings, loadSoloSaveSlots, upsertSaveSlot, writeSaveData } from './storage.ts';
 import { GameUI } from './ui/GameUI.ts';
 
 function bootstrap(): void {
@@ -26,10 +26,12 @@ function bootstrap(): void {
         ui.persistActiveSave();
       } else {
         writeSaveData(save);
-        try {
-          crazyGames.setDataItem('backrooms_archive_100_save_v1', JSON.stringify(save));
-        } catch {
-          // ignore
+        if (!engine.getCoopState().active) {
+          try {
+            crazyGames.setDataItem('backrooms_archive_100_solo_v3', JSON.stringify(save));
+          } catch {
+            // ignore
+          }
         }
       }
       const cleared = save.completedLevels.filter((id) => id >= 0 && id <= 30).length;
@@ -60,16 +62,27 @@ function bootstrap(): void {
       save.playerName = cgUser.slice(0, 18);
       writeSaveData(save);
     }
-    const cloudRaw = crazyGames.getDataItem('backrooms_archive_100_save_v1');
-    if (cloudRaw) {
+
+    // Personal CrazyGames Data Module restores only personal Solo progression (never overwrites Party saves)
+    const soloCloudRaw =
+      crazyGames.getDataItem('backrooms_archive_100_solo_v3') ??
+      crazyGames.getDataItem('backrooms_archive_100_save_v1');
+    if (soloCloudRaw && !crazyGames.getInviteRoomCode()) {
       try {
-        const parsed = JSON.parse(cloudRaw) as Partial<typeof save>;
+        const parsed = JSON.parse(soloCloudRaw) as Partial<typeof save> & { soloSlots?: unknown[] };
         if (typeof parsed.highestUnlocked === 'number' && parsed.highestUnlocked > save.highestUnlocked) {
           save.highestUnlocked = parsed.highestUnlocked;
         }
         if (Array.isArray(parsed.completedLevels)) {
           for (const id of parsed.completedLevels) {
             if (!save.completedLevels.includes(id)) save.completedLevels.push(id);
+          }
+        }
+        if (Array.isArray(parsed.soloSlots) && loadSoloSaveSlots().length === 0) {
+          for (const rec of parsed.soloSlots) {
+            if (rec && typeof rec === 'object' && typeof (rec as { slotId?: unknown }).slotId === 'string') {
+              upsertSaveSlot(rec as never);
+            }
           }
         }
         writeSaveData(save);

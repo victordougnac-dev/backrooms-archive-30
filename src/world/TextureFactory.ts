@@ -33,7 +33,7 @@ function makeCanvas(size = 1024): [HTMLCanvasElement, CanvasRenderingContext2D] 
   return [canvas, ctx];
 }
 
-function getOrganicGrainTile(): HTMLCanvasElement {
+export function getOrganicGrainTile(): HTMLCanvasElement {
   if (cachedGrainCanvas) return cachedGrainCanvas;
   const s = 256;
   const [c, ctx] = makeCanvas(s);
@@ -81,7 +81,7 @@ function getOrganicGrainTile(): HTMLCanvasElement {
   return c;
 }
 
-function toTexture(canvas: HTMLCanvasElement, isColor = true, repeatX = 1, repeatY = 1): THREE.CanvasTexture {
+export function toTexture(canvas: HTMLCanvasElement, isColor = true, repeatX = 1, repeatY = 1): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
@@ -95,7 +95,7 @@ function toTexture(canvas: HTMLCanvasElement, isColor = true, repeatX = 1, repea
   return tex;
 }
 
-function overlayOrganicWear(
+export function overlayOrganicWear(
   ctx: CanvasRenderingContext2D,
   rCtx: CanvasRenderingContext2D,
   bCtx: CanvasRenderingContext2D,
@@ -919,7 +919,7 @@ export function getIndoorEnvironmentMap(): THREE.CanvasTexture {
   return tex;
 }
 
-function bumpToNormalMap(bumpCanvas: HTMLCanvasElement, strength = 2.2): THREE.CanvasTexture {
+export function bumpToNormalMap(bumpCanvas: HTMLCanvasElement, strength = 2.2): THREE.CanvasTexture {
   const s = bumpCanvas.width;
   const srcData = bumpCanvas.getContext('2d')!.getImageData(0, 0, s, s).data;
   const [normC, nCtx] = makeCanvas(s);

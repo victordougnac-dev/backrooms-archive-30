@@ -4,17 +4,20 @@ import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
 import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
 import { LEVELS_DATA, getLevelDefinition } from '../levels/levelsData.ts';
 import { isValidPartyCode, normalizePartyCode } from '../net/CoopSessionManager.ts';
+import { loadAuthoritativePartyState, saveAuthoritativePartyState } from '../net/PartySaveBackend.ts';
 import {
   createDefaultSave,
-  createNewSaveSlot,
+  createNewPartySaveSlot,
+  createNewSoloSaveSlot,
   DEFAULT_AUDIO_MIXER,
   DEFAULT_KEYBINDS,
   deleteSaveSlot,
   findKeyBindConflict,
   formatKeyCodeLabel,
   KEYBIND_LABELS,
-  loadSaveSlots,
+  loadPartySaveSlots,
   loadSaveSlotsResult,
+  loadSoloSaveSlots,
   normalizeAudioMixer,
   normalizeKeyBindings,
   renameSaveSlot,
@@ -72,12 +75,14 @@ export class GameUI {
   private touchEnabled = crazyGames.isMobileOrTablet();
 
   private pendingSaveHostSlot: SaveSlotRecord | null = null;
+  private resumeCategoryTab: 'solo' | 'party' = 'solo';
   private pendingDeleteSlotId: string | null = null;
   private editingRenameSlotId: string | null = null;
   private listeningBindAction: KeyBindAction | null = null;
   private bindConflictMsg = '';
   private cleanupKeybindCapture: (() => void) | null = null;
   private hazmatShowcase = new HazmatShowcaseController();
+  private lastQuestSig = '';
 
   // Persistent DOM elements for high-FPS HUD updates
   private vhsLayer!: HTMLDivElement;
@@ -346,8 +351,8 @@ export class GameUI {
                 <span class="item-key" id="key-battery">[3]</span> <span id="hud-battery-lbl">${t.itemCell}</span> <span id="hud-battery-count">0</span>
               </button>
             </div>
-            <div class="controls-strip interactive">
-              <span id="hud-controls-strip">[WASD] Move · [Shift] Run · [F / RMB] Light · [E] Use · [C] Crouch · [G] EMF · [M] Map · [Esc] Menu</span>
+            <div class="controls-strip hidden" aria-hidden="true">
+              <span id="hud-controls-strip"></span>
             </div>
           </div>
         </div>
@@ -630,19 +635,30 @@ export class GameUI {
     this.recTimeEl.textContent = corrupt ? `--:-- // ERR` : `${mins}:${secs}`;
 
     this.levelTitleEl.textContent = `${hud.level.code} — ${hud.level.name}`;
-    this.levelMetaEl.textContent = `${hud.isHiding ? t.concealed : hud.isCrouching ? t.crouching : t.standing}`;
-    this.camTelemetryEl.textContent = `CELL ${hud.flashlightOn ? `${Math.round(hud.battery)}%` : 'OFF'} • ${hud.glitchIntensity > 0.35 ? t.signalGlitch : t.signalOk}`;
+    this.levelMetaEl.textContent = hud.isHiding
+      ? t.concealed
+      : hud.isCrouching
+        ? t.crouching
+        : hud.coopRoomCode
+          ? `PARTY ${hud.coopRoomCode}`
+          : '';
+    this.camTelemetryEl.textContent = `CELL ${hud.flashlightOn ? `${Math.round(hud.battery)}%` : 'OFF'}${hud.glitchIntensity > 0.35 ? ` • ${t.signalGlitch}` : ''}`;
 
     // Always-visible corner Quest / Objective indicator + connected task checklist (hidden if user clicked Skip during intro)
     const hideSkippedIntroText =
       (hud.prologueStage === 'intro' || hud.prologueStage === 'level0_landing') && Boolean(hud.introSkipped);
     const q = formatQuestText(hud, this.settings.language);
     const checklist = formatQuestSteps(hud, this.settings.language);
+    const questSig = `${q.label}|${checklist.steps.map((s) => `${s.label}:${s.done}`).join(',')}`;
+    const questChanged = Boolean(this.lastQuestSig) && this.lastQuestSig !== questSig;
+    this.lastQuestSig = questSig;
+
     this.questKickerEl.textContent = t.questCornerTitle;
     this.questTextEl.textContent = q.label;
     this.questBoxEl.className =
       'quest-corner' +
       (checklist.tone === 'ready' ? ' ready' : checklist.tone === 'boss' ? ' boss' : '') +
+      (questChanged ? ' updated' : '') +
       (hideSkippedIntroText ? ' hidden' : '');
     if (checklist.steps.length > 0 && !hideSkippedIntroText) {
       this.questStepsEl.classList.remove('hidden');
@@ -910,27 +926,45 @@ export class GameUI {
   }
 
   /**
-   * Persists active SaveData AND synchronizes the active SaveSlotRecord + checkpoint
-   * safely to localStorage & CrazyGames Data module without overwriting other slots.
+   * Persists active SaveData AND synchronizes only the matching Solo OR Party SaveSlotRecord
+   * without cross-contaminating Solo and Party progression.
+   * Party progression is also persisted authoritatively on the multiplayer backend.
    */
   persistActiveSave(): void {
-    writeSaveData(this.save);
-    try {
-      crazyGames.setDataItem('backrooms_archive_100_save_v1', JSON.stringify(this.save));
-    } catch {
-      // ignore
+    const coop = this.engine.getCoopState();
+    // Guests joining a friend's party follow the host's authoritative save without overwriting their own saves.
+    if (coop.active && !coop.isHost) {
+      return;
     }
 
-    const activeId = this.save.activeSlotId;
-    if (!activeId) return;
-    const slots = loadSaveSlots();
-    const existing = slots.find((s) => s.slotId === activeId);
-    if (!existing) return;
+    const activeId = (coop.active && coop.partySaveId) ? coop.partySaveId : this.save.activeSlotId;
+    if (!activeId) {
+      if (!coop.active) {
+        writeSaveData(this.save);
+        try {
+          crazyGames.setDataItem('backrooms_archive_100_solo_v3', JSON.stringify(this.save));
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
 
-    const coop = this.engine.getCoopState();
+    const soloHit = loadSoloSaveSlots().find((s) => s.slotId === activeId);
+    const partyHit = loadPartySaveSlots().find((s) => s.slotId === activeId);
+    const existing = coop.active ? partyHit : (soloHit ?? partyHit);
+    if (!existing) {
+      if (!coop.active) writeSaveData(this.save);
+      return;
+    }
+
+    const isParty = (existing.saveCategory ?? (existing.sessionMode === 'multiplayer' ? 'party' : 'solo')) === 'party';
+    // Prevent Solo state from writing to a Party slot or vice versa
+    if (coop.active && !isParty) return;
+
     const activeLvl = this.engine.getActiveLevelId();
     const cp = activeLvl >= 0 ? this.engine.captureCheckpoint() : null;
-    const members = coop.active
+    const members = isParty && coop.active
       ? coop.players.filter((p) => p.connected).map((p) => p.name)
       : existing.partyMembers;
 
@@ -947,16 +981,48 @@ export class GameUI {
       suitColor: this.save.suitColor ?? existing.saveData.suitColor ?? 'yellow',
     };
 
-    upsertSaveSlot({
+    const now = Date.now();
+    const updatedRecord = upsertSaveSlot({
       ...existing,
-      sessionMode: coop.active ? 'multiplayer' : existing.sessionMode,
+      saveCategory: isParty ? 'party' : 'solo',
+      sessionMode: isParty ? 'multiplayer' : 'singleplayer',
       hostName: this.save.playerName ?? existing.hostName,
       partyMembers: members,
-      partyRoomCode: coop.active ? coop.roomCode : existing.partyRoomCode,
+      partyRoomCode: isParty ? (coop.active ? coop.roomCode : existing.partyRoomCode) : undefined,
       saveData: nextSave,
       checkpoint: cp ?? existing.checkpoint,
-      lastPlayedAt: Date.now(),
+      lastPlayedAt: now,
     });
+
+    if (isParty) {
+      void saveAuthoritativePartyState(
+        {
+          saveId: updatedRecord.slotId,
+          partyCode: updatedRecord.partyRoomCode,
+          title: updatedRecord.slotName,
+          levelId: updatedRecord.saveData.currentLevel,
+          levelSeed: updatedRecord.checkpoint?.levelSeed ?? this.engine.getCurrentLevelSeed(),
+          playMode: updatedRecord.saveData.playMode,
+          elapsedSec: this.engine.getRunElapsed(),
+          checkpoint: updatedRecord.checkpoint ?? null,
+          updatedAt: now,
+        },
+        this.engine.getCoopTransport(),
+      );
+    } else {
+      writeSaveData(nextSave);
+      try {
+        crazyGames.setDataItem(
+          'backrooms_archive_100_solo_v3',
+          JSON.stringify({
+            ...nextSave,
+            soloSlots: loadSoloSaveSlots().slice(0, 6),
+          }),
+        );
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private applySaveSlotToActive(slot: SaveSlotRecord): void {
@@ -1038,16 +1104,18 @@ export class GameUI {
         if (this.engine.getCoopState().active) {
           this.engine.leaveCoopRoom();
         }
-        const savedSlots = loadSaveSlots();
-        const hasContinue = savedSlots.length > 0 || this.save.highestUnlocked > 1 || this.save.currentLevel > 1;
+        const hasContinue =
+          loadSoloSaveSlots().length > 0 ||
+          loadPartySaveSlots().length > 0 ||
+          this.save.highestUnlocked > 1 ||
+          this.save.currentLevel > 1;
         if (hasContinue) {
           this.showPlayScreen();
           return;
         }
         this.save.playMode = 'story';
         this.save.difficulty = 'survival';
-        const newSlot = createNewSaveSlot({
-          sessionMode: 'singleplayer',
+        const newSlot = createNewSoloSaveSlot({
           hostName: this.save.playerName ?? 'Operative',
           suitColor: this.save.suitColor ?? 'yellow',
           playMode: 'story',
@@ -1076,86 +1144,116 @@ export class GameUI {
     this.engine.loadLevelPreview(0);
     crazyGames.hideInviteButton();
 
-    const { slots, corrupted } = loadSaveSlotsResult();
-    const cardsHtml =
-      slots.length === 0
-        ? `<div class="side-dossier" style="text-align:center; padding:24px;">
-            <div style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);">NO SAVED TAPES FOUND IN ARCHIVE.</div>
-          </div>`
-        : slots
-            .map((slot) => {
-              const sData = slot.saveData;
-              const def = getLevelDefinition(Math.max(0, Math.min(30, sData.currentLevel)));
-              const isMp = slot.sessionMode === 'multiplayer';
-              const dtStr = new Date(slot.lastPlayedAt).toLocaleString(undefined, {
-                month: 'short',
-                day: 'numeric',
-                hour: '2-digit',
-                minute: '2-digit',
-              });
-              const cleared = sData.completedLevels.filter((id) => id >= 0 && id <= 30).length;
-              const objTxt =
-                slot.checkpoint && slot.checkpoint.levelId === sData.currentLevel && def.requiredFuses > 0
-                  ? ` • Objectives: ${slot.checkpoint.fusesCollected}/${def.requiredFuses}`
-                  : '';
-              const membersTxt = isMp
-                ? `Party: ${(slot.partyMembers.length > 0 ? slot.partyMembers : [slot.hostName]).map((m) => this.escapeHtml(m)).join(', ')}`
-                : `Operative: ${this.escapeHtml(slot.hostName)}`;
-              const isEditing = this.editingRenameSlotId === slot.slotId;
-              const isConfirmDel = this.pendingDeleteSlotId === slot.slotId;
+    const { corrupted } = loadSaveSlotsResult();
+    const soloSlots = loadSoloSaveSlots();
+    const partySlots = loadPartySaveSlots();
+    const isPartyTab = this.resumeCategoryTab === 'party';
+    const activeSlots = isPartyTab ? partySlots : soloSlots;
 
-              return `
-                <div class="save-slot-card ${isMp ? 'is-multiplayer' : ''}" data-slot-id="${slot.slotId}">
-                  <div class="save-slot-head">
-                    <div class="save-slot-title-wrap">
-                      ${
-                        isEditing
-                          ? `<input class="coop-input rename-slot-inp" data-rename-inp="${slot.slotId}" type="text" maxlength="28" value="${this.escapeHtml(slot.slotName)}" style="width:200px;padding:4px 8px;font-size:12px;" />
-                             <button class="btn btn-sm btn-primary" data-act="save-rename" data-id="${slot.slotId}" type="button">SAVE NAME</button>`
-                          : `<span class="save-slot-title">${this.escapeHtml(slot.slotName)}</span>`
-                      }
-                      <span class="save-badge ${isMp ? 'mp' : ''}">${isMp ? 'MULTIPLAYER PARTY' : 'SINGLEPLAYER'}</span>
-                      <span class="save-badge">CAMPAIGN</span>
-                    </div>
-                    <span style="font-family:var(--font-mono);font-size:10px;opacity:0.65;">${dtStr}</span>
-                  </div>
-                  <div class="save-slot-meta">
-                    <span><strong>${def.code}:</strong> ${this.escapeHtml(def.name)}</span>
-                    <span>Cleared: ${cleared}/31${objTxt}</span>
-                    <span>${membersTxt}</span>
-                  </div>
-                  <div class="save-slot-actions">
-                    <button class="btn btn-sm btn-primary" data-act="continue" data-id="${slot.slotId}" type="button">
-                      <span>CONTINUE GAME</span>
-                      <span class="btn-tag">${def.code}</span>
-                    </button>
-                    <button class="btn btn-sm" data-act="add-party" data-id="${slot.slotId}" type="button">
-                      <span>ADD PARTY MEMBERS</span>
-                      <span class="btn-tag">CO-OP 1–4</span>
-                    </button>
-                    ${
-                      !isEditing
-                        ? `<button class="btn btn-sm" data-act="rename" data-id="${slot.slotId}" type="button">RENAME</button>`
-                        : ''
-                    }
-                    <button class="btn btn-sm btn-danger" data-act="delete" data-id="${slot.slotId}" type="button">
-                      ${isConfirmDel ? 'CONFIRM DELETE' : 'DELETE'}
-                    </button>
-                  </div>
-                </div>
-              `;
-            })
-            .join('');
+    const renderCard = (slot: SaveSlotRecord) => {
+      const sData = slot.saveData;
+      const lvlNum = Math.max(0, Math.min(30, sData.currentLevel));
+      const def = getLevelDefinition(lvlNum);
+      const dtStr = new Date(slot.lastPlayedAt).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      const cleared = sData.completedLevels.filter((id) => id >= 0 && id <= 30).length;
+      const objTxt =
+        slot.checkpoint && slot.checkpoint.levelId === sData.currentLevel && def.requiredFuses > 0
+          ? ` • Objectives: ${slot.checkpoint.fusesCollected}/${def.requiredFuses}`
+          : '';
+      const membersTxt = isPartyTab
+        ? `Party: ${(slot.partyMembers.length > 0 ? slot.partyMembers : [slot.hostName]).map((m) => this.escapeHtml(m)).join(', ')}`
+        : `Operative: ${this.escapeHtml(slot.hostName)}`;
+      const isEditing = this.editingRenameSlotId === slot.slotId;
+      const isConfirmDel = this.pendingDeleteSlotId === slot.slotId;
+
+      return `
+        <div class="save-slot-card ${isPartyTab ? 'is-multiplayer' : ''}" data-slot-id="${slot.slotId}">
+          <div class="save-slot-head">
+            <div class="save-slot-title-wrap">
+              ${
+                isEditing
+                  ? `<input class="coop-input rename-slot-inp" data-rename-inp="${slot.slotId}" type="text" maxlength="28" value="${this.escapeHtml(slot.slotName)}" style="width:200px;padding:4px 8px;font-size:12px;" />
+                     <button class="btn btn-sm btn-primary" data-act="save-rename" data-id="${slot.slotId}" type="button">SAVE NAME</button>`
+                  : `<span class="save-slot-title">${this.escapeHtml(slot.slotName)}</span>`
+              }
+              <span class="save-badge ${isPartyTab ? 'mp' : ''}">${isPartyTab ? 'PARTY SAVE' : 'SOLO SAVE'}</span>
+              <span class="save-badge">${def.code}</span>
+            </div>
+            <span style="font-family:var(--font-mono);font-size:10px;opacity:0.65;">${dtStr}</span>
+          </div>
+          <div class="save-slot-meta">
+            <span><strong>Level ${lvlNum}:</strong> ${this.escapeHtml(def.name)}</span>
+            <span>Cleared: ${cleared}/31${objTxt}</span>
+            <span>${membersTxt}</span>
+          </div>
+          <div class="save-slot-actions">
+            ${
+              isPartyTab
+                ? `<button class="btn btn-sm btn-primary" data-act="resume-party" data-id="${slot.slotId}" type="button">
+                    <span>RESUME PARTY</span>
+                    <span class="btn-tag">INVITE & PLAY LVL ${lvlNum}</span>
+                  </button>`
+                : `<button class="btn btn-sm btn-primary" data-act="resume-solo" data-id="${slot.slotId}" type="button">
+                    <span>RESUME SOLO</span>
+                    <span class="btn-tag">LVL ${lvlNum}</span>
+                  </button>`
+            }
+            ${
+              !isEditing
+                ? `<button class="btn btn-sm" data-act="rename" data-id="${slot.slotId}" type="button">RENAME</button>`
+                : ''
+            }
+            <button class="btn btn-sm btn-danger" data-act="delete" data-id="${slot.slotId}" type="button">
+              ${isConfirmDel ? 'CONFIRM DELETE' : 'DELETE'}
+            </button>
+          </div>
+        </div>
+      `;
+    };
+
+    const cardsHtml =
+      activeSlots.length === 0
+        ? `<div class="side-dossier" style="text-align:center; padding:24px;">
+            <div style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);">
+              ${
+                isPartyTab
+                  ? 'NO PARTY GAMES SAVED YET. CREATE A NEW PARTY TO BEGIN A CO-OP CAMPAIGN.'
+                  : 'NO SOLO GAMES SAVED YET. START A NEW SOLO EXPEDITION TO SAVE YOUR PROGRESS.'
+              }
+            </div>
+          </div>`
+        : activeSlots.map(renderCard).join('');
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
         <div class="menu-shell" style="max-width:860px;">
           <div class="menu-header-bar">
             <div>
-              <div class="menu-kicker">M.E.G. ARCHIVE // SAVED SESSIONS</div>
-              <h2 class="menu-title">RESUME TAPE</h2>
+              <div class="menu-kicker">M.E.G. ARCHIVE // INDEPENDENT CAMPAIGN SAVES</div>
+              <h2 class="menu-title">SAVED GAMES</h2>
             </div>
-            <button class="btn btn-sm" id="btn-resume-back" type="button">← MENU</button>
+            <button class="btn btn-sm" id="btn-resume-back" type="button">← BACK</button>
+          </div>
+
+          <div class="save-tabs-bar">
+            <div class="save-tabs" role="tablist" aria-label="Save Categories">
+              <button class="save-tab ${!isPartyTab ? 'active' : ''}" id="tab-solo-games" type="button" role="tab" aria-selected="${!isPartyTab}">
+                SOLO GAMES (${soloSlots.length})
+              </button>
+              <button class="save-tab party-tab ${isPartyTab ? 'active' : ''}" id="tab-party-games" type="button" role="tab" aria-selected="${isPartyTab}">
+                PARTY GAMES (${partySlots.length})
+              </button>
+            </div>
+            ${
+              isPartyTab
+                ? `<button class="btn btn-sm btn-primary" id="btn-new-party-slot" type="button">+ CREATE NEW PARTY</button>`
+                : `<button class="btn btn-sm btn-primary" id="btn-new-solo-slot" type="button">+ NEW SOLO GAME</button>`
+            }
           </div>
 
           ${
@@ -1174,63 +1272,128 @@ export class GameUI {
     this.modalHost.querySelector('#btn-resume-back')?.addEventListener('click', () => {
       this.pendingDeleteSlotId = null;
       this.editingRenameSlotId = null;
-      this.showTitle();
+      this.showPlayScreen();
+    });
+
+    this.modalHost.querySelector('#tab-solo-games')?.addEventListener('click', () => {
+      this.resumeCategoryTab = 'solo';
+      this.pendingDeleteSlotId = null;
+      this.editingRenameSlotId = null;
+      this.showResumeScreen();
+    });
+
+    this.modalHost.querySelector('#tab-party-games')?.addEventListener('click', () => {
+      this.resumeCategoryTab = 'party';
+      this.pendingDeleteSlotId = null;
+      this.editingRenameSlotId = null;
+      this.showResumeScreen();
+    });
+
+    this.modalHost.querySelector('#btn-new-solo-slot')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.pendingSaveHostSlot = null;
+      const newSlot = createNewSoloSaveSlot({
+        hostName: this.save.playerName ?? 'Operative',
+        suitColor: this.save.suitColor ?? 'yellow',
+        playMode: 'story',
+        initialLevel: 0,
+        carryMetaFrom: this.save,
+      });
+      this.applySaveSlotToActive(newSlot);
+      this.save.playMode = 'story';
+      this.save.difficulty = 'survival';
+      this.engine.resetRunTimer();
+      this.setOverlayMode('hud');
+      this.engine.startLevel(-2, false);
+    });
+
+    this.modalHost.querySelector('#btn-new-party-slot')?.addEventListener('click', () => {
+      this.pendingSaveHostSlot = null;
+      this.selectedCoopStartLevel = 0;
+      this.returnToAfterModal = 'resume';
+      const code = this.engine.createCoopRoom(
+        this.save.playerName ?? 'Operative',
+        this.save.suitColor ?? 'yellow',
+        0,
+      );
+      this.showNotification(`Created new Party Lobby (${code})`);
+      this.showCoopLobby();
     });
 
     this.modalHost.querySelectorAll<HTMLButtonElement>('[data-act]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const act = btn.dataset.act;
         const id = btn.dataset.id ?? '';
-        const slot = slots.find((s) => s.slotId === id);
+        const slot = activeSlots.find((s) => s.slotId === id);
         if (!slot) return;
 
-        if (act === 'continue') {
+        if (act === 'resume-solo') {
           this.pendingDeleteSlotId = null;
           this.editingRenameSlotId = null;
           this.pendingSaveHostSlot = null;
+          if (this.engine.getCoopState().active) {
+            this.engine.leaveCoopRoom();
+          }
           this.applySaveSlotToActive(slot);
+          this.save.playMode = slot.saveData.playMode;
+          this.save.difficulty = slot.saveData.difficulty;
           this.engine.resetRunTimer();
           this.setOverlayMode('hud');
 
           const targetLvl = Math.max(0, Math.min(30, slot.saveData.currentLevel));
           const cp = slot.checkpoint && slot.checkpoint.levelId === targetLvl ? slot.checkpoint : null;
-          if (slot.sessionMode === 'multiplayer') {
-            const code = this.engine.createCoopRoom(
-              this.save.playerName ?? slot.hostName,
-              this.save.suitColor ?? slot.saveData.suitColor ?? 'yellow',
-              targetLvl,
-            );
-            this.engine.restoreHostSavedLobby(targetLvl, cp, cp?.levelSeed);
-            this.engine.startCoopRun(targetLvl, this.save.playMode, {
-              preserveSavedCheckpoint: Boolean(cp),
-              levelSeed: cp?.levelSeed,
-            });
-            this.showNotification(`Resumed ${slot.slotName} (Party ${code})`);
-          } else {
-            if (this.engine.getCoopState().active) this.engine.leaveCoopRoom();
-            this.engine.startLevel(targetLvl, false, false, cp?.levelSeed, cp);
-            this.showNotification(`Resumed ${slot.slotName}`);
-          }
+          this.engine.startLevel(targetLvl, false, false, cp?.levelSeed, cp);
+          this.showNotification(`Resumed ${slot.slotName} (Level ${targetLvl})`);
           return;
         }
 
-        if (act === 'add-party') {
-          this.pendingDeleteSlotId = null;
-          this.editingRenameSlotId = null;
-          this.applySaveSlotToActive(slot);
-          const targetLvl = Math.max(0, Math.min(30, slot.saveData.currentLevel));
-          const cp = slot.checkpoint && slot.checkpoint.levelId === targetLvl ? slot.checkpoint : null;
-          this.selectedCoopStartLevel = targetLvl;
-          this.pendingSaveHostSlot = slot;
-          this.returnToAfterModal = 'resume';
-          const code = this.engine.createCoopRoom(
-            this.save.playerName ?? slot.hostName,
-            this.save.suitColor ?? slot.saveData.suitColor ?? 'yellow',
-            targetLvl,
-          );
-          this.engine.restoreHostSavedLobby(targetLvl, cp, cp?.levelSeed);
-          this.showNotification(`Opened ${slot.slotName} Party Lobby (${code})`);
-          this.showCoopLobby();
+        if (act === 'resume-party') {
+          void (async () => {
+            this.pendingDeleteSlotId = null;
+            this.editingRenameSlotId = null;
+            let resolvedSlot = slot;
+            const backendRec = await loadAuthoritativePartyState(
+              slot.slotId,
+              slot.partyRoomCode,
+              this.engine.getCoopTransport(),
+            );
+            if (backendRec && backendRec.updatedAt >= slot.lastPlayedAt) {
+              const mergedSave: SaveData = {
+                ...slot.saveData,
+                currentLevel: backendRec.levelId,
+                highestUnlocked: Math.max(slot.saveData.highestUnlocked, backendRec.levelId),
+                playMode: backendRec.playMode ?? slot.saveData.playMode,
+              };
+              resolvedSlot = upsertSaveSlot({
+                ...slot,
+                saveCategory: 'party',
+                sessionMode: 'multiplayer',
+                saveData: mergedSave,
+                checkpoint: backendRec.checkpoint ?? slot.checkpoint,
+                lastPlayedAt: backendRec.updatedAt,
+              });
+            }
+
+            this.applySaveSlotToActive(resolvedSlot);
+            const targetLvl = Math.max(0, Math.min(30, resolvedSlot.saveData.currentLevel));
+            const cp =
+              resolvedSlot.checkpoint && resolvedSlot.checkpoint.levelId === targetLvl
+                ? resolvedSlot.checkpoint
+                : null;
+            this.selectedCoopStartLevel = targetLvl;
+            this.pendingSaveHostSlot = resolvedSlot;
+            this.returnToAfterModal = 'resume';
+            const code = this.engine.createCoopRoom(
+              this.save.playerName ?? resolvedSlot.hostName,
+              this.save.suitColor ?? resolvedSlot.saveData.suitColor ?? 'yellow',
+              targetLvl,
+            );
+            this.engine.restoreHostSavedLobby(targetLvl, cp, cp?.levelSeed, resolvedSlot.slotId);
+            this.showNotification(`Resumed ${resolvedSlot.slotName} (Level ${targetLvl}) — Invite friends with Code ${code}`);
+            this.showCoopLobby();
+          })();
           return;
         }
 
@@ -1280,9 +1443,11 @@ export class GameUI {
     const t = getUiStrings(this.settings.language);
     this.save.playMode = 'story';
     this.save.difficulty = 'survival';
-    const savedSlots = loadSaveSlots();
-    const canContinue = savedSlots.length > 0 || this.save.highestUnlocked > 1 || this.save.currentLevel > 1;
-    const resumeLevel = Math.max(0, Math.min(30, this.save.currentLevel || this.save.highestUnlocked));
+    const soloSlots = loadSoloSaveSlots();
+    const partySlots = loadPartySaveSlots();
+    const latestSolo = soloSlots.find((s) => s.slotId === this.save.activeSlotId) ?? soloSlots[0] ?? null;
+    const canContinueSolo = Boolean(latestSolo);
+    const resumeLevel = latestSolo ? Math.max(0, Math.min(30, latestSolo.saveData.currentLevel)) : 0;
     const resumeDef = getLevelDefinition(resumeLevel);
     const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
     const mySpec = SUIT_COLOR_CATALOG[myColor] ?? SUIT_COLOR_CATALOG.yellow;
@@ -1310,43 +1475,39 @@ export class GameUI {
           <div class="play-hub-grid">
             <div class="play-pillar">
               <div>
-                <div class="menu-kicker">SOLO ARCHIVE</div>
+                <div class="menu-kicker">SOLO GAMES</div>
                 <h3 class="play-pillar-title">SINGLEPLAYER</h3>
                 <p class="play-pillar-desc">
-                  Explore Levels 0–30 alone or begin in Oakridge Residence. Collect keys/breakers, survive entities, and reach the exit.
+                  Explore Levels 0–30 alone. Solo saves remain strictly separated from multiplayer Party campaigns.
                 </p>
               </div>
 
               <div class="btn-stack">
                 ${
-                  canContinue
+                  canContinueSolo
                     ? `<button class="btn btn-primary" id="btn-sp-continue" type="button">
-                        <span>CONTINUE (${resumeDef.code})</span>
+                        <span>CONTINUE SOLO (${resumeDef.code})</span>
                         <span class="btn-tag">RESUME</span>
                       </button>`
                     : ''
                 }
-                <button class="btn ${!canContinue ? 'btn-primary' : ''}" id="btn-sp-new" type="button">
-                  <span>NEW STORY (PROLOGUE)</span>
+                <button class="btn ${!canContinueSolo ? 'btn-primary' : ''}" id="btn-sp-new" type="button">
+                  <span>NEW SOLO GAME</span>
                   <span class="btn-tag">INTRO → LVL 0</span>
                 </button>
-                ${
-                  savedSlots.length > 0
-                    ? `<button class="btn" id="btn-sp-saves" type="button">
-                        <span>SAVED TAPES (${savedSlots.length})</span>
-                        <span class="btn-tag">ARCHIVE</span>
-                      </button>`
-                    : ''
-                }
+                <button class="btn" id="btn-sp-saves" type="button">
+                  <span>SOLO SAVED GAMES (${soloSlots.length})</span>
+                  <span class="btn-tag">SOLO SLOTS</span>
+                </button>
               </div>
             </div>
 
             <div class="play-pillar">
               <div>
-                <div class="menu-kicker">SQUAD UPLINK // MAX 4</div>
+                <div class="menu-kicker">PARTY GAMES // MAX 4</div>
                 <h3 class="play-pillar-title">MULTIPLAYER PARTY</h3>
                 <p class="play-pillar-desc">
-                  Create a 1–4 operative party with a shareable Party Code, customize your Hazmat PPE suit, and survive shared levels together.
+                  Host a new Party or resume an existing Party save, invite friends to your exact level, and keep shared progression synced.
                 </p>
               </div>
 
@@ -1366,9 +1527,17 @@ export class GameUI {
                         <span class="btn-tag">${coop.players.filter((p) => p.connected).length}/4</span>
                       </button>`
                     : `<button class="btn btn-primary" id="btn-mp-create-party" type="button">
-                        <span>CREATE PARTY</span>
+                        <span>CREATE NEW PARTY</span>
                         <span class="btn-tag">HOST 1–4</span>
                       </button>
+                      ${
+                        partySlots.length > 0
+                          ? `<button class="btn" id="btn-mp-party-saves" type="button">
+                              <span>PARTY SAVED GAMES (${partySlots.length})</span>
+                              <span class="btn-tag">RESUME PARTY</span>
+                            </button>`
+                          : ''
+                      }
                       <button class="btn" id="btn-mp-join-party" type="button">
                         <span>JOIN PARTY</span>
                         <span class="btn-tag">ENTER CODE</span>
@@ -1398,6 +1567,14 @@ export class GameUI {
     });
 
     this.modalHost.querySelector('#btn-sp-saves')?.addEventListener('click', () => {
+      this.resumeCategoryTab = 'solo';
+      this.pendingDeleteSlotId = null;
+      this.editingRenameSlotId = null;
+      this.showResumeScreen();
+    });
+
+    this.modalHost.querySelector('#btn-mp-party-saves')?.addEventListener('click', () => {
+      this.resumeCategoryTab = 'party';
       this.pendingDeleteSlotId = null;
       this.editingRenameSlotId = null;
       this.showResumeScreen();
@@ -1408,26 +1585,18 @@ export class GameUI {
         this.engine.leaveCoopRoom();
       }
       this.pendingSaveHostSlot = null;
-      const slots = loadSaveSlots();
-      const latest = slots.find((s) => s.slotId === this.save.activeSlotId) ?? slots[0];
+      const latest = loadSoloSaveSlots().find((s) => s.slotId === this.save.activeSlotId) ?? loadSoloSaveSlots()[0];
       if (latest) {
         this.applySaveSlotToActive(latest);
-        this.save.playMode = 'story';
-        this.save.difficulty = 'survival';
+        this.save.playMode = latest.saveData.playMode;
+        this.save.difficulty = latest.saveData.difficulty;
         const targetLvl = Math.max(0, Math.min(30, latest.saveData.currentLevel));
         const cp = latest.checkpoint && latest.checkpoint.levelId === targetLvl ? latest.checkpoint : null;
         this.engine.resetRunTimer();
         this.setOverlayMode('hud');
         this.engine.startLevel(targetLvl, false, false, cp?.levelSeed, cp);
         this.showNotification(`Resumed ${latest.slotName}`);
-        return;
       }
-      this.save.playMode = 'story';
-      this.save.difficulty = 'survival';
-      writeSaveData(this.save);
-      this.engine.updateSaveRef(this.save);
-      this.setOverlayMode('hud');
-      this.engine.startLevel(resumeLevel, true, false);
     });
 
     this.modalHost.querySelector('#btn-sp-new')?.addEventListener('click', () => {
@@ -1437,8 +1606,7 @@ export class GameUI {
       this.pendingSaveHostSlot = null;
       this.save.playMode = 'story';
       this.save.difficulty = 'survival';
-      const newSlot = createNewSaveSlot({
-        sessionMode: 'singleplayer',
+      const newSlot = createNewSoloSaveSlot({
         hostName: this.save.playerName ?? 'Operative',
         suitColor: this.save.suitColor ?? 'yellow',
         playMode: 'story',
@@ -2036,9 +2204,17 @@ export class GameUI {
                     <div class="party-success-box ${this.inviteFeedbackMsg ? '' : 'hidden'}" id="coop-invite-feedback">${this.escapeHtml(this.inviteFeedbackMsg)}</div>`
                   : `<div style="display:flex;flex-direction:column;gap:8px;">
                       <button class="btn btn-primary" id="btn-coop-create" type="button">
-                        <span>CREATE PRIVATE LOBBY (1–4 PLAYERS)</span>
+                        <span>CREATE NEW PARTY LOBBY (1–4 PLAYERS)</span>
                         <span class="btn-tag">HOST</span>
                       </button>
+                      ${
+                        loadPartySaveSlots().length > 0
+                          ? `<button class="btn" id="btn-coop-open-party-saves" type="button">
+                              <span>RESUME PARTY SAVE (${loadPartySaveSlots().length})</span>
+                              <span class="btn-tag">PARTY GAMES</span>
+                            </button>`
+                          : ''
+                      }
                       <button class="btn" id="btn-coop-open-join" type="button">
                         <span>JOIN PARTY WITH CODE</span>
                         <span class="btn-tag">ENTER CODE</span>
@@ -2156,6 +2332,13 @@ export class GameUI {
       this.showCoopLobby();
     });
 
+    this.modalHost.querySelector('#btn-coop-open-party-saves')?.addEventListener('click', () => {
+      this.resumeCategoryTab = 'party';
+      this.pendingDeleteSlotId = null;
+      this.editingRenameSlotId = null;
+      this.showResumeScreen();
+    });
+
     this.modalHost.querySelector('#btn-coop-open-join')?.addEventListener('click', () => {
       this.joinErrorMsg = '';
       this.showJoinPartyModal();
@@ -2252,14 +2435,31 @@ export class GameUI {
         this.applySaveSlotToActive(slot);
         this.save.playMode = mode;
         this.save.difficulty = 'survival';
-        upsertSaveSlot({
+        const now = Date.now();
+        const savedParty = upsertSaveSlot({
           ...slot,
+          saveCategory: 'party',
           sessionMode: 'multiplayer',
           partyMembers: memberNames,
           partyRoomCode: activeCoop.roomCode,
-          lastPlayedAt: Date.now(),
+          lastPlayedAt: now,
         });
+        this.engine.setCoopPartySaveId(savedParty.slotId);
         this.engine.updateSaveRef(this.save);
+        void saveAuthoritativePartyState(
+          {
+            saveId: savedParty.slotId,
+            partyCode: activeCoop.roomCode,
+            title: savedParty.slotName,
+            levelId: savedParty.saveData.currentLevel,
+            levelSeed: savedParty.checkpoint?.levelSeed ?? this.engine.getCurrentLevelSeed(),
+            playMode: mode,
+            elapsedSec: 0,
+            checkpoint: savedParty.checkpoint ?? null,
+            updatedAt: now,
+          },
+          this.engine.getCoopTransport(),
+        );
         this.engine.resetRunTimer();
         this.setOverlayMode('hud');
         this.engine.startCoopRun(slot.saveData.currentLevel, mode, {
@@ -2270,8 +2470,7 @@ export class GameUI {
       }
 
       const startLvl = Math.max(0, this.selectedCoopStartLevel);
-      const newSlot = createNewSaveSlot({
-        sessionMode: 'multiplayer',
+      const newSlot = createNewPartySaveSlot({
         hostName: this.save.playerName ?? 'Operative',
         suitColor: this.save.suitColor ?? 'yellow',
         playMode: mode,
@@ -2281,11 +2480,26 @@ export class GameUI {
         carryMetaFrom: this.save,
       });
       this.applySaveSlotToActive(newSlot);
+      this.engine.setCoopPartySaveId(newSlot.slotId);
       this.save.playMode = mode;
       this.save.difficulty = 'survival';
       this.engine.resetRunTimer();
       this.setOverlayMode('hud');
       this.engine.startCoopRun(startLvl, mode);
+      void saveAuthoritativePartyState(
+        {
+          saveId: newSlot.slotId,
+          partyCode: activeCoop.roomCode,
+          title: newSlot.slotName,
+          levelId: startLvl,
+          levelSeed: this.engine.getCurrentLevelSeed(),
+          playMode: mode,
+          elapsedSec: 0,
+          checkpoint: null,
+          updatedAt: Date.now(),
+        },
+        this.engine.getCoopTransport(),
+      );
     });
 
     // Optional manual cross-device WebRTC P2P relay buttons

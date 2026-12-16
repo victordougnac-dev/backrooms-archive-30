@@ -1,4 +1,11 @@
 import * as THREE from 'three';
+import {
+  bumpToNormalMap,
+  getBiomeMaterials,
+  getOrganicGrainTile,
+  getWaterBumpTexture,
+  toTexture,
+} from './TextureFactory.ts';
 
 export interface FallShaftController {
   readonly group: THREE.Group;
@@ -12,15 +19,24 @@ export interface FallShaftController {
 }
 
 interface ShaftTextureCache {
-  yellowWallpaper: THREE.CanvasTexture;
-  wallpaperNormal: THREE.CanvasTexture;
-  carpet: THREE.CanvasTexture;
-  carpetNormal: THREE.CanvasTexture;
-  ceilingTile: THREE.CanvasTexture;
-  concrete: THREE.CanvasTexture;
-  hotelPaper: THREE.CanvasTexture;
-  poolTile: THREE.CanvasTexture;
+  yellowWallpaper: THREE.Texture | null;
+  wallpaperNormal: THREE.Texture | null;
+  wallpaperRough: THREE.Texture | null;
+  carpet: THREE.Texture | null;
+  carpetNormal: THREE.Texture | null;
+  carpetRough: THREE.Texture | null;
+  ceilingTile: THREE.Texture | null;
+  ceilingNormal: THREE.Texture | null;
+  ceilingRough: THREE.Texture | null;
+  concrete: THREE.Texture | null;
+  concreteNormal: THREE.Texture | null;
+  concreteRough: THREE.Texture | null;
+  hotelPaper: THREE.Texture | null;
+  hotelNormal: THREE.Texture | null;
+  poolTile: THREE.Texture | null;
+  poolNormal: THREE.Texture | null;
   subfloorWood: THREE.CanvasTexture;
+  subfloorWoodNormal: THREE.CanvasTexture;
 }
 
 let cachedTextures: ShaftTextureCache | null = null;
@@ -35,186 +51,86 @@ function makeTexCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderin
   return [c, ctx];
 }
 
-function finalizeTex(c: HTMLCanvasElement, rx = 2, ry = 2, srgb = true): THREE.CanvasTexture {
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = THREE.RepeatWrapping;
-  t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(rx, ry);
-  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  t.anisotropy = 8;
-  t.needsUpdate = true;
-  return t;
-}
-
 function getShaftTextures(): ShaftTextureCache | null {
   if (cachedTextures) return cachedTextures;
   if (typeof document === 'undefined') return null;
 
-  // 1. Yellow Backrooms Wallpaper (moist seams, faint vertical motif, damp base water-staining)
-  const wpPair = makeTexCanvas(256, 256);
-  const wpNormPair = makeTexCanvas(256, 256);
-  const cpPair = makeTexCanvas(256, 256);
-  const cpNormPair = makeTexCanvas(256, 256);
-  const clPair = makeTexCanvas(256, 256);
-  const cnPair = makeTexCanvas(256, 256);
-  const htPair = makeTexCanvas(256, 256);
-  const plPair = makeTexCanvas(256, 256);
-  const wdPair = makeTexCanvas(256, 256);
+  // Reuse the EXACT playable Level 0, Industrial Concrete, Hotel & Poolrooms 1024px triple-map PBR materials
+  const l0 = getBiomeMaterials('lobby', 'office_maze', 0xc2b26d, 0x8d7b4b, 0xbab49e, 0, 'high');
+  const l1 = getBiomeMaterials('warehouse', 'warehouse', 0x5c636b, 0x45494e, 0x3b4046, 1, 'high');
+  const l5 = getBiomeMaterials('hotel', 'hotel', 0x62483d, 0x4b2429, 0x4c372d, 5, 'medium');
+  const pl = getBiomeMaterials('poolrooms', 'poolrooms', 0xdcebed, 0xc3e1e4, 0xd8eaec, 12, 'medium');
 
-  if (!wpPair || !wpNormPair || !cpPair || !cpNormPair || !clPair || !cnPair || !htPair || !plPair || !wdPair) {
-    return null;
-  }
+  const wdPair = makeTexCanvas(512, 512);
+  const wdBumpPair = makeTexCanvas(512, 512);
+  if (!wdPair || !wdBumpPair) return null;
 
-  // Wallpaper albedo & normal
-  {
-    const [, ctx] = wpPair;
-    const [, nctx] = wpNormPair;
-    ctx.fillStyle = '#c4b46c';
-    ctx.fillRect(0, 0, 256, 256);
-    nctx.fillStyle = 'rgb(128,128,255)';
-    nctx.fillRect(0, 0, 256, 256);
-    // Vertical wallpaper stripes & chevron arrows
-    for (let x = 0; x < 256; x += 32) {
-      ctx.fillStyle = 'rgba(138, 120, 56, 0.24)';
-      ctx.fillRect(x, 0, 12, 256);
-      ctx.fillStyle = 'rgba(72, 62, 28, 0.22)';
-      ctx.fillRect(x, 0, 2, 256);
-      nctx.fillStyle = 'rgb(112,128,255)';
-      nctx.fillRect(x, 0, 3, 256);
-      ctx.strokeStyle = 'rgba(98, 86, 36, 0.25)';
-      ctx.lineWidth = 2;
-      for (let y = 12; y < 256; y += 36) {
-        ctx.beginPath();
-        ctx.moveTo(x + 16, y);
-        ctx.lineTo(x + 24, y + 10);
-        ctx.lineTo(x + 16, y + 20);
-        ctx.stroke();
-      }
-    }
-    // Moisture staining & plaster blotches
-    for (let i = 0; i < 45; i++) {
-      const rx = (i * 53) % 256;
-      const ry = (i * 97) % 256;
-      const gr = ctx.createRadialGradient(rx, ry, 2, rx, ry, 26);
-      gr.addColorStop(0, 'rgba(74, 62, 30, 0.20)');
-      gr.addColorStop(1, 'rgba(74, 62, 30, 0)');
-      ctx.fillStyle = gr;
-      ctx.fillRect(rx - 28, ry - 28, 56, 56);
-    }
-  }
-
-  // Moist fiber carpet albedo & normal
-  {
-    const [, ctx] = cpPair;
-    const [, nctx] = cpNormPair;
-    ctx.fillStyle = '#927f4d';
-    ctx.fillRect(0, 0, 256, 256);
-    nctx.fillStyle = 'rgb(128,128,255)';
-    nctx.fillRect(0, 0, 256, 256);
-    for (let i = 0; i < 2400; i++) {
-      const px = (i * 73) % 256;
-      const py = (i * 139) % 256;
-      ctx.fillStyle = i % 3 === 0 ? 'rgba(60, 50, 26, 0.28)' : 'rgba(182, 162, 108, 0.22)';
-      ctx.fillRect(px, py, 2, 3);
-      nctx.fillStyle = i % 2 === 0 ? 'rgb(142,118,248)' : 'rgb(112,138,248)';
-      nctx.fillRect(px, py, 2, 2);
-    }
-  }
-
-  // Acoustic ceiling tiles
-  {
-    const [, ctx] = clPair;
-    ctx.fillStyle = '#cac6b8';
-    ctx.fillRect(0, 0, 256, 256);
-    ctx.strokeStyle = '#7e7c72';
-    ctx.lineWidth = 4;
-    for (let x = 0; x <= 256; x += 64) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, 256);
-      ctx.stroke();
-    }
-    for (let y = 0; y <= 256; y += 64) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(256, y);
-      ctx.stroke();
-    }
-    for (let i = 0; i < 600; i++) {
-      ctx.fillStyle = 'rgba(55,52,44,0.22)';
-      ctx.fillRect((i * 41) % 256, (i * 83) % 256, 2, 2);
-    }
-  }
-
-  // Industrial poured concrete & water streaks
-  {
-    const [, ctx] = cnPair;
-    ctx.fillStyle = '#53585e';
-    ctx.fillRect(0, 0, 256, 256);
-    for (let i = 0; i < 900; i++) {
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(30,34,38,0.22)' : 'rgba(115,120,125,0.16)';
-      ctx.fillRect((i * 37) % 256, (i * 61) % 256, 3, 4);
-    }
-    ctx.fillStyle = 'rgba(26, 28, 30, 0.35)';
-    ctx.fillRect(0, 126, 256, 3);
-    ctx.fillRect(0, 252, 256, 4);
-  }
-
-  // Uncanny burgundy-tan hotel corridor paper
-  {
-    const [, ctx] = htPair;
-    ctx.fillStyle = '#62483d';
-    ctx.fillRect(0, 0, 256, 256);
-    for (let x = 0; x < 256; x += 24) {
-      ctx.fillStyle = x % 48 === 0 ? 'rgba(110, 74, 58, 0.45)' : 'rgba(46, 31, 26, 0.38)';
-      ctx.fillRect(x, 0, 10, 256);
-    }
-    ctx.fillStyle = '#332219';
-    ctx.fillRect(0, 196, 256, 60);
-  }
-
-  // Ceramic Poolrooms tile
-  {
-    const [, ctx] = plPair;
-    ctx.fillStyle = '#dcebed';
-    ctx.fillRect(0, 0, 256, 256);
-    ctx.strokeStyle = '#6f9ba2';
-    ctx.lineWidth = 3;
-    for (let g = 0; g <= 256; g += 32) {
-      ctx.beginPath();
-      ctx.moveTo(g, 0);
-      ctx.lineTo(g, 256);
-      ctx.moveTo(0, g);
-      ctx.lineTo(256, g);
-      ctx.stroke();
-    }
-  }
-
-  // Aged hardwood & subfloor joists
+  // Aged hardwood joists & splintered apartment subfloor (`512px` with grain + relief)
   {
     const [, ctx] = wdPair;
+    const [, bctx] = wdBumpPair;
     ctx.fillStyle = '#5c412c';
-    ctx.fillRect(0, 0, 256, 256);
-    for (let y = 0; y < 256; y += 28) {
-      ctx.fillStyle = y % 56 === 0 ? 'rgba(42, 27, 16, 0.4)' : 'rgba(112, 82, 54, 0.25)';
-      ctx.fillRect(0, y, 256, 26);
-      ctx.fillStyle = 'rgba(24, 16, 10, 0.55)';
-      ctx.fillRect(0, y + 26, 256, 2);
+    ctx.fillRect(0, 0, 512, 512);
+    bctx.fillStyle = 'rgb(142, 142, 142)';
+    bctx.fillRect(0, 0, 512, 512);
+    const grain = getOrganicGrainTile();
+    ctx.save();
+    ctx.globalAlpha = 0.16;
+    ctx.drawImage(grain, 0, 0, 512, 512);
+    ctx.restore();
+    for (let y = 0; y < 512; y += 44) {
+      const alt = (Math.floor(y / 44) % 3) - 1;
+      ctx.fillStyle = alt > 0 ? 'rgba(116, 86, 58, 0.34)' : alt < 0 ? 'rgba(42, 27, 16, 0.36)' : 'rgba(72, 50, 32, 0.25)';
+      ctx.fillRect(0, y, 512, 41);
+      ctx.fillStyle = 'rgba(20, 13, 8, 0.72)';
+      ctx.fillRect(0, y + 41, 512, 3);
+      bctx.fillStyle = 'rgb(64, 64, 64)';
+      bctx.fillRect(0, y + 41, 512, 3);
     }
   }
 
   cachedTextures = {
-    yellowWallpaper: finalizeTex(wpPair[0], 3, 2, true),
-    wallpaperNormal: finalizeTex(wpNormPair[0], 3, 2, false),
-    carpet: finalizeTex(cpPair[0], 4, 4, true),
-    carpetNormal: finalizeTex(cpNormPair[0], 4, 4, false),
-    ceilingTile: finalizeTex(clPair[0], 3, 3, true),
-    concrete: finalizeTex(cnPair[0], 2, 2, true),
-    hotelPaper: finalizeTex(htPair[0], 3, 2, true),
-    poolTile: finalizeTex(plPair[0], 3, 3, true),
-    subfloorWood: finalizeTex(wdPair[0], 2, 2, true),
+    yellowWallpaper: l0.wall.map,
+    wallpaperNormal: l0.wall.normalMap,
+    wallpaperRough: l0.wall.roughnessMap,
+    carpet: l0.floor.map,
+    carpetNormal: l0.floor.normalMap,
+    carpetRough: l0.floor.roughnessMap,
+    ceilingTile: l0.ceiling.map,
+    ceilingNormal: l0.ceiling.normalMap,
+    ceilingRough: l0.ceiling.roughnessMap,
+    concrete: l1.wall.map,
+    concreteNormal: l1.wall.normalMap,
+    concreteRough: l1.wall.roughnessMap,
+    hotelPaper: l5.wall.map,
+    hotelNormal: l5.wall.normalMap,
+    poolTile: pl.wall.map,
+    poolNormal: pl.wall.normalMap,
+    subfloorWood: toTexture(wdPair[0], true, 1, 1),
+    subfloorWoodNormal: bumpToNormalMap(wdBumpPair[0], 1.8),
   };
   return cachedTextures;
+}
+
+function scaleShaftBoxUvs(geo: THREE.BoxGeometry, sx: number, sy: number, sz: number, uvMeters = 3.2): void {
+  const uvAttr = geo.getAttribute('uv') as THREE.BufferAttribute | undefined;
+  const normAttr = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+  if (!uvAttr || !normAttr) return;
+  for (let i = 0; i < uvAttr.count; i++) {
+    const nx = Math.abs(normAttr.getX(i));
+    const ny = Math.abs(normAttr.getY(i));
+    let uScale = sx;
+    let vScale = sy;
+    if (nx > 0.5) {
+      uScale = sz;
+      vScale = sy;
+    } else if (ny > 0.5) {
+      uScale = sx;
+      vScale = sz;
+    }
+    uvAttr.setXY(i, (uvAttr.getX(i) * uScale) / uvMeters, (uvAttr.getY(i) * vScale) / uvMeters);
+  }
+  uvAttr.needsUpdate = true;
 }
 
 export function buildFirstPersonFallShaft(centerX = 0, centerZ = 0): FallShaftController {
@@ -224,64 +140,111 @@ export function buildFirstPersonFallShaft(centerX = 0, centerZ = 0): FallShaftCo
 
   const tex = getShaftTextures();
 
-  // Materials (vertexColors NOT used so all BoxGeometry/CylinderGeometry render richly!)
+  // Materials (vertexColors NOT set so BoxGeometry renders identically to playable Level 0/1/5/Poolrooms)
   const woodMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.subfloorWood } : {}),
+    ...(tex ? { map: tex.subfloorWood, normalMap: tex.subfloorWoodNormal, normalScale: new THREE.Vector2(0.75, 0.75) } : {}),
     color: 0xffffff,
-    roughness: 0.78,
+    roughness: 0.76,
+    envMapIntensity: 0.35,
   });
   if (!tex) woodMat.color.setHex(0x5c412c);
 
   const yellowWallMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.yellowWallpaper, normalMap: tex.wallpaperNormal, normalScale: new THREE.Vector2(0.7, 0.7) } : {}),
+    ...(tex
+      ? {
+          map: tex.yellowWallpaper,
+          normalMap: tex.wallpaperNormal,
+          normalScale: new THREE.Vector2(0.82, 0.82),
+          roughnessMap: tex.wallpaperRough,
+        }
+      : {}),
     color: 0xffffff,
-    roughness: 0.90,
+    roughness: 0.94,
+    metalness: 0.03,
+    envMapIntensity: 0.36,
   });
   if (!tex) yellowWallMat.color.setHex(0xc4b46c);
 
   const dampCarpetMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.carpet, normalMap: tex.carpetNormal, normalScale: new THREE.Vector2(0.8, 0.8) } : {}),
+    ...(tex
+      ? {
+          map: tex.carpet,
+          normalMap: tex.carpetNormal,
+          normalScale: new THREE.Vector2(0.92, 0.92),
+          roughnessMap: tex.carpetRough,
+        }
+      : {}),
     color: 0xffffff,
-    roughness: 0.95,
+    roughness: 0.96,
+    metalness: 0.02,
+    envMapIntensity: 0.34,
   });
   if (!tex) dampCarpetMat.color.setHex(0x927f4d);
 
   const ceilingTileMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.ceilingTile } : {}),
+    ...(tex
+      ? {
+          map: tex.ceilingTile,
+          normalMap: tex.ceilingNormal,
+          normalScale: new THREE.Vector2(0.72, 0.72),
+          roughnessMap: tex.ceilingRough,
+        }
+      : {}),
     color: 0xffffff,
-    roughness: 0.90,
+    roughness: 0.92,
+    envMapIntensity: 0.38,
   });
   if (!tex) ceilingTileMat.color.setHex(0xcac6b8);
 
   const concreteMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.concrete } : {}),
+    ...(tex
+      ? {
+          map: tex.concrete,
+          normalMap: tex.concreteNormal,
+          normalScale: new THREE.Vector2(0.85, 0.85),
+          roughnessMap: tex.concreteRough,
+        }
+      : {}),
     color: 0xffffff,
     roughness: 0.88,
+    metalness: 0.08,
+    envMapIntensity: 0.40,
   });
   if (!tex) concreteMat.color.setHex(0x53585e);
 
   const hotelWallMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.hotelPaper } : {}),
+    ...(tex ? { map: tex.hotelPaper, normalMap: tex.hotelNormal, normalScale: new THREE.Vector2(0.78, 0.78) } : {}),
     color: 0xffffff,
     roughness: 0.84,
+    envMapIntensity: 0.38,
   });
   if (!tex) hotelWallMat.color.setHex(0x62483d);
 
   const poolTileMat = new THREE.MeshStandardMaterial({
-    ...(tex ? { map: tex.poolTile } : {}),
+    ...(tex ? { map: tex.poolTile, normalMap: tex.poolNormal, normalScale: new THREE.Vector2(0.75, 0.75) } : {}),
     color: 0xffffff,
-    roughness: 0.34,
+    roughness: 0.36,
     metalness: 0.08,
+    envMapIntensity: 0.85,
   });
   if (!tex) poolTileMat.color.setHex(0xdcebed);
 
-  const steelDuctMat = new THREE.MeshStandardMaterial({ color: 0x6f7782, roughness: 0.42, metalness: 0.68 });
-  const darkIronMat = new THREE.MeshStandardMaterial({ color: 0x262930, roughness: 0.55, metalness: 0.65 });
-  const rustPipeMat = new THREE.MeshStandardMaterial({ color: 0x5f3828, roughness: 0.74, metalness: 0.38 });
-  const copperPipeMat = new THREE.MeshStandardMaterial({ color: 0x8d5236, roughness: 0.36, metalness: 0.78 });
-  const trimWoodMat = new THREE.MeshStandardMaterial({ color: 0x3b2a1e, roughness: 0.58 });
-  const burgundyCarpetMat = new THREE.MeshStandardMaterial({ color: 0x4b2429, roughness: 0.92 });
-  const poolWaterMat = new THREE.MeshStandardMaterial({ color: 0x2f8e9d, roughness: 0.14, metalness: 0.16, transparent: true, opacity: 0.84 });
+  const steelDuctMat = new THREE.MeshStandardMaterial({ color: 0x6f7782, roughness: 0.42, metalness: 0.68, envMapIntensity: 0.75 });
+  const darkIronMat = new THREE.MeshStandardMaterial({ color: 0x262930, roughness: 0.55, metalness: 0.65, envMapIntensity: 0.65 });
+  const rustPipeMat = new THREE.MeshStandardMaterial({ color: 0x5f3828, roughness: 0.74, metalness: 0.38, envMapIntensity: 0.45 });
+  const copperPipeMat = new THREE.MeshStandardMaterial({ color: 0x8d5236, roughness: 0.36, metalness: 0.78, envMapIntensity: 0.82 });
+  const trimWoodMat = new THREE.MeshStandardMaterial({ color: 0x3b2a1e, roughness: 0.58, envMapIntensity: 0.42 });
+  const burgundyCarpetMat = new THREE.MeshStandardMaterial({ color: 0x4b2429, roughness: 0.92, envMapIntensity: 0.30 });
+  const poolWaterBump = typeof document !== 'undefined' ? getWaterBumpTexture() : null;
+  const poolWaterMat = new THREE.MeshStandardMaterial({
+    color: 0x2f8e9d,
+    ...(poolWaterBump ? { bumpMap: poolWaterBump, bumpScale: 0.06 } : {}),
+    roughness: 0.14,
+    metalness: 0.18,
+    envMapIntensity: 0.95,
+    transparent: true,
+    opacity: 0.84,
+  });
 
   const tubeMat = new THREE.MeshStandardMaterial({
     color: 0xfefbe8,
@@ -339,10 +302,13 @@ export function buildFirstPersonFallShaft(centerX = 0, centerZ = 0): FallShaftCo
     ry = 0,
     rz = 0,
   ) => {
-    const m = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, h, d)), mat);
+    const geo = new THREE.BoxGeometry(w, h, d);
+    scaleShaftBoxUvs(geo, w, h, d);
+    const m = new THREE.Mesh(trackGeo(geo), mat);
     m.position.set(x, y, z);
     if (ry) m.rotation.y = ry;
     if (rz) m.rotation.z = rz;
+    m.receiveShadow = true;
     parent.add(m);
     return m;
   };

@@ -1,9 +1,52 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 256 * 1024;
 const MAX_ROOM_SOCKETS = 8; // Allows host (4 max) to inspect and return explicit ROOM_FULL to 5th+ joiners
+const DEFAULT_PARTY_SAVES_PATH = process.env.PARTY_SAVES_PATH || path.resolve(process.cwd(), '.party-saves.json');
+
+function loadPartySavesFromDisk(filePath) {
+  const map = new Map();
+  try {
+    if (!fs.existsSync(filePath)) return map;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k && v && typeof v === 'object') {
+          map.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt/unreadable save file at startup
+  }
+  return map;
+}
+
+function persistPartySavesToDisk(filePath, map) {
+  try {
+    const obj = {};
+    for (const [k, v] of map.entries()) {
+      obj[k] = v;
+    }
+    const tmp = `${filePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch {
+    // ignore read-only fs errors in restricted sandboxes
+  }
+}
+
+function sanitizePartySaveId(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 64);
+}
 
 function encodeWsFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
@@ -36,10 +79,45 @@ function sendJson(client, obj) {
   }
 }
 
-export function attachCoopRelayToHttpServer(server, wsPath = '/coop-ws') {
+export function attachCoopRelayToHttpServer(server, wsPath = '/coop-ws', options = {}) {
   /** @type {Map<string, Map<string, { peerId: string; roomCode: string; socket: import('node:net').Socket; closed: boolean; joined: boolean }>>} */
   const rooms = new Map();
   const allClients = new Set();
+  const savesFilePath = options.partySavesPath || DEFAULT_PARTY_SAVES_PATH;
+  const partySaves = loadPartySavesFromDisk(savesFilePath);
+
+  function savePartyRecord(rawSaveId, record) {
+    const saveId = sanitizePartySaveId(rawSaveId || record?.saveId);
+    if (!saveId || !record || typeof record !== 'object') return null;
+    const updatedAt = typeof record.updatedAt === 'number' ? record.updatedAt : Date.now();
+    const clean = {
+      ...record,
+      saveId,
+      partyCode: record.partyCode ? String(record.partyCode).trim().toUpperCase().slice(0, 8) : undefined,
+      updatedAt,
+    };
+    partySaves.set(saveId, clean);
+    persistPartySavesToDisk(savesFilePath, partySaves);
+    return clean;
+  }
+
+  function findPartyRecord(rawSaveId, rawPartyCode) {
+    const saveId = sanitizePartySaveId(rawSaveId);
+    if (saveId && partySaves.has(saveId)) {
+      return partySaves.get(saveId);
+    }
+    const partyCode = String(rawPartyCode || '').trim().toUpperCase().slice(0, 8);
+    if (partyCode) {
+      let best = null;
+      for (const rec of partySaves.values()) {
+        if (rec.partyCode === partyCode && (!best || (rec.updatedAt || 0) >= (best.updatedAt || 0))) {
+          best = rec;
+        }
+      }
+      return best;
+    }
+    return null;
+  }
 
   function removeClient(client, notifyRoom = true) {
     if (client.closed && !client.roomCode) return;
@@ -119,6 +197,29 @@ export function attachCoopRelayToHttpServer(server, wsPath = '/coop-ws') {
 
     if (msg.type === 'leave_channel') {
       removeClient(client, Boolean(msg.notify));
+      return;
+    }
+
+    if (msg.type === 'save_party_state') {
+      const saved = savePartyRecord(msg.saveId, msg.record);
+      sendJson(client, {
+        type: 'party_save_ack',
+        saveId: saved ? saved.saveId : sanitizePartySaveId(msg.saveId),
+        ok: Boolean(saved),
+        updatedAt: saved?.updatedAt ?? Date.now(),
+      });
+      return;
+    }
+
+    if (msg.type === 'load_party_state') {
+      const rec = findPartyRecord(msg.saveId, msg.partyCode);
+      sendJson(client, {
+        type: 'party_save_data',
+        reqId: msg.reqId || '',
+        saveId: sanitizePartySaveId(msg.saveId) || (rec ? rec.saveId : ''),
+        found: Boolean(rec),
+        record: rec ?? null,
+      });
       return;
     }
 
@@ -268,17 +369,101 @@ export function attachCoopRelayToHttpServer(server, wsPath = '/coop-ws') {
     }
   };
 
+  const onHttpRequest = (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://localhost');
+      if (reqUrl.pathname !== '/api/party-save') return false;
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return true;
+      }
+
+      if (req.method === 'GET') {
+        const saveId = reqUrl.searchParams.get('saveId') || '';
+        const partyCode = reqUrl.searchParams.get('partyCode') || '';
+        const rec = findPartyRecord(saveId, partyCode);
+        res.writeHead(rec ? 200 : 404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: Boolean(rec), found: Boolean(rec), record: rec ?? null }));
+        return true;
+      }
+
+      if (req.method === 'POST') {
+        const chunks = [];
+        let total = 0;
+        req.on('data', (chunk) => {
+          total += chunk.length;
+          if (total <= 512 * 1024) chunks.push(chunk);
+        });
+        req.on('end', () => {
+          if (res.writableEnded) return;
+          if (total > 512 * 1024) {
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'PAYLOAD_TOO_LARGE' }));
+            return;
+          }
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            const saved = savePartyRecord(body?.saveId, body?.record ?? body);
+            res.writeHead(saved ? 200 : 400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: Boolean(saved), record: saved ?? null }));
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'INVALID_JSON' }));
+          }
+        });
+        return true;
+      }
+
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'METHOD_NOT_ALLOWED' }));
+      return true;
+    } catch {
+      if (!res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+      }
+      return true;
+    }
+  };
+
+  const prevRequestListeners = server.listeners('request').slice();
+  server.removeAllListeners('request');
+  const rootRequestHandler = (req, res) => {
+    if (onHttpRequest(req, res)) return;
+    for (const listener of prevRequestListeners) {
+      listener.call(server, req, res);
+    }
+  };
+
   server.on('upgrade', onUpgrade);
+  server.on('request', rootRequestHandler);
 
   return {
     getStats() {
       return {
         rooms: rooms.size,
         clients: allClients.size,
+        partySaves: partySaves.size,
       };
+    },
+    savePartyState(saveId, record) {
+      return savePartyRecord(saveId, record);
+    },
+    getPartyState(saveId, partyCode) {
+      return findPartyRecord(saveId, partyCode);
     },
     close() {
       server.off('upgrade', onUpgrade);
+      server.off('request', rootRequestHandler);
+      for (const listener of prevRequestListeners) {
+        server.on('request', listener);
+      }
       for (const c of allClients) {
         c.closed = true;
         try { c.socket.destroy(); } catch { /* ignore */ }
@@ -292,6 +477,7 @@ export function attachCoopRelayToHttpServer(server, wsPath = '/coop-ws') {
 export function startStandaloneCoopRelay(port = Number(process.env.PORT || 8080), host = process.env.HOST || '0.0.0.0') {
   let relay;
   const server = http.createServer((req, res) => {
+    if (res.writableEnded || (req.url && req.url.startsWith('/api/party-save'))) return;
     res.setHeader('Access-Control-Allow-Origin', '*');
     if (req.url === '/health') {
       const stats = relay.getStats();

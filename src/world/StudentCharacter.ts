@@ -6,6 +6,7 @@ import {
   makeSculptedSkull,
   makeSculptedTorso,
 } from '../entities/AnatomyKit.ts';
+import { bumpToNormalMap, getOrganicGrainTile, toTexture } from './TextureFactory.ts';
 
 export type StudentPoseState =
   | 'idle'
@@ -37,101 +38,166 @@ export interface StudentRig {
   mugInHand: THREE.Mesh;
 }
 
-function makeSkinMaps(): { map: THREE.CanvasTexture; normalMap: THREE.CanvasTexture } | null {
+interface TriplePbrMaps {
+  map: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+}
+
+let cachedSkinMaps: TriplePbrMaps | null = null;
+const fabricCache = new Map<string, TriplePbrMaps>();
+
+function makeSkinMaps(): TriplePbrMaps | null {
   if (typeof document === 'undefined') return null;
-  const s = 256;
+  if (cachedSkinMaps) return cachedSkinMaps;
+
+  const s = 512;
   const colC = document.createElement('canvas');
   colC.width = s;
   colC.height = s;
   const ctx = colC.getContext('2d')!;
 
-  ctx.fillStyle = '#cfa083';
+  const bumpC = document.createElement('canvas');
+  bumpC.width = s;
+  bumpC.height = s;
+  const bctx = bumpC.getContext('2d')!;
+
+  const roughC = document.createElement('canvas');
+  roughC.width = s;
+  roughC.height = s;
+  const rctx = roughC.getContext('2d')!;
+
+  ctx.fillStyle = '#cf9e80';
   ctx.fillRect(0, 0, s, s);
+  bctx.fillStyle = 'rgb(128, 128, 128)';
+  bctx.fillRect(0, 0, s, s);
+  rctx.fillStyle = 'rgb(142, 142, 142)';
+  rctx.fillRect(0, 0, s, s);
 
-  // Subtle realistic skin tone variation, soft blush/freckle micro-noise, zero flat plastic look
-  for (let i = 0; i < 1400; i++) {
-    const x = (i * 73) % s;
-    const y = (i * 139) % s;
+  const grain = getOrganicGrainTile();
+  ctx.save();
+  ctx.globalAlpha = 0.09;
+  ctx.drawImage(grain, 0, 0, s, s);
+  ctx.restore();
+
+  // Subtle realistic skin tone variation, subsurface warmth, and fine pore relief
+  for (let i = 0; i < 4200; i++) {
+    const x = (i * 137) % s;
+    const y = (i * 251) % s;
     const warm = i % 3 === 0;
-    ctx.fillStyle = warm ? 'rgba(182, 118, 92, 0.08)' : 'rgba(232, 194, 168, 0.07)';
+    ctx.fillStyle = warm ? 'rgba(182, 114, 88, 0.065)' : 'rgba(236, 198, 174, 0.055)';
     ctx.fillRect(x, y, 3, 2);
+    const bv = i % 2 === 0 ? 136 : 119;
+    bctx.fillStyle = `rgb(${bv},${bv},${bv})`;
+    bctx.fillRect(x, y, 2, 2);
+    const rv = 128 + ((i * 19) % 34);
+    rctx.fillStyle = `rgb(${rv},${rv},${rv})`;
+    rctx.fillRect(x, y, 3, 3);
   }
 
-  // Heightmap -> Sobel tangent normal map for fine skin pore/cloth texture response
-  const bump = document.createElement('canvas');
-  bump.width = s;
-  bump.height = s;
-  const bctx = bump.getContext('2d')!;
-  const bimg = bctx.createImageData(s, s);
-  for (let i = 0; i < s * s; i++) {
-    const n = (((i * 1103515245 + 12345) >> 16) & 0xff) * 0.14;
-    const v = 128 + n;
-    bimg.data[i * 4] = v;
-    bimg.data[i * 4 + 1] = v;
-    bimg.data[i * 4 + 2] = v;
-    bimg.data[i * 4 + 3] = 255;
-  }
-  bctx.putImageData(bimg, 0, 0);
-
-  const map = new THREE.CanvasTexture(colC);
-  map.colorSpace = THREE.SRGBColorSpace;
-  const normalMap = new THREE.CanvasTexture(bump);
-  return { map, normalMap };
+  const map = toTexture(colC, true, 1, 1);
+  const normalMap = bumpToNormalMap(bumpC, 0.85);
+  const roughnessMap = toTexture(roughC, false, 1, 1);
+  cachedSkinMaps = { map, normalMap, roughnessMap };
+  return cachedSkinMaps;
 }
 
-function makeFabricMaps(baseHex: number, darkHex: number, weave = true): {
-  map: THREE.CanvasTexture;
-  normalMap: THREE.CanvasTexture;
-} | null {
+function makeFabricMaps(baseHex: number, darkHex: number, weave = true): TriplePbrMaps | null {
   if (typeof document === 'undefined') return null;
-  const s = 256;
+  const cacheKey = `${baseHex}_${darkHex}_${weave ? 1 : 0}`;
+  const hit = fabricCache.get(cacheKey);
+  if (hit) return hit;
+
+  const s = 512;
   const c = document.createElement('canvas');
   c.width = s;
   c.height = s;
   const ctx = c.getContext('2d')!;
-  const r = (baseHex >> 16) & 0xff;
-  const g = (baseHex >> 8) & 0xff;
-  const b = baseHex & 0xff;
+
+  const b = document.createElement('canvas');
+  b.width = s;
+  b.height = s;
+  const bctx = b.getContext('2d')!;
+
+  const rg = document.createElement('canvas');
+  rg.width = s;
+  rg.height = s;
+  const rctx = rg.getContext('2d')!;
+
+  const cr = (baseHex >> 16) & 0xff;
+  const cg = (baseHex >> 8) & 0xff;
+  const cb = baseHex & 0xff;
   const r2 = (darkHex >> 16) & 0xff;
   const g2 = (darkHex >> 8) & 0xff;
   const b2 = darkHex & 0xff;
-  ctx.fillStyle = `rgb(${r},${g},${b})`;
+
+  ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
   ctx.fillRect(0, 0, s, s);
+  bctx.fillStyle = 'rgb(128, 128, 128)';
+  bctx.fillRect(0, 0, s, s);
+  rctx.fillStyle = 'rgb(212, 212, 212)';
+  rctx.fillRect(0, 0, s, s);
+
+  const grain = getOrganicGrainTile();
+  ctx.save();
+  ctx.globalAlpha = 0.14;
+  ctx.drawImage(grain, 0, 0, s, s);
+  ctx.restore();
 
   if (weave) {
-    ctx.strokeStyle = `rgba(${r2},${g2},${b2},0.22)`;
+    ctx.strokeStyle = `rgba(${r2},${g2},${b2},0.20)`;
     ctx.lineWidth = 1;
-    for (let i = 0; i < s; i += 3) {
+    bctx.strokeStyle = 'rgba(156,156,156,0.5)';
+    bctx.lineWidth = 1;
+    for (let i = 0; i < s; i += 4) {
       ctx.beginPath();
       ctx.moveTo(i, 0);
       ctx.lineTo(i, s);
       ctx.moveTo(0, i);
       ctx.lineTo(s, i);
       ctx.stroke();
+
+      bctx.beginPath();
+      bctx.moveTo(i, 0);
+      bctx.lineTo(i, s);
+      bctx.moveTo(0, i);
+      bctx.lineTo(s, i);
+      bctx.stroke();
     }
-    // Natural garment seam creases
-    ctx.strokeStyle = `rgba(${r2},${g2},${b2},0.30)`;
-    ctx.lineWidth = 2;
-    for (let k = 0; k < 18; k++) {
-      const yy = (k * 37) % s;
+
+    // Diagonal twill / denim & field-jacket seam folds
+    ctx.strokeStyle = `rgba(${r2},${g2},${b2},0.28)`;
+    ctx.lineWidth = 2.5;
+    bctx.strokeStyle = 'rgba(84,84,84,0.55)';
+    bctx.lineWidth = 3;
+    rctx.strokeStyle = 'rgba(176,176,176,0.5)';
+    rctx.lineWidth = 4;
+    for (let k = 0; k < 24; k++) {
+      const yy = (k * 43) % s;
       ctx.beginPath();
       ctx.moveTo(0, yy);
-      ctx.bezierCurveTo(s * 0.3, yy + 6, s * 0.7, yy - 5, s, yy + 2);
+      ctx.bezierCurveTo(s * 0.3, yy + 9, s * 0.7, yy - 8, s, yy + 3);
       ctx.stroke();
+
+      bctx.beginPath();
+      bctx.moveTo(0, yy);
+      bctx.bezierCurveTo(s * 0.3, yy + 9, s * 0.7, yy - 8, s, yy + 3);
+      bctx.stroke();
+
+      rctx.beginPath();
+      rctx.moveTo(0, yy);
+      rctx.bezierCurveTo(s * 0.3, yy + 9, s * 0.7, yy - 8, s, yy + 3);
+      rctx.stroke();
     }
   }
 
-  const map = new THREE.CanvasTexture(c);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(2, 2);
-
-  const normalMap = new THREE.CanvasTexture(c);
-  normalMap.wrapS = THREE.RepeatWrapping;
-  normalMap.wrapT = THREE.RepeatWrapping;
+  const map = toTexture(c, true, 2, 2);
+  const normalMap = bumpToNormalMap(b, 1.55);
   normalMap.repeat.set(2, 2);
-  return { map, normalMap };
+  const roughnessMap = toTexture(rg, false, 2, 2);
+  const out = { map, normalMap, roughnessMap };
+  fabricCache.set(cacheKey, out);
+  return out;
 }
 
 export function createStudentCharacter(): StudentRig {
@@ -147,35 +213,43 @@ export function createStudentCharacter(): StudentRig {
   const jacketMat = new THREE.MeshStandardMaterial({
     map: jacketMaps?.map ?? null,
     normalMap: jacketMaps?.normalMap ?? null,
-    normalScale: new THREE.Vector2(0.32, 0.32),
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: jacketMaps?.roughnessMap ?? null,
     color: jacketMaps ? 0xffffff : 0x3a4740,
-    roughness: 0.84,
+    roughness: 0.86,
     metalness: 0.03,
+    envMapIntensity: 0.42,
   });
 
-  const teeMat = new THREE.MeshStandardMaterial({ color: 0x5c636a, roughness: 0.88 });
+  const teeMat = new THREE.MeshStandardMaterial({ color: 0x5c636a, roughness: 0.88, envMapIntensity: 0.35 });
   const denimMat = new THREE.MeshStandardMaterial({
     map: denimMaps?.map ?? null,
     normalMap: denimMaps?.normalMap ?? null,
-    normalScale: new THREE.Vector2(0.28, 0.28),
+    normalScale: new THREE.Vector2(0.52, 0.52),
+    roughnessMap: denimMaps?.roughnessMap ?? null,
     color: denimMaps ? 0xffffff : 0x283649,
-    roughness: 0.85,
+    roughness: 0.88,
+    metalness: 0.02,
+    envMapIntensity: 0.38,
   });
 
   const skinMat = new THREE.MeshStandardMaterial({
     map: skinMaps?.map ?? null,
     normalMap: skinMaps?.normalMap ?? null,
-    normalScale: new THREE.Vector2(0.16, 0.16),
+    normalScale: new THREE.Vector2(0.24, 0.24),
+    roughnessMap: skinMaps?.roughnessMap ?? null,
     color: skinMaps ? 0xffffff : 0xcfa083,
-    roughness: 0.58,
+    roughness: 0.62,
+    metalness: 0.01,
+    envMapIntensity: 0.45,
   });
 
-  const lipMat = new THREE.MeshStandardMaterial({ color: 0xb17665, roughness: 0.55 });
-  const hairMat = new THREE.MeshStandardMaterial({ color: 0x241a15, roughness: 0.86 });
-  const beltMat = new THREE.MeshStandardMaterial({ color: 0x1e1916, roughness: 0.58 });
-  const brassMat = new THREE.MeshStandardMaterial({ color: 0xb89c64, roughness: 0.28, metalness: 0.82 });
-  const sneakerMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.72 });
-  const soleMat = new THREE.MeshStandardMaterial({ color: 0xd9d6ce, roughness: 0.65 });
+  const lipMat = new THREE.MeshStandardMaterial({ color: 0xb17665, roughness: 0.52, envMapIntensity: 0.4 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x241a15, roughness: 0.82, envMapIntensity: 0.42 });
+  const beltMat = new THREE.MeshStandardMaterial({ color: 0x1e1916, roughness: 0.52, envMapIntensity: 0.45 });
+  const brassMat = new THREE.MeshStandardMaterial({ color: 0xb89c64, roughness: 0.26, metalness: 0.84, envMapIntensity: 0.85 });
+  const sneakerMat = new THREE.MeshStandardMaterial({ color: 0x23272e, roughness: 0.72, envMapIntensity: 0.4 });
+  const soleMat = new THREE.MeshStandardMaterial({ color: 0xd9d6ce, roughness: 0.65, envMapIntensity: 0.35 });
 
   // 1. Sculpted Pelvis & Denim Waistband (center of mass at y = 0.89m)
   const pelvis = new THREE.Group();

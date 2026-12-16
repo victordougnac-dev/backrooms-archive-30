@@ -198,11 +198,12 @@ body {
 }
 
 .hud-level-title {
-  margin-top: 4px;
+  margin-top: 3px;
   font-size: 12px;
   font-weight: 500;
   letter-spacing: 0.08em;
-  color: rgba(214, 210, 198, 0.62);
+  color: rgba(226, 222, 210, 0.72);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85);
 }
 
 .hud-level-meta {
@@ -212,11 +213,11 @@ body {
   margin-top: 2px;
   font-size: 10px;
   letter-spacing: 0.1em;
-  color: rgba(176, 162, 128, 0.52);
+  color: rgba(186, 174, 142, 0.64);
 }
 
 .hud-objective {
-  margin-top: 5px;
+  margin-top: 4px;
   font-size: 10px;
   letter-spacing: 0.06em;
   color: rgba(196, 192, 180, 0.56);
@@ -226,44 +227,61 @@ body {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 8px;
+  gap: 7px;
 }
 
 .quest-corner {
-  background: rgba(8, 9, 12, 0.52);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-right: 2px solid rgba(186, 174, 148, 0.55);
+  background: rgba(7, 8, 10, 0.44);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-right: 2px solid rgba(196, 182, 146, 0.58);
   padding: 7px 11px;
-  max-width: 280px;
+  max-width: 268px;
   text-align: right;
+  transition: border-color 0.25s ease, background-color 0.25s ease, opacity 0.25s ease, transform 0.22s ease;
+}
+
+.quest-corner.updated {
+  animation: questPulse 0.65s ease;
+}
+
+@keyframes questPulse {
+  0% {
+    background: rgba(42, 36, 22, 0.62);
+    transform: translateX(-3px);
+  }
+  100% {
+    background: rgba(7, 8, 10, 0.44);
+    transform: translateX(0);
+  }
 }
 
 .quest-corner.ready {
-  border-right-color: rgba(111, 148, 130, 0.85);
+  border-right-color: rgba(111, 168, 138, 0.88);
 }
 
 .quest-corner.boss {
-  border-right-color: rgba(168, 72, 72, 0.9);
+  border-right-color: rgba(178, 72, 72, 0.92);
 }
 
 .quest-kicker {
   font-size: 9px;
-  letter-spacing: 0.14em;
-  color: rgba(168, 149, 107, 0.85);
+  letter-spacing: 0.16em;
+  color: rgba(182, 162, 118, 0.82);
 }
 
 .quest-text {
-  margin-top: 3px;
+  margin-top: 2px;
   font-size: 11px;
   line-height: 1.35;
   letter-spacing: 0.03em;
-  color: rgba(232, 228, 218, 0.92);
+  color: rgba(236, 232, 222, 0.94);
 }
 
 .quest-steps {
-  margin-top: 6px;
+  margin-top: 5px;
   padding-top: 5px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -273,19 +291,20 @@ body {
   font-size: 10px;
   line-height: 1.3;
   letter-spacing: 0.03em;
-  color: rgba(214, 206, 182, 0.78);
+  color: rgba(214, 206, 182, 0.8);
 }
 
 .quest-step-item.done {
-  color: rgba(111, 168, 138, 0.9);
+  color: rgba(111, 168, 138, 0.92);
   text-decoration: line-through;
 }
 
 .cam-telemetry {
-  font-size: 11px;
+  font-size: 10px;
   letter-spacing: 0.12em;
-  color: rgba(224, 220, 208, 0.65);
+  color: rgba(224, 220, 208, 0.62);
   text-align: right;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85);
 }
 
 .emf-panel {
@@ -363,11 +382,14 @@ body {
   left: 50%;
   bottom: 22%;
   transform: translateX(-50%);
-  background: rgba(4, 5, 6, 0.62);
-  padding: 4px 10px;
+  background: rgba(7, 8, 10, 0.56);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 5px 12px;
   font-size: 11px;
-  color: rgba(226, 222, 212, 0.88);
+  color: rgba(232, 228, 218, 0.92);
   letter-spacing: 0.08em;
+  transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
 .toast-banner {
@@ -375,15 +397,18 @@ body {
   left: 50%;
   bottom: 13%;
   transform: translateX(-50%);
-  background: transparent;
-  padding: 4px 12px;
+  background: rgba(7, 8, 10, 0.54);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 5px 14px;
   font-size: 11px;
-  color: rgba(214, 210, 198, 0.78);
+  color: rgba(226, 222, 210, 0.88);
   z-index: 25;
   max-width: 520px;
   text-align: center;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.07em;
   text-shadow: 0 1px 4px #000;
+  transition: opacity 0.26s ease, transform 0.26s ease;
 }
 
 .hud-bottom {
@@ -1971,6 +1996,53 @@ body,
   color: #efe5c4;
 }
 
+.save-tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(179, 155, 86, 0.18);
+}
+
+.save-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.save-tab {
+  appearance: none;
+  background: rgba(14, 13, 10, 0.72);
+  border: 1px solid rgba(179, 155, 86, 0.25);
+  color: rgba(214, 206, 182, 0.72);
+  padding: 7px 14px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, background-color 0.16s ease;
+}
+
+.save-tab:hover {
+  border-color: rgba(214, 194, 136, 0.55);
+  color: #f0e7ca;
+}
+
+.save-tab.active {
+  background: rgba(68, 54, 26, 0.56);
+  border-color: var(--accent-amber);
+  color: #f6ecd0;
+}
+
+.save-tab.party-tab.active {
+  background: rgba(22, 44, 58, 0.56);
+  border-color: rgba(56, 189, 248, 0.78);
+  color: #bae6fd;
+}
+
 .save-slots-list {
   display: flex;
   flex-direction: column;
@@ -2124,3 +2196,21 @@ body,
   padding: 8px 10px;
 }
 
+@media (max-width: 560px) {
+  .subscreen-card {
+    padding: 18px 14px;
+    overflow-x: hidden;
+    box-sizing: border-box;
+  }
+  .subscreen-head {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .play-hub-grid,
+  .play-pillar,
+  .mode-switch-row {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+}

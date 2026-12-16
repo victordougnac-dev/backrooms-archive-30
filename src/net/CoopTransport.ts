@@ -26,6 +26,8 @@ export interface CoopTransport {
   setActiveRoom?(roomCode: string, peerId: string): void;
   getNetworkStatus?(): CoopNetworkStatus;
   onStatusChange?(cb: (status: CoopNetworkStatus) => void): () => void;
+  sendControl?(msg: Record<string, unknown>): boolean;
+  onControlMessage?(cb: (msg: Record<string, unknown>) => void): () => void;
   close(): void;
 }
 
@@ -85,6 +87,7 @@ export class WebSocketCoopTransport implements CoopTransport {
   private ws: WebSocket | null = null;
   private handlers = new Set<CoopPacketHandler>();
   private statusListeners = new Set<(s: CoopNetworkStatus) => void>();
+  private controlListeners = new Set<(msg: Record<string, unknown>) => void>();
   private pendingReliable: CoopPacketEnvelope[] = [];
   private activeRoom = '';
   private activePeerId = '';
@@ -124,6 +127,19 @@ export class WebSocketCoopTransport implements CoopTransport {
     cb(this.getNetworkStatus());
     return () => {
       this.statusListeners.delete(cb);
+    };
+  }
+
+  sendControl(msg: Record<string, unknown>): boolean {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.rawSend(msg);
+    return true;
+  }
+
+  onControlMessage(cb: (msg: Record<string, unknown>) => void): () => void {
+    this.controlListeners.add(cb);
+    return () => {
+      this.controlListeners.delete(cb);
     };
   }
 
@@ -176,9 +192,14 @@ export class WebSocketCoopTransport implements CoopTransport {
       sock.onmessage = (ev) => {
         if (this.closed) return;
         try {
-          const msg = JSON.parse(String(ev.data)) as { type?: string; env?: CoopPacketEnvelope };
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown> & {
+            type?: string;
+            env?: CoopPacketEnvelope;
+          };
           if (msg?.type === 'envelope' && msg.env && msg.env.roomCode && msg.env.senderId) {
             for (const h of this.handlers) h(msg.env);
+          } else if (msg && typeof msg.type === 'string') {
+            for (const cb of this.controlListeners) cb(msg);
           }
         } catch {
           // ignore invalid JSON packet
@@ -265,6 +286,7 @@ export class WebSocketCoopTransport implements CoopTransport {
 
   close(): void {
     this.closed = true;
+    this.controlListeners.clear();
     this.stopPing();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -645,6 +667,29 @@ export class CompositeCoopTransport implements CoopTransport {
       }
     }
     cb(this.getNetworkStatus());
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }
+
+  sendControl(msg: Record<string, unknown>): boolean {
+    if (this.closed) return false;
+    let sent = false;
+    for (const tr of this.transports) {
+      if (tr.sendControl?.(msg)) {
+        sent = true;
+      }
+    }
+    return sent;
+  }
+
+  onControlMessage(cb: (msg: Record<string, unknown>) => void): () => void {
+    const unsubs: Array<() => void> = [];
+    for (const tr of this.transports) {
+      if (tr.onControlMessage) {
+        unsubs.push(tr.onControlMessage(cb));
+      }
+    }
     return () => {
       for (const u of unsubs) u();
     };

@@ -422,10 +422,12 @@ export interface SaveData {
 export interface SaveSlotRecord {
   slotId: string;
   slotName: string;
+  saveCategory?: 'solo' | 'party';
   sessionMode: 'singleplayer' | 'multiplayer';
   hostName: string;
   partyMembers: string[];
   partyRoomCode?: string;
+  backendSyncedAt?: number;
   createdAt: number;
   lastPlayedAt: number;
   saveData: SaveData;

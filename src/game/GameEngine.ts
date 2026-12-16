@@ -244,7 +244,7 @@ export class GameEngine {
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
-    this.renderer.shadowMap.enabled = !isSoftwareGpu && settings.quality === 'high';
+    this.renderer.shadowMap.enabled = !isSoftwareGpu && settings.quality !== 'low';
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
@@ -681,8 +681,13 @@ export class GameEngine {
     return code;
   }
 
-  restoreHostSavedLobby(levelId: number, checkpoint: LevelCheckpointState | null, levelSeed?: number): void {
-    this.coop.restoreSavedLobbyState(checkpoint, levelSeed);
+  restoreHostSavedLobby(
+    levelId: number,
+    checkpoint: LevelCheckpointState | null,
+    levelSeed?: number,
+    partySaveId?: string,
+  ): void {
+    this.coop.restoreSavedLobbyState(checkpoint, levelSeed, partySaveId);
     if (checkpoint) {
       this.save.currentLevel = checkpoint.levelId;
     } else if (levelId >= 0) {
@@ -690,10 +695,25 @@ export class GameEngine {
     }
   }
 
+  getCoopTransport(): CoopTransport | null {
+    return this.coopTransport;
+  }
+
+  setCoopPartySaveId(saveId: string): void {
+    this.coop.setPartySaveId(saveId);
+  }
+
+  getCoopPartySaveId(): string {
+    return this.coop.getPartySaveId();
+  }
+
+  getCurrentLevelSeed(): number {
+    return this.currentLevelSeed;
+  }
+
   async joinCoopRoom(roomCode: string, name: string, suitColor: SuitColorId): Promise<{ ok: boolean; reason?: string }> {
     this.save.playerName = name.trim().slice(0, 18) || 'Operative';
     this.save.suitColor = suitColor;
-    this.callbacks.onSaveChanged();
     const res = await this.coop.joinRoom(roomCode, this.save.playerName, suitColor);
     if (res.ok) {
       this.syncCrazyGamesRoomState();
@@ -771,6 +791,7 @@ export class GameEngine {
       roomCode: this.coop.getRoomCode(),
       hostId: this.coop.getHostId(),
       localId: this.coop.localId,
+      partySaveId: this.coop.getPartySaveId(),
       players: this.coop.getAllPlayers(),
       allReady: this.coop.areAllPlayersReady(),
       startInProgress: this.coopStartInProgress,
