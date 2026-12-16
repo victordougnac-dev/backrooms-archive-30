@@ -18,6 +18,21 @@ interface NoiseBeacon {
   ttl: number;
 }
 
+interface NavGrid {
+  dim: number;
+  subStep: number;
+  halfSpan: number;
+  walkable: Uint8Array;
+  clearancePenalty: Float32Array;
+}
+
+export interface EntityDamageEvent {
+  damageEventId: string;
+  targetId: string;
+  entityId: number;
+  entityKind: EntityKind;
+}
+
 interface EntityInstance {
   id: number;
   kind: EntityKind;
@@ -34,11 +49,14 @@ interface EntityInstance {
   turnDelta: number;
   state: EntityBehaviorState;
   stunTimer: number;
+  attackTimer: number;
+  postAttackCd: number;
   targetPlayerId: string | null;
   investigateX: number;
   investigateZ: number;
   patrolTarget: { gx: number; gz: number } | null;
   path: Array<{ gx: number; gz: number }>;
+  worldPath: Array<{ x: number; z: number }>;
   repathTimer: number;
   animPhase: number;
   prevStepHalf: number;
@@ -58,6 +76,14 @@ interface EntityInstance {
   alertCd: number;
   currentSpeed: number;
   lookTargetYaw: number;
+  avoidSide: number;
+  progressAnchorX: number;
+  progressAnchorZ: number;
+  progressTimer: number;
+  stuckStrikes: number;
+  recoveryTimer: number;
+  recoveryYaw: number;
+  tempBlockedSubCells: Map<number, number>;
 }
 
 export interface EntityHitboxZones {
@@ -97,6 +123,7 @@ export interface EntityUpdateResult {
   alertedKind: EntityKind | null;
   hitPlayer: boolean;
   hitPlayerIds: string[];
+  damageEvents: EntityDamageEvent[];
   flashlightFlicker: number;
   hasBoss: boolean;
   bossHp: number;
@@ -131,15 +158,18 @@ function normalizeAngle(a: number): number {
 export class EntityManager {
   private entities: EntityInstance[] = [];
   private levelData: BuiltLevelData | null = null;
+  private navGrid: NavGrid | null = null;
   private root: THREE.Group | null = null;
   private hitCooldowns = new Map<string, number>();
   private noiseBeacons: NoiseBeacon[] = [];
   private nextId = 1;
+  private nextDamageSeq = 1;
 
   spawnForLevel(data: BuiltLevelData, parentRoot: THREE.Group): void {
     this.clear();
     this.levelData = data;
     this.root = parentRoot;
+    this.navGrid = this.buildNavGrid(data);
 
     for (const sp of data.entitySpawns) {
       const isBoss = Boolean(sp.isBoss);
@@ -168,12 +198,15 @@ export class EntityManager {
         turnDelta: 0,
         state: data.definition.objective === 'escape_chase' ? 'chase' : 'patrol',
         stunTimer: 0,
+        attackTimer: 0,
+        postAttackCd: 0,
         targetPlayerId: null,
         investigateX: safePos.x,
         investigateZ: safePos.z,
         patrolTarget: null,
         path: [],
-        repathTimer: Math.random() * 0.4,
+        worldPath: [],
+        repathTimer: Math.random() * 0.35,
         animPhase: Math.random() * Math.PI * 2,
         prevStepHalf: 0,
         elapsed: Math.random() * 10,
@@ -192,6 +225,14 @@ export class EntityManager {
         alertCd: 0,
         currentSpeed: 0,
         lookTargetYaw: 0,
+        avoidSide: (this.nextId % 2 === 0 ? 1 : -1),
+        progressAnchorX: safePos.x,
+        progressAnchorZ: safePos.z,
+        progressTimer: 0,
+        stuckStrikes: 0,
+        recoveryTimer: 0,
+        recoveryYaw: yaw,
+        tempBlockedSubCells: new Map<number, number>(),
       });
     }
   }
@@ -336,6 +377,7 @@ export class EntityManager {
       boss.y = this.levelData.sampleFloorHeight(wp.x, wp.z);
       boss.rig.root.position.set(boss.x, boss.y, boss.z);
       boss.path = [];
+      boss.worldPath = [];
     }
   }
 
@@ -347,9 +389,135 @@ export class EntityManager {
     }
     this.entities = [];
     this.levelData = null;
+    this.navGrid = null;
     this.hitCooldowns.clear();
     this.noiseBeacons = [];
     this.nextId = 1;
+    this.nextDamageSeq = 1;
+  }
+
+  private buildNavGrid(data: BuiltLevelData): NavGrid {
+    const subPerTile = data.cellSize > 4.2 ? 6 : 5;
+    const dim = data.gridSize * subPerTile;
+    const subStep = data.cellSize / subPerTile;
+    const halfSpan = (data.gridSize * data.cellSize) * 0.5;
+    const walkable = new Uint8Array(dim * dim);
+    const clearancePenalty = new Float32Array(dim * dim);
+
+    const prevLevelData = this.levelData;
+    this.levelData = data;
+    try {
+      for (let sz = 0; sz < dim; sz++) {
+        const gz = Math.floor(sz / subPerTile);
+        const wz = (sz + 0.5) * subStep - halfSpan;
+        for (let sx = 0; sx < dim; sx++) {
+          const gx = Math.floor(sx / subPerTile);
+          const tile = data.grid[gz]?.[gx];
+          if (tile === 1 || tile === 2) continue;
+          const wx = (sx + 0.5) * subStep - halfSpan;
+          const fy = data.sampleFloorHeight(wx, wz);
+          if (!this.entityCollides(wx, wz, fy, 0.34, 1.85, true)) {
+            walkable[sz * dim + sx] = 1;
+          }
+        }
+      }
+    } finally {
+      this.levelData = prevLevelData;
+    }
+
+    for (let sz = 0; sz < dim; sz++) {
+      for (let sx = 0; sx < dim; sx++) {
+        const idx = sz * dim + sx;
+        if (!walkable[idx]) continue;
+        let penalty = 0;
+        if (
+          sx <= 0 ||
+          sx >= dim - 1 ||
+          sz <= 0 ||
+          sz >= dim - 1 ||
+          !walkable[idx - 1] ||
+          !walkable[idx + 1] ||
+          !walkable[idx - dim] ||
+          !walkable[idx + dim]
+        ) {
+          penalty += 1.65;
+        } else if (
+          !walkable[idx - dim - 1] ||
+          !walkable[idx - dim + 1] ||
+          !walkable[idx + dim - 1] ||
+          !walkable[idx + dim + 1]
+        ) {
+          penalty += 0.65;
+        }
+        clearancePenalty[idx] = penalty;
+      }
+    }
+
+    return { dim, subStep, halfSpan, walkable, clearancePenalty };
+  }
+
+  private worldToSub(x: number, z: number, nav: NavGrid): { sx: number; sz: number } {
+    return {
+      sx: Math.max(0, Math.min(nav.dim - 1, Math.floor((x + nav.halfSpan) / nav.subStep))),
+      sz: Math.max(0, Math.min(nav.dim - 1, Math.floor((z + nav.halfSpan) / nav.subStep))),
+    };
+  }
+
+  private subToWorld(sx: number, sz: number, nav: NavGrid): { x: number; z: number } {
+    return {
+      x: (sx + 0.5) * nav.subStep - nav.halfSpan,
+      z: (sz + 0.5) * nav.subStep - nav.halfSpan,
+    };
+  }
+
+  private nearestWalkableSub(sx: number, sz: number, nav: NavGrid, maxRad = 4): { sx: number; sz: number } | null {
+    if (nav.walkable[sz * nav.dim + sx]) return { sx, sz };
+    for (let rad = 1; rad <= maxRad; rad++) {
+      let best: { sx: number; sz: number; dSq: number } | null = null;
+      for (let dz = -rad; dz <= rad; dz++) {
+        for (let dx = -rad; dx <= rad; dx++) {
+          if (Math.abs(dx) !== rad && Math.abs(dz) !== rad) continue;
+          const nx = sx + dx;
+          const nz = sz + dz;
+          if (nx < 0 || nx >= nav.dim || nz < 0 || nz >= nav.dim) continue;
+          if (!nav.walkable[nz * nav.dim + nx]) continue;
+          const dSq = dx * dx + dz * dz;
+          if (!best || dSq < best.dSq) best = { sx: nx, sz: nz, dSq };
+        }
+      }
+      if (best) return { sx: best.sx, sz: best.sz };
+    }
+    return null;
+  }
+
+  /**
+   * Swept-capsule corridor clearance check at body height against walls, furniture, poles,
+   * crates, angled walls, floor continuity, and optionally closed doors.
+   */
+  segmentClearForRadius(
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    radius: number,
+    checkClosedDoors = true,
+  ): boolean {
+    if (!this.levelData) return false;
+    const dist = Math.hypot(bx - ax, bz - az);
+    if (dist < 0.08) return true;
+    const stepLen = Math.max(0.24, radius * 0.65);
+    const steps = Math.max(2, Math.ceil(dist / stepLen));
+    let prevY = this.levelData.sampleFloorHeight(ax, az);
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const px = ax + (bx - ax) * t;
+      const pz = az + (bz - az) * t;
+      const fy = this.levelData.sampleFloorHeight(px, pz);
+      if (Math.abs(fy - prevY) > 0.95) return false;
+      prevY = fy;
+      if (this.entityCollides(px, pz, fy, radius, 1.85, !checkClosedDoors)) return false;
+    }
+    return true;
   }
 
   hasLineOfSight(ax: number, az: number, bx: number, bz: number): boolean {
@@ -412,6 +580,15 @@ export class EntityManager {
         if (tmin < tmax) return false;
       }
     }
+    for (const cp of this.levelData.customPillars) {
+      if (midY - 1.1 < cp.bottomY || midY - 1.1 > cp.bottomY + cp.height) continue;
+      const lenSq = dx * dx + dz * dz;
+      const t = Math.max(0, Math.min(1, ((cp.x - ax) * dx + (cp.z - az) * dz) / Math.max(0.0001, lenSq)));
+      const cx = ax + dx * t;
+      const cz = az + dz * t;
+      const r = cp.radius * 0.88;
+      if ((cx - cp.x) ** 2 + (cz - cp.z) ** 2 < r * r) return false;
+    }
     for (const aw of this.levelData.angledWalls) {
       if (midY - 1.1 < aw.bottomY - 0.5 || midY - 1.1 > aw.bottomY + aw.height) continue;
       if (
@@ -436,75 +613,343 @@ export class EntityManager {
     return true;
   }
 
-  private computePath(start: { gx: number; gz: number }, goal: { gx: number; gz: number }): Array<{ gx: number; gz: number }> {
-    if (!this.levelData) return [];
-    const n = this.levelData.gridSize;
-    const cs = this.levelData.cellSize;
-    const grid = this.levelData.grid;
-    const floorH = this.levelData.floorH;
-    if (start.gx === goal.gx && start.gz === goal.gz) return [];
+  private closedDoorBlocksAt(wx: number, wz: number, floorY: number, r = 0.32): boolean {
+    if (!this.levelData?.sharedDoors) return false;
+    const halfW = Math.min(1.55, this.levelData.cellSize * 0.62) * 0.5;
+    for (const sd of this.levelData.sharedDoors) {
+      if (sd.open) continue;
+      if (floorY + 1.8 < sd.y || floorY > sd.y + 2.25) continue;
+      const ux = Math.cos(sd.baseYaw) * halfW;
+      const uz = -Math.sin(sd.baseYaw) * halfW;
+      const x1 = sd.x - ux;
+      const z1 = sd.z - uz;
+      const abx = ux * 2;
+      const abz = uz * 2;
+      const lenSq = abx * abx + abz * abz;
+      if (lenSq < 0.001) continue;
+      const t = Math.max(0, Math.min(1, ((wx - x1) * abx + (wz - z1) * abz) / lenSq));
+      const cx = x1 + t * abx;
+      const cz = z1 + t * abz;
+      const hitR = r + 0.08;
+      if ((wx - cx) ** 2 + (wz - cz) ** 2 < hitR * hitR) return true;
+    }
+    return false;
+  }
 
-    // Closed facility doors block path traversal unless the goal itself sits on the doorway
-    let closedDoorCells: Set<number> | null = null;
-    if (this.levelData.sharedDoors) {
-      for (const sd of this.levelData.sharedDoors) {
-        if (sd.open) continue;
-        if (!closedDoorCells) closedDoorCells = new Set<number>();
-        const g = worldToGrid(sd.x, sd.z, n, cs);
-        closedDoorCells.add(g.gz * n + g.gx);
-      }
+  /**
+   * Obstacle-aware octile A* on fine sub-cell NavGrid with dynamic door blocking,
+   * temporary stuck-region avoidance, and capsule-width string-pull path smoothing.
+   */
+  private computeWorldPath(
+    startX: number,
+    startZ: number,
+    goalX: number,
+    goalZ: number,
+    radius: number,
+    tempBlocked?: Map<number, number>,
+  ): Array<{ x: number; z: number }> {
+    if (!this.levelData || !this.navGrid) return [];
+    const nav = this.navGrid;
+    const rawStart = this.worldToSub(startX, startZ, nav);
+    const rawGoal = this.worldToSub(goalX, goalZ, nav);
+    const start = this.nearestWalkableSub(rawStart.sx, rawStart.sz, nav, 5);
+    const goal = this.nearestWalkableSub(rawGoal.sx, rawGoal.sz, nav, 5);
+    if (!start || !goal) return [];
+    if (start.sx === goal.sx && start.sz === goal.sz) {
+      return [{ x: goalX, z: goalZ }];
     }
 
-    const visited = new Uint8Array(n * n);
-    const parent = new Int32Array(n * n).fill(-1);
-    const queue: number[] = [];
-    const startIdx = start.gz * n + start.gx;
-    const goalIdx = goal.gz * n + goal.gx;
+    // Fast path: if straight capsule sweep is completely clear, return single direct point
+    if (this.segmentClearForRadius(startX, startZ, goalX, goalZ, radius + 0.04, true)) {
+      return [{ x: goalX, z: goalZ }];
+    }
 
-    visited[startIdx] = 1;
-    queue.push(startIdx);
+    const dim = nav.dim;
+    const total = dim * dim;
+    const startIdx = start.sz * dim + start.sx;
+    const goalIdx = goal.sz * dim + goal.sx;
 
+    const gScore = new Float32Array(total).fill(1e9);
+    const closed = new Uint8Array(total);
+    const parent = new Int32Array(total).fill(-1);
+
+    const heapIdx: number[] = [];
+    const heapF: number[] = [];
+    const pushHeap = (idx: number, f: number) => {
+      let i = heapIdx.length;
+      heapIdx.push(idx);
+      heapF.push(f);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (heapF[p] <= f) break;
+        heapIdx[i] = heapIdx[p];
+        heapF[i] = heapF[p];
+        i = p;
+      }
+      heapIdx[i] = idx;
+      heapF[i] = f;
+    };
+    const popHeap = (): number => {
+      const top = heapIdx[0];
+      const lastI = heapIdx.pop()!;
+      const lastF = heapF.pop()!;
+      if (heapIdx.length > 0) {
+        let i = 0;
+        const len = heapIdx.length;
+        while (true) {
+          let best = i;
+          let bestF = lastF;
+          const l = i * 2 + 1;
+          const r = l + 1;
+          if (l < len && heapF[l] < bestF) {
+            best = l;
+            bestF = heapF[l];
+          }
+          if (r < len && heapF[r] < bestF) {
+            best = r;
+          }
+          if (best === i) break;
+          heapIdx[i] = heapIdx[best];
+          heapF[i] = heapF[best];
+          i = best;
+        }
+        heapIdx[i] = lastI;
+        heapF[i] = lastF;
+      }
+      return top;
+    };
+
+    const octile = (ax: number, az: number, bx: number, bz: number) => {
+      const dx = Math.abs(ax - bx);
+      const dz = Math.abs(az - bz);
+      return Math.max(dx, dz) + 0.41421356 * Math.min(dx, dz);
+    };
+
+    gScore[startIdx] = 0;
+    pushHeap(startIdx, octile(start.sx, start.sz, goal.sx, goal.sz));
+
+    let bestClosestIdx = startIdx;
+    let bestClosestH = octile(start.sx, start.sz, goal.sx, goal.sz);
     let found = false;
-    let head = 0;
-    while (head < queue.length && head < 820) {
-      const cur = queue[head++];
+    let expanded = 0;
+    const maxExpand = 3600;
+    const hasClosedDoors = (this.levelData.sharedDoors?.some((d) => !d.open)) ?? false;
+
+    const dirs: ReadonlyArray<[number, number, number]> = [
+      [1, 0, 1],
+      [-1, 0, 1],
+      [0, 1, 1],
+      [0, -1, 1],
+      [1, 1, 1.41421356],
+      [-1, 1, 1.41421356],
+      [1, -1, 1.41421356],
+      [-1, -1, 1.41421356],
+    ];
+
+    while (heapIdx.length > 0 && expanded < maxExpand) {
+      const cur = popHeap();
+      if (closed[cur]) continue;
+      closed[cur] = 1;
+      expanded++;
+
       if (cur === goalIdx) {
         found = true;
         break;
       }
-      const cx = cur % n;
-      const cz = Math.floor(cur / n);
-      const ch = floorH[cz][cx];
-      for (const [dx, dz] of [
-        [1, 0],
-        [-1, 0],
-        [0, 1],
-        [0, -1],
-      ]) {
+
+      const cx = cur % dim;
+      const cz = Math.floor(cur / dim);
+      const curW = this.subToWorld(cx, cz, nav);
+      const curY = this.levelData.sampleFloorHeight(curW.x, curW.z);
+
+      for (const [dx, dz, stepCost] of dirs) {
         const nx = cx + dx;
         const nz = cz + dz;
-        if (nx <= 0 || nx >= n - 1 || nz <= 0 || nz >= n - 1) continue;
-        const t = grid[nz][nx];
-        if (t === 1 || t === 2) continue;
-        if (Math.abs(floorH[nz][nx] - ch) > 1.25) continue;
-        const nIdx = nz * n + nx;
-        if (closedDoorCells && closedDoorCells.has(nIdx) && nIdx !== goalIdx) continue;
-        if (visited[nIdx]) continue;
-        visited[nIdx] = 1;
-        parent[nIdx] = cur;
-        queue.push(nIdx);
+        if (nx <= 0 || nx >= dim - 1 || nz <= 0 || nz >= dim - 1) continue;
+        const nIdx = nz * dim + nx;
+        if (closed[nIdx] || !nav.walkable[nIdx]) continue;
+        if (dx !== 0 && dz !== 0) {
+          // Strict corner-cutting prevention across furniture/poles/walls
+          if (!nav.walkable[cz * dim + nx] || !nav.walkable[nz * dim + cx]) continue;
+        }
+        if (tempBlocked && tempBlocked.has(nIdx) && nIdx !== goalIdx) continue;
+
+        const nW = this.subToWorld(nx, nz, nav);
+        const nY = this.levelData.sampleFloorHeight(nW.x, nW.z);
+        if (Math.abs(nY - curY) > 0.92) continue;
+        if (hasClosedDoors && nIdx !== goalIdx && this.closedDoorBlocksAt(nW.x, nW.z, nY, 0.30)) continue;
+
+        const tentG = gScore[cur] + stepCost + nav.clearancePenalty[nIdx];
+        if (tentG < gScore[nIdx]) {
+          gScore[nIdx] = tentG;
+          parent[nIdx] = cur;
+          const h = octile(nx, nz, goal.sx, goal.sz);
+          if (h < bestClosestH) {
+            bestClosestH = h;
+            bestClosestIdx = nIdx;
+          }
+          pushHeap(nIdx, tentG + h * 1.15);
+        }
       }
     }
 
-    if (!found) return [];
-    const result: Array<{ gx: number; gz: number }> = [];
-    let trace = goalIdx;
+    const endIdx = found ? goalIdx : bestClosestIdx;
+    if (endIdx === startIdx) return [];
+
+    const rawPts: Array<{ x: number; z: number }> = [];
+    let trace = endIdx;
     while (trace !== -1 && trace !== startIdx) {
-      result.push({ gx: trace % n, gz: Math.floor(trace / n) });
+      const tx = trace % dim;
+      const tz = Math.floor(trace / dim);
+      rawPts.push(this.subToWorld(tx, tz, nav));
       trace = parent[trace];
     }
-    result.reverse();
-    return result;
+    rawPts.reverse();
+    if (found && rawPts.length > 0) {
+      const gp = this.subToWorld(goal.sx, goal.sz, nav);
+      if (this.segmentClearForRadius(gp.x, gp.z, goalX, goalZ, radius * 0.9, true)) {
+        rawPts[rawPts.length - 1] = { x: goalX, z: goalZ };
+      }
+    }
+
+    // String-pull smoothing: jump ahead along obstacle-free capsule corridors
+    if (rawPts.length <= 2) return rawPts;
+    const smoothed: Array<{ x: number; z: number }> = [];
+    let anchorX = startX;
+    let anchorZ = startZ;
+    let i = 0;
+    while (i < rawPts.length) {
+      let furthest = i;
+      const maxLook = Math.min(rawPts.length - 1, i + 12);
+      for (let j = maxLook; j > i; j--) {
+        if (this.segmentClearForRadius(anchorX, anchorZ, rawPts[j].x, rawPts[j].z, radius + 0.05, true)) {
+          furthest = j;
+          break;
+        }
+      }
+      smoothed.push(rawPts[furthest]);
+      anchorX = rawPts[furthest].x;
+      anchorZ = rawPts[furthest].z;
+      i = furthest + 1;
+    }
+    return smoothed;
+  }
+
+  /**
+   * Local multi-whisker dynamic obstacle avoidance + entity-entity separation steering.
+   * Prevents NPCs from clipping/getting hung on doorframes, chair legs, tables, poles, or each other.
+   */
+  private steerAroundObstacles(
+    ent: EntityInstance,
+    targetX: number,
+    targetZ: number,
+    distToTarget: number,
+  ): { yaw: number; blockedAhead: boolean } {
+    if (!this.levelData) return { yaw: ent.yaw, blockedAhead: false };
+    const prof = ent.profile;
+    const r = prof.colliderRadius;
+    const h = prof.colliderHeight;
+    const baseYaw = Math.atan2(targetX - ent.x, targetZ - ent.z);
+
+    // Candidate steering offsets around desired heading (symmetric, weighted by avoidSide consistency)
+    const side = ent.avoidSide >= 0 ? 1 : -1;
+    const offsets = [
+      0,
+      0.34 * side,
+      -0.34 * side,
+      0.68 * side,
+      -0.68 * side,
+      1.06 * side,
+      -1.06 * side,
+      1.48 * side,
+      -1.48 * side,
+      1.98 * side,
+      -1.98 * side,
+    ];
+    const maxFeeler = Math.min(1.65, Math.max(0.55, distToTarget));
+    const feelerDists = maxFeeler > 1.05 ? [0.46, 0.92, maxFeeler] : [0.44, maxFeeler];
+
+    let bestScore = -1e9;
+    let bestYaw = baseYaw;
+    let zeroOffsetBlocked = false;
+
+    for (let oi = 0; oi < offsets.length; oi++) {
+      const off = offsets[oi];
+      const candYaw = normalizeAngle(baseYaw + off);
+      const ux = Math.sin(candYaw);
+      const uz = Math.cos(candYaw);
+
+      let clearFrac = 1.0;
+      let hitAny = false;
+      for (let fi = 0; fi < feelerDists.length; fi++) {
+        const fd = feelerDists[fi];
+        const px = ent.x + ux * fd;
+        const pz = ent.z + uz * fd;
+        const fy = this.levelData.sampleFloorHeight(px, pz);
+        if (Math.abs(fy - ent.y) > 0.95 || this.entityCollides(px, pz, fy, r, h)) {
+          hitAny = true;
+          clearFrac = fi === 0 ? 0.0 : feelerDists[fi - 1] / maxFeeler;
+          break;
+        }
+        // Soft separation from other active entities
+        for (const other of this.entities) {
+          if (other === ent || other.defeated) continue;
+          const minSep = r + other.profile.colliderRadius + 0.16;
+          if ((px - other.x) ** 2 + (pz - other.z) ** 2 < minSep * minSep) {
+            clearFrac = Math.min(clearFrac, Math.max(0.2, fd / maxFeeler - 0.25));
+          }
+        }
+      }
+
+      if (oi === 0) zeroOffsetBlocked = hitAny;
+
+      const goalAlign = Math.cos(off);
+      const turnContinuity = Math.cos(normalizeAngle(candYaw - ent.yaw)) * 0.22;
+      const sideBias = off * side > 0 ? 0.08 : 0;
+      const penalty = hitAny && clearFrac < 0.35 ? -2.4 : 0;
+      const score = clearFrac * 1.95 + goalAlign * 1.35 + turnContinuity + sideBias + penalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestYaw = candYaw;
+      }
+    }
+
+    if (zeroOffsetBlocked) {
+      const turnDiff = normalizeAngle(bestYaw - baseYaw);
+      if (Math.abs(turnDiff) > 0.12) {
+        ent.avoidSide = turnDiff >= 0 ? 1 : -1;
+      }
+    }
+    return { yaw: bestYaw, blockedAhead: zeroOffsetBlocked };
+  }
+
+  /** Picks the widest clear escape bearing around an entity when pinned in a corner or chair pocket. */
+  private findBestEscapeYaw(ent: EntityInstance): number {
+    if (!this.levelData) return normalizeAngle(ent.yaw + Math.PI * 0.75);
+    const r = ent.profile.colliderRadius;
+    const h = ent.profile.colliderHeight;
+    let bestYaw = normalizeAngle(ent.yaw + Math.PI * 0.75 * ent.avoidSide);
+    let bestClear = -1;
+    const probes = 12;
+    for (let i = 0; i < probes; i++) {
+      const ang = -Math.PI + (i / probes) * Math.PI * 2;
+      const ux = Math.sin(ang);
+      const uz = Math.cos(ang);
+      let clearDist = 0;
+      for (const d of [0.42, 0.85, 1.35, 1.85]) {
+        const px = ent.x + ux * d;
+        const pz = ent.z + uz * d;
+        const fy = this.levelData.sampleFloorHeight(px, pz);
+        if (Math.abs(fy - ent.y) > 0.95 || this.entityCollides(px, pz, fy, r, h)) break;
+        clearDist = d;
+      }
+      const turnAwayBias = Math.abs(normalizeAngle(ang - ent.yaw)) > 0.85 ? 0.2 : 0;
+      if (clearDist + turnAwayBias > bestClear) {
+        bestClear = clearDist + turnAwayBias;
+        bestYaw = ang;
+      }
+    }
+    return bestYaw;
   }
 
   private findCoverPeekCell(
@@ -514,13 +959,12 @@ export class EntityManager {
     minDist: number,
     maxDist: number,
     requireOutOfFrustum: boolean,
-  ): { gx: number; gz: number; x: number; z: number; path: Array<{ gx: number; gz: number }> } | null {
+  ): { gx: number; gz: number; x: number; z: number; path: Array<{ gx: number; gz: number }>; worldPath: Array<{ x: number; z: number }> } | null {
     if (!this.levelData) return null;
     const gs = this.levelData.gridSize;
     const cs = this.levelData.cellSize;
     const grid = this.levelData.grid;
     const cpY = target.y ?? this.levelData.sampleFloorHeight(target.x, target.z);
-    const entGrid = worldToGrid(ent.x, ent.z, gs, cs);
 
     const candidates: Array<{ gx: number; gz: number; x: number; z: number; score: number }> = [];
     for (const c of this.levelData.walkableCells) {
@@ -566,21 +1010,22 @@ export class EntityManager {
     const limit = Math.min(8, candidates.length);
     for (let i = 0; i < limit; i++) {
       const cand = candidates[i];
-      const path = this.computePath(entGrid, { gx: cand.gx, gz: cand.gz });
-      if (path.length > 0) {
-        return { gx: cand.gx, gz: cand.gz, x: cand.x, z: cand.z, path };
+      const worldPath = this.computeWorldPath(ent.x, ent.z, cand.x, cand.z, ent.profile.colliderRadius, ent.tempBlockedSubCells);
+      if (worldPath.length > 0) {
+        const path = worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
+        return { gx: cand.gx, gz: cand.gz, x: cand.x, z: cand.z, path, worldPath };
       }
     }
     return null;
   }
 
-  entityCollides(px: number, pz: number, floorY: number, r = 0.36, height = 2.0): boolean {
+  entityCollides(px: number, pz: number, floorY: number, r = 0.36, height = 2.0, ignoreDoors = false): boolean {
     if (!this.levelData) return true;
     const gs = this.levelData.gridSize;
     const cs = this.levelData.cellSize;
     const half = (gs * cs) / 2;
 
-    if (this.levelData.sharedDoors) {
+    if (!ignoreDoors && this.levelData.sharedDoors) {
       const halfW = Math.min(1.55, cs * 0.62) * 0.5;
       for (const sd of this.levelData.sharedDoors) {
         if (sd.open) continue;
@@ -688,7 +1133,7 @@ export class EntityManager {
     );
   }
 
-  /** Full up-to-4-player synchronized entity AI, spatial audio cues, and procedural skeletal kinematics */
+  /** Full up-to-4-player synchronized entity AI, obstacle-aware navigation, spatial cues, and grab kinematics */
   updateMultiPlayer(dt: number, players: PlayerPresence[], difficulty: DifficultyMode): EntityUpdateResult {
     const clampedPlayers = players.slice(0, 4);
     const bossStatus = this.getBossStatus();
@@ -700,6 +1145,7 @@ export class EntityManager {
         alertedKind: null,
         hitPlayer: false,
         hitPlayerIds: [],
+        damageEvents: [],
         flashlightFlicker: 0,
         hasBoss: bossStatus.hasBoss,
         bossHp: bossStatus.hp,
@@ -748,6 +1194,7 @@ export class EntityManager {
     let newlyAlerted = false;
     let alertedKind: EntityKind | null = null;
     const hitPlayerIds: string[] = [];
+    const damageEvents: EntityDamageEvent[] = [];
     let bossDamaged = false;
     const audioCues: EntityAudioCue[] = [];
 
@@ -761,6 +1208,14 @@ export class EntityManager {
       ent.warningCd -= dt;
       ent.vocalCd -= dt;
       if (ent.alertCd > 0) ent.alertCd -= dt;
+      if (ent.postAttackCd > 0) ent.postAttackCd = Math.max(0, ent.postAttackCd - dt);
+      if (ent.tempBlockedSubCells.size > 0) {
+        for (const [k, ttl] of ent.tempBlockedSubCells.entries()) {
+          const rem = ttl - dt;
+          if (rem <= 0) ent.tempBlockedSubCells.delete(k);
+          else ent.tempBlockedSubCells.set(k, rem);
+        }
+      }
 
       const entY = this.levelData.sampleFloorHeight(ent.x, ent.z);
       ent.y = entY;
@@ -895,8 +1350,35 @@ export class EntityManager {
         ent.burnAccum = Math.max(0, ent.burnAccum - dt * 0.5);
       }
 
+      if (ent.state === 'attack') {
+        ent.attackTimer -= dt;
+        const victim = clampedPlayers.find((p) => p.id === ent.targetPlayerId) ?? closestPlayer;
+        const aimYaw = Math.atan2(victim.x - ent.x, victim.z - ent.z);
+        const turnStep = normalizeAngle(aimYaw - ent.yaw);
+        const maxTurn = Math.min(Math.abs(turnStep), prof.turnRate * 1.6 * dt) * Math.sign(turnStep);
+        ent.yaw = normalizeAngle(ent.yaw + maxTurn);
+        ent.lookTargetYaw = normalizeAngle(aimYaw - ent.yaw);
+        ent.currentSpeed = 0;
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
+        ent.rig.root.position.set(ent.x, entY, ent.z);
+        ent.rig.root.rotation.y = ent.yaw;
+        stepEntityRigAnimation(ent.rig, ent.animPhase, 'attack', ent.elapsed, 0.25, 0, false, ent.lookTargetYaw);
+        if (ent.attackTimer <= 0) {
+          ent.state = bestTargetPlayer ? 'chase' : 'search';
+          if (ent.state === 'search') ent.searchTimer = 4.2;
+          ent.worldPath = [];
+          ent.repathTimer = 0.05;
+        }
+        continue;
+      }
+
       if (ent.state === 'stunned') {
         ent.stunTimer -= dt;
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
         stepEntityRigAnimation(ent.rig, ent.animPhase, 'stunned', ent.elapsed, 0, 0, false);
         ent.rig.root.position.set(ent.x, entY, ent.z);
         if (ent.stunTimer <= 0) {
@@ -940,6 +1422,7 @@ export class EntityManager {
           ent.investigateX = cover.x;
           ent.investigateZ = cover.z;
           ent.path = cover.path;
+          ent.worldPath = cover.worldPath;
           ent.patrolTarget = { gx: cover.gx, gz: cover.gz };
           ent.blinkStepCd = 2.4;
           ent.seenBehindTimer = 0;
@@ -960,6 +1443,7 @@ export class EntityManager {
           if (coverPatrol) {
             ent.patrolTarget = { gx: coverPatrol.gx, gz: coverPatrol.gz };
             ent.path = coverPatrol.path;
+            ent.worldPath = coverPatrol.worldPath;
             ent.idlePause = 0;
             ent.state = 'patrol';
           }
@@ -1063,21 +1547,39 @@ export class EntityManager {
         audioCues.push({ entityId: ent.id, kind: ent.kind, cue: 'warning', x: ent.x, y: entY, z: ent.z, distance: closestDist, occluded: listenerOccluded });
       }
 
-      // 6. Pathfinding
+      // 6. Sub-cell Obstacle-Aware Pathfinding (navigates around chairs, tables, poles, furniture, doorframes & stuck regions)
       ent.repathTimer -= dt;
       if (ent.repathTimer <= 0) {
-        ent.repathTimer = ent.state === 'chase' ? 0.38 : ent.state === 'stalk' ? 0.55 : 0.95;
+        ent.repathTimer = ent.state === 'chase' ? 0.34 : ent.state === 'stalk' ? 0.50 : 0.85;
         const entGrid = worldToGrid(ent.x, ent.z, gs, cs);
         const chasedPlayer = clampedPlayers.find((p) => p.id === ent.targetPlayerId) ?? closestPlayer;
         if (ent.state === 'chase') {
-          ent.path = this.computePath(entGrid, worldToGrid(chasedPlayer.x, chasedPlayer.z, gs, cs));
+          ent.worldPath = this.computeWorldPath(
+            ent.x,
+            ent.z,
+            chasedPlayer.x,
+            chasedPlayer.z,
+            prof.colliderRadius,
+            ent.tempBlockedSubCells,
+          );
+          ent.path = ent.worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
         } else if (ent.state === 'investigate' || ent.state === 'search' || ent.state === 'stalk') {
-          ent.path = this.computePath(entGrid, worldToGrid(ent.investigateX, ent.investigateZ, gs, cs));
+          ent.worldPath = this.computeWorldPath(
+            ent.x,
+            ent.z,
+            ent.investigateX,
+            ent.investigateZ,
+            prof.colliderRadius,
+            ent.tempBlockedSubCells,
+          );
+          ent.path = ent.worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
         } else {
+          const targetWorld = ent.patrolTarget ? gridToWorld(ent.patrolTarget.gx, ent.patrolTarget.gz, gs, cs) : null;
           if (
             !ent.patrolTarget ||
-            (entGrid.gx === ent.patrolTarget.gx && entGrid.gz === ent.patrolTarget.gz) ||
-            ent.path.length === 0
+            !targetWorld ||
+            Math.hypot(ent.x - targetWorld.x, ent.z - targetWorld.z) < 0.72 ||
+            ent.worldPath.length === 0
           ) {
             const cells = this.levelData.walkableCells;
             if (cells.length > 0) {
@@ -1095,12 +1597,32 @@ export class EntityManager {
                     );
                   });
               const pool = cornerPool.length > 0 && Math.random() < 0.72 ? cornerPool : cells;
-              ent.patrolTarget = pool[Math.floor(Math.random() * pool.length)];
+              for (let tryIdx = 0; tryIdx < 5; tryIdx++) {
+                const cand = pool[Math.floor(Math.random() * pool.length)];
+                const cW = gridToWorld(cand.gx, cand.gz, gs, cs);
+                const cPath = this.computeWorldPath(ent.x, ent.z, cW.x, cW.z, prof.colliderRadius, ent.tempBlockedSubCells);
+                if (cPath.length > 0) {
+                  ent.patrolTarget = cand;
+                  ent.worldPath = cPath;
+                  ent.path = cPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
+                  break;
+                }
+              }
               if (ent.state === 'return') ent.state = 'patrol';
               if (Math.random() < 0.38) ent.idlePause = 0.9 + Math.random() * 1.6;
             }
+          } else if (targetWorld) {
+            ent.worldPath = this.computeWorldPath(
+              ent.x,
+              ent.z,
+              targetWorld.x,
+              targetWorld.z,
+              prof.colliderRadius,
+              ent.tempBlockedSubCells,
+            );
+            ent.path = ent.worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
           }
-          if (ent.patrolTarget) ent.path = this.computePath(entGrid, ent.patrolTarget);
+          void entGrid;
         }
       }
 
@@ -1116,6 +1638,9 @@ export class EntityManager {
         ent.idlePause -= dt;
         ent.state = 'idle';
         ent.currentSpeed = 0;
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
         const dyaw = Math.sin(ent.elapsed * 1.1) * 0.35 * dt;
         ent.yaw = normalizeAngle(ent.yaw + dyaw);
         ent.rig.root.position.set(ent.x, entY, ent.z);
@@ -1126,29 +1651,55 @@ export class EntityManager {
         ent.state = 'patrol';
       }
 
-      // 8. Steering & Grounded Movement (matching entity profile speeds & turn rate!)
+      // 8. Steering, Dynamic Obstacle Avoidance, Stuck Detection & Grounded Movement
       const targetY = activeTarget.y ?? this.levelData.sampleFloorHeight(activeTarget.x, activeTarget.z);
       let moveX = activeTarget.x;
       let moveZ = activeTarget.z;
 
       const directTargetLos = this.hasLineOfSight(ent.x, ent.z, activeTarget.x, activeTarget.z);
-      if (ent.state === 'chase' && Math.abs(targetY - entY) <= 1.25 && directTargetLos) {
+      const directCapsuleClear =
+        ent.state === 'chase' &&
+        Math.abs(targetY - entY) <= 1.25 &&
+        directTargetLos &&
+        this.segmentClearForRadius(ent.x, ent.z, activeTarget.x, activeTarget.z, prof.colliderRadius + 0.05, true);
+
+      if (directCapsuleClear) {
         moveX = activeTarget.x;
         moveZ = activeTarget.z;
-      } else if (ent.path.length > 0) {
-        const wp = gridToWorld(ent.path[0].gx, ent.path[0].gz, gs, cs);
-        moveX = wp.x;
-        moveZ = wp.z;
-        if (Math.hypot(moveX - ent.x, moveZ - ent.z) < 0.42) ent.path.shift();
+      } else if (ent.worldPath.length > 0) {
+        while (
+          ent.worldPath.length > 1 &&
+          Math.hypot(ent.worldPath[0].x - ent.x, ent.worldPath[0].z - ent.z) < 0.42
+        ) {
+          ent.worldPath.shift();
+        }
+        moveX = ent.worldPath[0].x;
+        moveZ = ent.worldPath[0].z;
+        if (Math.hypot(moveX - ent.x, moveZ - ent.z) < 0.34) {
+          ent.worldPath.shift();
+          if (ent.worldPath.length > 0) {
+            moveX = ent.worldPath[0].x;
+            moveZ = ent.worldPath[0].z;
+          }
+        }
       } else if (ent.state === 'search') {
         // Scanning in place toward sound/doorway
+        ent.currentSpeed = 0;
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
         const dyaw = Math.sin(ent.elapsed * 2.4) * 1.1 * dt;
         ent.yaw = normalizeAngle(ent.yaw + dyaw);
         ent.rig.root.position.set(ent.x, entY, ent.z);
         ent.rig.root.rotation.y = ent.yaw;
-        stepEntityRigAnimation(ent.rig, ent.animPhase, 'search', ent.elapsed, 0.05, dyaw, false, ent.lookTargetYaw);
+        stepEntityRigAnimation(ent.rig, ent.animPhase, 'search', ent.elapsed, 0.04, dyaw, false, ent.lookTargetYaw);
         continue;
       } else {
+        ent.currentSpeed = 0;
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
+        ent.repathTimer = Math.min(ent.repathTimer, 0.12);
         stepEntityRigAnimation(ent.rig, ent.animPhase, 'idle', ent.elapsed, 0, 0, false, ent.lookTargetYaw);
         continue;
       }
@@ -1170,16 +1721,30 @@ export class EntityManager {
       if (this.levelData.definition.objective === 'escape_chase') desiredSpeed = Math.max(desiredSpeed, 3.6);
       if (ent.isBoss && ent.bossHp <= 1) desiredSpeed *= 1.16;
 
+      const prevX = ent.x;
+      const prevZ = ent.z;
+      let attemptedMoveSpeed = 0;
+
       if (mlen > 0.04) {
-        const targetYaw = Math.atan2(mdx, mdz);
+        let targetYaw: number;
+        if (ent.recoveryTimer > 0) {
+          ent.recoveryTimer -= dt;
+          targetYaw = ent.recoveryYaw;
+        } else {
+          const steered = this.steerAroundObstacles(ent, moveX, moveZ, mlen);
+          targetYaw = steered.yaw;
+        }
+
         const diff = normalizeAngle(targetYaw - ent.yaw);
-        const maxTurn = prof.turnRate * dt;
+        const maxTurn = prof.turnRate * (ent.recoveryTimer > 0 ? 1.55 : 1.15) * dt;
         const deltaYaw = Math.max(-maxTurn, Math.min(maxTurn, diff));
         ent.yaw = normalizeAngle(ent.yaw + deltaYaw);
         ent.turnDelta = deltaYaw / Math.max(0.001, dt);
 
-        // Slow heavy brutes forward speed smoothly on sharp turns & maintain camera standoff so models never clip inside view
-        const alignFactor = Math.max(0.35, Math.cos(diff * 0.5));
+        // Smooth speed modulation on sharp turns; halt forward walk during sharp obstacle-recovery pivot
+        const alignFactor = ent.recoveryTimer > 0 && Math.abs(diff) > 0.85
+          ? 0.0
+          : Math.max(0.28, Math.cos(diff * 0.55));
         const minCamStandoff =
           ent.kind === 'architect_zero'
             ? Math.max(1.22, prof.colliderRadius + 0.68)
@@ -1194,38 +1759,113 @@ export class EntityManager {
         const approachingInsideCamera =
           (flatPlayerDist < minCamStandoff || (prof.gait === 'quadruped' && snoutDist < 0.84)) &&
           (closestPlayer.x - ent.x) * uxFace + (closestPlayer.z - ent.z) * uzFace > -0.15;
-        const actualSpeed = approachingInsideCamera ? 0 : desiredSpeed * alignFactor * speedMult;
-        ent.currentSpeed = actualSpeed;
+        const stepSpeed = approachingInsideCamera ? 0 : desiredSpeed * alignFactor * speedMult;
+        attemptedMoveSpeed = approachingInsideCamera ? 0 : stepSpeed;
 
-        if (actualSpeed > 0.001) {
-          const step = Math.min(mlen, actualSpeed * dt);
+        if (stepSpeed > 0.001) {
+          const step = Math.min(mlen, stepSpeed * dt);
           const ux = Math.sin(ent.yaw);
           const uz = Math.cos(ent.yaw);
 
           const nx = ent.x + ux * step;
-          if (!this.entityCollides(nx, ent.z, entY, prof.colliderRadius, prof.colliderHeight)) {
-            ent.x = nx;
-          }
           const nz = ent.z + uz * step;
-          if (!this.entityCollides(ent.x, nz, entY, prof.colliderRadius, prof.colliderHeight)) {
+          const nextFloorY = this.levelData.sampleFloorHeight(nx, nz);
+          if (Math.abs(nextFloorY - entY) <= 0.95 && !this.entityCollides(nx, nz, nextFloorY, prof.colliderRadius, prof.colliderHeight)) {
+            ent.x = nx;
             ent.z = nz;
+          } else {
+            // Try clean axis slides first, then rotated tangent slides so NPCs glide smoothly along walls/tables/poles
+            let movedSlide = false;
+            const fxOnly = this.levelData.sampleFloorHeight(nx, ent.z);
+            if (Math.abs(fxOnly - entY) <= 0.95 && !this.entityCollides(nx, ent.z, fxOnly, prof.colliderRadius, prof.colliderHeight)) {
+              ent.x = nx;
+              movedSlide = true;
+            }
+            const fzOnly = this.levelData.sampleFloorHeight(ent.x, nz);
+            if (Math.abs(fzOnly - entY) <= 0.95 && !this.entityCollides(ent.x, nz, fzOnly, prof.colliderRadius, prof.colliderHeight)) {
+              ent.z = nz;
+              movedSlide = true;
+            }
+            if (!movedSlide) {
+              const s = ent.avoidSide >= 0 ? 1 : -1;
+              for (const angOff of [0.58 * s, -0.58 * s, 1.05 * s, -1.05 * s]) {
+                const syaw = ent.yaw + angOff;
+                const sx = ent.x + Math.sin(syaw) * step * 0.72;
+                const sz = ent.z + Math.cos(syaw) * step * 0.72;
+                const sfy = this.levelData.sampleFloorHeight(sx, sz);
+                if (Math.abs(sfy - entY) <= 0.95 && !this.entityCollides(sx, sz, sfy, prof.colliderRadius, prof.colliderHeight)) {
+                  ent.x = sx;
+                  ent.z = sz;
+                  break;
+                }
+              }
+            }
           }
         }
       } else {
-        ent.currentSpeed = 0;
         ent.turnDelta = 0;
       }
 
-      // Stride cadence tied strictly to real ground displacement -> ZERO foot sliding!
+      // Compute true ground displacement speed -> ZERO foot sliding or walking-in-place against objects!
+      const actualDisp = Math.hypot(ent.x - prevX, ent.z - prevZ);
+      const actualSpeed = dt > 0.0001 ? actualDisp / dt : 0;
+      ent.currentSpeed = actualSpeed;
+
+      // Continuous Progress Monitor & Automatic Stuck Detection / Recovery
+      if (attemptedMoveSpeed > 0.15) {
+        ent.progressTimer += dt;
+        if (ent.progressTimer >= 0.32) {
+          const netMoved = Math.hypot(ent.x - ent.progressAnchorX, ent.z - ent.progressAnchorZ);
+          const expectedMin = Math.max(0.08, attemptedMoveSpeed * ent.progressTimer * 0.22);
+          ent.progressAnchorX = ent.x;
+          ent.progressAnchorZ = ent.z;
+          ent.progressTimer = 0;
+
+          if (netMoved < expectedMin) {
+            ent.stuckStrikes += 1;
+            ent.currentSpeed = 0;
+            // Mark jammed obstacle sub-cell ahead temporarily so A* routes cleanly around it
+            if (this.navGrid) {
+              const nav = this.navGrid;
+              const blockAhead = this.worldToSub(ent.x + Math.sin(ent.yaw) * 0.58, ent.z + Math.cos(ent.yaw) * 0.58, nav);
+              const bIdx = blockAhead.sz * nav.dim + blockAhead.sx;
+              const selfSub = this.worldToSub(ent.x, ent.z, nav);
+              if (blockAhead.sx !== selfSub.sx || blockAhead.sz !== selfSub.sz) {
+                ent.tempBlockedSubCells.set(bIdx, 5.0);
+              }
+            }
+
+            // Stop pushing, select open escape direction, flip avoidance preference, & force immediate repath
+            ent.avoidSide = -ent.avoidSide;
+            ent.recoveryYaw = this.findBestEscapeYaw(ent);
+            ent.recoveryTimer = 0.45;
+            ent.worldPath = [];
+            ent.repathTimer = 0;
+
+            if ((ent.state === 'patrol' || ent.state === 'return') && ent.stuckStrikes >= 3) {
+              ent.patrolTarget = null;
+              ent.stuckStrikes = 0;
+            }
+          } else if (netMoved >= expectedMin * 1.45) {
+            ent.stuckStrikes = 0;
+          }
+        }
+      } else {
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
+      }
+
+      // Stride cadence locked strictly to true physical displacement
       const strideFactor = prof.gait === 'quadruped' ? 2.8 : 2.35;
-      ent.animPhase += Math.max(0.4, ent.currentSpeed) * strideFactor * dt;
+      ent.animPhase += ent.currentSpeed * strideFactor * dt;
 
       // Synced footstep audio pulse at each foot strike half-cycle
       const stepHalf = Math.floor(ent.animPhase / Math.PI);
       const speedRatio = ent.currentSpeed / Math.max(0.5, prof.chaseSpeed);
       if (stepHalf !== ent.prevStepHalf) {
         ent.prevStepHalf = stepHalf;
-        if (closestDist < 22 && ent.currentSpeed > 0.45) {
+        if (closestDist < 22 && ent.currentSpeed > 0.35) {
           audioCues.push({
             entityId: ent.id,
             kind: ent.kind,
@@ -1247,7 +1887,7 @@ export class EntityManager {
       stepEntityRigAnimation(
         ent.rig,
         ent.animPhase,
-        ent.state,
+        ent.currentSpeed < 0.06 && ent.recoveryTimer <= 0 ? 'idle' : ent.state,
         ent.elapsed,
         speedRatio,
         ent.turnDelta,
@@ -1255,20 +1895,53 @@ export class EntityManager {
         ent.lookTargetYaw,
       );
 
-      // 9. Fair Attack / Contact Evaluation across all connected players (requires unobstructed LOS so closed doors protect players)
-      for (const p of clampedPlayers) {
-        if (p.isHiding) continue;
-        const pY = p.y ?? this.levelData.sampleFloorHeight(p.x, p.z);
-        if (
-          Math.hypot(p.x - ent.x, p.z - ent.z) < hitboxes.reachRadius &&
-          Math.abs(pY - newY) < 1.85 &&
-          this.hasLineOfSight(ent.x, ent.z, p.x, p.z)
-        ) {
-          if (!this.hitCooldowns.has(p.id) && difficulty !== 'explorer') {
-            this.hitCooldowns.set(p.id, 2.2);
-            hitPlayerIds.push(p.id);
-            ent.state = 'stunned';
-            ent.stunTimer = 1.5;
+      // 9. Fair Attack / Synchronized Grab Evaluation (emits unique damageEventId per valid wound)
+      if (ent.postAttackCd <= 0) {
+        for (const p of clampedPlayers) {
+          if (p.isHiding) continue;
+          const pY = p.y ?? this.levelData.sampleFloorHeight(p.x, p.z);
+          if (
+            Math.hypot(p.x - ent.x, p.z - ent.z) < hitboxes.reachRadius &&
+            Math.abs(pY - newY) < 1.85 &&
+            this.hasLineOfSight(ent.x, ent.z, p.x, p.z)
+          ) {
+            if (!this.hitCooldowns.has(p.id) && difficulty !== 'explorer') {
+              this.hitCooldowns.set(p.id, 1.75);
+              hitPlayerIds.push(p.id);
+              const damageEventId = `dmg-${this.nextDamageSeq++}-${ent.id}-${p.id}`;
+              damageEvents.push({
+                damageEventId,
+                targetId: p.id,
+                entityId: ent.id,
+                entityKind: ent.kind,
+              });
+              ent.targetPlayerId = p.id;
+              ent.yaw = Math.atan2(p.x - ent.x, p.z - ent.z);
+              // Keep safe standoff distance outside player's camera near plane during grab
+              const dxP = ent.x - p.x;
+              const dzP = ent.z - p.z;
+              const dP = Math.hypot(dxP, dzP);
+              const safeMin = Math.max(0.88, prof.colliderRadius + 0.44);
+              if (dP < safeMin) {
+                const bx = dP > 0.01 ? dxP / dP : -Math.sin(ent.yaw);
+                const bz = dP > 0.01 ? dzP / dP : -Math.cos(ent.yaw);
+                const pushX = p.x + bx * safeMin;
+                const pushZ = p.z + bz * safeMin;
+                const pushY = this.levelData.sampleFloorHeight(pushX, pushZ);
+                if (!this.entityCollides(pushX, pushZ, pushY, prof.colliderRadius, prof.colliderHeight)) {
+                  ent.x = pushX;
+                  ent.z = pushZ;
+                  ent.y = pushY;
+                }
+              }
+              ent.state = 'attack';
+              ent.attackTimer = 0.58;
+              ent.postAttackCd = 1.45;
+              ent.rig.root.position.set(ent.x, ent.y, ent.z);
+              ent.rig.root.rotation.y = ent.yaw;
+              stepEntityRigAnimation(ent.rig, ent.animPhase, 'attack', ent.elapsed, 0.25, 0, false, 0);
+              break;
+            }
           }
         }
       }
@@ -1284,6 +1957,7 @@ export class EntityManager {
       alertedKind,
       hitPlayer: hitPlayerIds.length > 0,
       hitPlayerIds,
+      damageEvents,
       flashlightFlicker,
       hasBoss: bossStatus.hasBoss,
       bossHp: latestBoss.hp,

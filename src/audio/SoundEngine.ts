@@ -2057,6 +2057,85 @@ export class SoundEngine {
     osc.stop(now + 0.4);
   }
 
+  /** High-impact, soft-limited horror sting + entity-tuned vocal shriek synced with 3D Face Jumpscare. */
+  playWoundJumpscareAudio(entityKind?: EntityKind): void {
+    this.ensureContext();
+    if (!this.ctx || !this.sfxBus) return;
+    const now = this.ctx.currentTime;
+    const baseHz = entityKind ? getEntityProfile(entityKind).audio.alertFreqStart : 210;
+
+    // Dedicated soft-clipper & peak limiter stage preventing digital distortion
+    const limiter = this.ctx.createDynamicsCompressor();
+    limiter.threshold.setValueAtTime(-12, now);
+    limiter.knee.setValueAtTime(10, now);
+    limiter.ratio.setValueAtTime(12, now);
+    limiter.attack.setValueAtTime(0.002, now);
+    limiter.release.setValueAtTime(0.18, now);
+    limiter.connect(this.sfxBus);
+
+    // 1. Sub-bass chest impact slam (98 Hz -> 32 Hz)
+    const subOsc = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    subOsc.type = 'triangle';
+    subOsc.frequency.setValueAtTime(98, now);
+    subOsc.frequency.exponentialRampToValueAtTime(32, now + 0.34);
+    subGain.gain.setValueAtTime(0.42, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    subOsc.connect(subGain);
+    subGain.connect(limiter);
+    subOsc.start(now);
+    subOsc.stop(now + 0.44);
+
+    // 2. Dissonant screeching formant burst tailored subtly by entity vocal register
+    const shriekA = this.ctx.createOscillator();
+    const shriekB = this.ctx.createOscillator();
+    const shFilter = this.ctx.createBiquadFilter();
+    const shGain = this.ctx.createGain();
+    const lfo = this.ctx.createOscillator();
+    const lfoGain = this.ctx.createGain();
+
+    const startHz = Math.max(220, Math.min(540, baseHz * 2.1));
+    shriekA.type = 'sawtooth';
+    shriekB.type = 'sawtooth';
+    shriekA.frequency.setValueAtTime(startHz, now);
+    shriekA.frequency.exponentialRampToValueAtTime(startHz * 1.48, now + 0.10);
+    shriekA.frequency.exponentialRampToValueAtTime(startHz * 0.62, now + 0.64);
+    shriekB.frequency.setValueAtTime(startHz * 1.07, now);
+    shriekB.frequency.exponentialRampToValueAtTime(startHz * 1.61, now + 0.12);
+    shriekB.frequency.exponentialRampToValueAtTime(startHz * 0.56, now + 0.64);
+
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(34, now);
+    lfoGain.gain.setValueAtTime(38, now);
+    lfo.connect(lfoGain);
+    lfoGain.connect(shriekA.frequency);
+    lfoGain.connect(shriekB.frequency);
+
+    shFilter.type = 'bandpass';
+    shFilter.frequency.setValueAtTime(1450, now);
+    shFilter.frequency.exponentialRampToValueAtTime(680, now + 0.65);
+    shFilter.Q.setValueAtTime(2.6, now);
+
+    shGain.gain.setValueAtTime(0.001, now);
+    shGain.gain.linearRampToValueAtTime(0.26, now + 0.022);
+    shGain.gain.exponentialRampToValueAtTime(0.001, now + 0.68);
+
+    shriekA.connect(shFilter);
+    shriekB.connect(shFilter);
+    shFilter.connect(shGain);
+    shGain.connect(limiter);
+
+    shriekA.start(now);
+    shriekB.start(now);
+    lfo.start(now);
+    shriekA.stop(now + 0.70);
+    shriekB.stop(now + 0.70);
+    lfo.stop(now + 0.70);
+
+    // 3. Sudden close breathy air-slam transient
+    this.playNoiseBurstTo(limiter, 0.36, 1750, 0.34, now);
+  }
+
   playNoclipExit(): void {
     this.ensureContext();
     if (!this.ctx || !this.sfxBus) return;

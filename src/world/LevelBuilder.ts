@@ -1774,6 +1774,12 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
 
       root.add(grp);
       addSolidRotatedBox(wx, wy + 0.72, wz, 1.80, 1.48, 1.22, yaw);
+      // Cover the protruding rolling swivel chair footprint cleanly in world space
+      const chCos = Math.cos(yaw);
+      const chSin = Math.sin(yaw);
+      const chWx = wx + (-0.10) * chCos + 0.56 * chSin;
+      const chWz = wz - (-0.10) * chSin + 0.56 * chCos;
+      addSolidRotatedBox(chWx, wy + 0.48, chWz, 0.56, 0.96, 0.58, yaw);
       contactShadows.push({ x: wx, y: wy + 0.014, z: wz, sx: 2.25, sz: 1.95 });
     };
 

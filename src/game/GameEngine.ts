@@ -11,6 +11,7 @@ import { EntityManager } from '../entities/EntityManager.ts';
 import { getLevelDefinition } from '../levels/levelsData.ts';
 import type {
   CoopPlayerState,
+  EntityKind,
   GamePlayMode,
   GameSettings,
   InventoryState,
@@ -23,6 +24,7 @@ import type {
   SuitColorId,
   SurfaceMaterial,
 } from '../types.ts';
+import { FaceJumpscareController } from './FaceJumpscare.ts';
 import { SUIT_COLOR_CATALOG as SUIT_CATALOG } from '../types.ts';
 import { DEFAULT_KEYBINDS, formatKeyCodeLabel } from '../storage.ts';
 import { buildLevelScene, type BuiltSceneResult } from '../world/LevelBuilder.ts';
@@ -147,6 +149,7 @@ export class GameEngine {
   private entities = new EntityManager();
   private player = new PlayerController();
   private viewModel = new PlayerViewModel();
+  private faceJumpscare = new FaceJumpscareController();
   private noclipCutscene = new NoclipCutscene();
   private introSync = new IntroSyncController();
   private coop: CoopSessionManager;
@@ -196,6 +199,9 @@ export class GameEngine {
   private prevZ = 0;
   private localSpeed = 0;
   private localDowned = false;
+  private pendingDeathTimer = 0;
+  private pendingDeathLevelId = 0;
+  private handledDamageEvents = new Set<string>();
   private manualInteractPulse = 0;
   private rafId = 0;
   private cleanupInput: (() => void) | null = null;
@@ -254,6 +260,7 @@ export class GameEngine {
       175,
     );
     this.camera.add(this.viewModel.root);
+    this.camera.add(this.faceJumpscare.root);
     this.viewModel.root.visible = false;
 
     this.camFillLight = new THREE.PointLight(0xf6ebd6, 0.26, 6.2, 1.8);
@@ -519,15 +526,26 @@ export class GameEngine {
           this.entities.applySnapshots(snaps, this.lastDt);
         }
       },
-      onPlayerDamaged: (targetId, health, downed) => {
-        if (targetId === this.coop.localId) {
-          this.player.health = health;
-          if (downed && !this.localDowned) {
-            this.localDowned = true;
-            this.damageFlash = 1.0;
-            this.sound.playDamageHit();
-            this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you!');
-          }
+      onPlayerDamaged: (targetId, health, downed, damageEventId, entityKind) => {
+        if (targetId !== this.coop.localId) return;
+        if (this.save.playMode === 'test') return;
+        const prevHp = this.player.health;
+        this.player.health = health;
+        const isFreshEvent = Boolean(damageEventId && !this.handledDamageEvents.has(damageEventId));
+        if (isFreshEvent && damageEventId) {
+          this.triggerWoundJumpscare(damageEventId, entityKind ?? 'filament_strider', downed || health <= 0);
+        } else if (!damageEventId && (health < prevHp || (downed && !this.localDowned))) {
+          this.triggerWoundJumpscare(`net-${Date.now()}-${health}`, entityKind ?? 'filament_strider', downed || health <= 0);
+        }
+        if (downed && !this.localDowned) {
+          this.localDowned = true;
+          this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you!');
+        } else if (health <= 0 && !downed && this.pendingDeathTimer <= 0) {
+          this.localDowned = true;
+          this.pendingDeathTimer = 0.62;
+          this.pendingDeathLevelId = this.built?.data.definition.id ?? this.save.currentLevel;
+        } else if (health < prevHp && !downed) {
+          this.callbacks.onNotification('You are wounded.');
         }
       },
       onPlayerRevived: (targetId, byId) => {
@@ -839,8 +857,28 @@ export class GameEngine {
     return this.built?.data.definition.id ?? this.save.currentLevel;
   }
 
+  private triggerWoundJumpscare(damageEventId: string, entityKind: EntityKind, severe = false): void {
+    if (this.handledDamageEvents.has(damageEventId)) return;
+    this.handledDamageEvents.add(damageEventId);
+    if (this.handledDamageEvents.size > 160) {
+      const oldest = this.handledDamageEvents.values().next().value;
+      if (oldest) this.handledDamageEvents.delete(oldest);
+    }
+    this.player.adrenalineTimer = 1.65;
+    this.damageFlash = severe ? 1.0 : 0.92;
+    this.glitchBurst = 1.0;
+    this.faceJumpscare.trigger(damageEventId, entityKind);
+    this.sound.playDamageHit();
+    this.sound.playWoundJumpscareAudio(entityKind);
+    this.sound.playStaticGlitch(0.95);
+  }
+
   setMode(mode: GameModeState): void {
     this.mode = mode;
+    if (mode !== 'playing') {
+      this.faceJumpscare.clear();
+      this.pendingDeathTimer = 0;
+    }
     if (mode === 'playing') {
       this.sound.ensureContext();
       if (this.built) {
@@ -990,6 +1028,10 @@ export class GameEngine {
     );
     this.prevX = this.player.x;
     this.prevZ = this.player.z;
+    this.localDowned = false;
+    this.pendingDeathTimer = 0;
+    this.faceJumpscare.clear();
+    this.handledDamageEvents.clear();
     this.viewModel.setHazmatMode(levelId >= -1, this.save.suitColor ?? 'yellow');
 
     if (levelId === -2 || levelId === -4) {
@@ -1922,9 +1964,9 @@ export class GameEngine {
         }
         const entRes = this.entities.updateMultiPlayer(dt, presences, effectiveDifficulty);
         this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
-        for (const pid of entRes.hitPlayerIds) {
-          if (pid !== this.coop.localId) {
-            this.coop.applyHostEntityDamage(pid, 1);
+        for (const ev of entRes.damageEvents) {
+          if (ev.targetId !== this.coop.localId) {
+            this.coop.applyHostEntityDamage(ev.targetId, 1, ev.damageEventId, ev.entityKind);
           }
         }
       } else {
@@ -1935,6 +1977,26 @@ export class GameEngine {
     }
 
     if (this.mode !== 'playing') return;
+
+    if (this.pendingDeathTimer > 0) {
+      this.pendingDeathTimer -= dt;
+      this.damageFlash = Math.max(0.45, this.damageFlash - dt * 0.5);
+      const j = this.faceJumpscare.update(dt);
+      const basePitch = this.player.pitch;
+      const baseYaw = this.player.yaw;
+      this.camera.rotation.set(basePitch + j.camPitchOffset, baseYaw + j.camYawOffset, j.camRollOffset, 'YXZ');
+      this.camera.fov = this.settings.fov + j.fovOffset;
+      this.camera.updateProjectionMatrix();
+      if (this.pendingDeathTimer <= 0) {
+        this.pendingDeathTimer = 0;
+        this.faceJumpscare.clear();
+        this.save.totalDeaths += 1;
+        this.callbacks.onSaveChanged();
+        this.setMode('dead');
+        this.callbacks.onPlayerDeath(this.pendingDeathLevelId);
+      }
+      return;
+    }
 
     if (this.scene8LandingActive && this.built) {
       this.levelElapsed += dt;
@@ -2687,9 +2749,9 @@ export class GameEngine {
       entRes = this.entities.updateMultiPlayer(dt, presences, effectiveDifficulty);
       if (this.coop.isActive()) {
         this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
-        for (const pid of entRes.hitPlayerIds) {
-          if (pid !== this.coop.localId) {
-            this.coop.applyHostEntityDamage(pid, 1);
+        for (const ev of entRes.damageEvents) {
+          if (ev.targetId !== this.coop.localId) {
+            this.coop.applyHostEntityDamage(ev.targetId, 1, ev.damageEventId, ev.entityKind);
           }
         }
       }
@@ -2713,6 +2775,7 @@ export class GameEngine {
         alertedKind: null,
         hitPlayer: false,
         hitPlayerIds: [],
+        damageEvents: [],
         flashlightFlicker: near < 14 ? Math.max(0, 1 - near / 14) : 0,
         hasBoss: bStat.hasBoss,
         bossHp: bStat.hp,
@@ -2844,18 +2907,18 @@ export class GameEngine {
       this.sound.playStaticGlitch(0.45);
     }
 
+    const localKey = this.coop.isActive() ? this.coop.localId : 'local';
+    const localWoundEv = entRes.damageEvents.find((ev) => ev.targetId === localKey);
     const localHit =
       this.save.playMode !== 'test' &&
       !this.localDowned &&
-      (this.coop.isActive() ? entRes.hitPlayerIds.includes(this.coop.localId) : entRes.hitPlayer);
+      (Boolean(localWoundEv) || (this.coop.isActive() ? entRes.hitPlayerIds.includes(this.coop.localId) : entRes.hitPlayer));
 
     if (localHit) {
       this.player.health = Math.max(0, this.player.health - 1);
-      this.player.adrenalineTimer = 1.6;
-      this.damageFlash = 0.85;
-      this.glitchBurst = 1.0;
-      this.sound.playDamageHit();
-      this.sound.playStaticGlitch(0.95);
+      const evtId = localWoundEv?.damageEventId ?? `local-dmg-${Math.round(this.levelElapsed * 1000)}-${this.player.health}`;
+      const evtKind = localWoundEv?.entityKind ?? 'filament_strider';
+      this.triggerWoundJumpscare(evtId, evtKind, this.player.health <= 0);
       if (this.player.health <= 0) {
         const aliveTeammates = this.coop.isActive()
           ? this.coop.getConnectedPlayers().filter((pl) => pl.id !== this.coop.localId && !pl.downed).length
@@ -2865,11 +2928,10 @@ export class GameEngine {
           this.coop.reportHealthChange(0, true);
           this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you [E] or press [T] for Help!');
         } else {
-          this.save.totalDeaths += 1;
-          this.callbacks.onSaveChanged();
-          this.setMode('dead');
-          this.callbacks.onPlayerDeath(this.built.data.definition.id);
-          return;
+          this.localDowned = true;
+          this.coop.reportHealthChange(0, false);
+          this.pendingDeathTimer = 0.62;
+          this.pendingDeathLevelId = this.built.data.definition.id;
         }
       } else {
         this.coop.reportHealthChange(this.player.health, false);
@@ -2887,9 +2949,18 @@ export class GameEngine {
           (this.save.difficulty === 'explorer' ? 0.35 : this.save.difficulty === 'nightmare' ? 1.35 : 1.0);
     this.player.sanity = Math.max(0, this.player.sanity - totalDrain * dt);
 
+    const jsRes = this.faceJumpscare.update(dt);
+    if (jsRes.active) {
+      this.camera.rotation.x += jsRes.camPitchOffset;
+      this.camera.rotation.y += jsRes.camYawOffset;
+      this.camera.rotation.z += jsRes.camRollOffset;
+      this.camera.fov = this.settings.fov + jsRes.fovOffset;
+      this.camera.updateProjectionMatrix();
+    }
+
     const sanityGlitch = Math.max(0, (55 - this.player.sanity) / 55);
     const proxGlitch = entRes.nearestDistance < 11 ? (11 - entRes.nearestDistance) / 11 : 0;
-    const glitchIntensity = Math.min(1, Math.max(this.glitchBurst, proxGlitch * 0.82, sanityGlitch * 0.65));
+    const glitchIntensity = Math.min(1, Math.max(this.glitchBurst, proxGlitch * 0.82, sanityGlitch * 0.65, jsRes.vignetteStrength * 0.92));
     if (glitchIntensity > 0.16) {
       this.camera.rotation.z += Math.sin(elapsedSec * 2.1) * glitchIntensity * 0.004;
     }

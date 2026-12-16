@@ -160,14 +160,35 @@ export function animateEntityRig(
   const isInvestigate = state === 'investigate';
   const isSearch = state === 'search';
   const isStunned = state === 'stunned';
+  const isAttack = state === 'attack';
   const isIdle = state === 'idle';
   const isActive = isChase || isStalk;
-  const moveAmp = isIdle ? 0.03 : isSearch && speedRatio < 0.08 ? 0.04 : Math.min(1.18, Math.max(0.18, speedRatio));
+  const moveAmp = isIdle || speedRatio < 0.04 ? 0.02 : isSearch && speedRatio < 0.08 ? 0.04 : Math.min(1.18, Math.max(0.14, speedRatio));
 
   // Smooth reactive neck/head orientation toward stimuli / threats
   const clampedLook = Math.max(-0.78, Math.min(0.78, lookTargetYaw));
   rig.headYawSmoothed = (rig.headYawSmoothed ?? 0) + (clampedLook - (rig.headYawSmoothed ?? 0)) * 0.16;
   const targetLook = rig.headYawSmoothed;
+
+  if (isAttack) {
+    const lungePulse = Math.sin(elapsed * 22);
+    const snap = Math.max(0, Math.sin(elapsed * 11));
+    rig.pelvis.position.y = rig.basePelvisY - 0.05;
+    rig.spine.rotation.set(0.32 + snap * 0.14, lungePulse * 0.08, 0);
+    rig.head.rotation.set(-0.16, targetLook * 0.45, lungePulse * 0.08);
+    rig.jaw.rotation.x = 0.56 + Math.abs(lungePulse) * 0.22;
+    rig.armL.rotation.set(-1.38 - snap * 0.18, -0.18, 0.14);
+    rig.armR.rotation.set(-1.38 - snap * 0.18, 0.18, -0.14);
+    rig.forearmL.rotation.x = -0.36;
+    rig.forearmR.rotation.x = -0.36;
+    rig.handL.rotation.set(0.24 + lungePulse * 0.18, 0, -0.12);
+    rig.handR.rotation.set(0.24 - lungePulse * 0.18, 0, 0.12);
+    rig.legL.rotation.x = -0.22;
+    rig.legR.rotation.x = 0.26;
+    rig.shinL.rotation.x = 0.28;
+    rig.shinR.rotation.x = 0.18;
+    return;
+  }
 
   if (isStunned) {
     const spasm = Math.sin(elapsed * 26);

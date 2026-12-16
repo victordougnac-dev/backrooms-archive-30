@@ -2,6 +2,7 @@ import type {
   CoopPlayerState,
   CoopSharedDoorState,
   CoopSyncConsoleState,
+  EntityKind,
   EntitySnapshot,
   GamePlayMode,
   LevelCheckpointState,
@@ -71,7 +72,13 @@ export interface CoopSessionCallbacks {
   onConsolesChanged?: (consoles: CoopSyncConsoleState[], unlocked: boolean) => void;
   onEntitySnapshots?: (snaps: EntitySnapshot[]) => void;
   onPlayerRevived?: (targetId: string, byId: string) => void;
-  onPlayerDamaged?: (targetId: string, health: number, downed: boolean) => void;
+  onPlayerDamaged?: (
+    targetId: string,
+    health: number,
+    downed: boolean,
+    damageEventId?: string,
+    entityKind?: EntityKind,
+  ) => void;
   onRadioPing?: (ping: CoopPingEvent) => void;
   onRemoteStepAudio?: (playerId: string, x: number, z: number, sprinting: boolean) => void;
   onRemoteFlashlightAudio?: (playerId: string, x: number, z: number) => void;
@@ -138,7 +145,7 @@ type PacketPayload =
   | { kind: 'downed_report'; health: number; downed: boolean }
   | { kind: 'revive_req'; targetId: string }
   | { kind: 'revive_ok'; targetId: string; byId: string }
-  | { kind: 'damage_sync'; targetId: string; health: number; downed: boolean }
+  | { kind: 'damage_sync'; targetId: string; health: number; downed: boolean; damageEventId?: string; entityKind?: EntityKind }
   | { kind: 'radio_ping'; ping: CoopPingEvent }
   | { kind: 'ending_event'; stage: EndingEventStage; elapsedRunSec?: number }
   | { kind: 'host_ping' }
@@ -734,7 +741,7 @@ export class CoopSessionManager {
   }
 
   /** Host applies damage to any connected player (e.g. from authoritative EntityManager AI hits). */
-  applyHostEntityDamage(targetPlayerId: string, amount = 1): void {
+  applyHostEntityDamage(targetPlayerId: string, amount = 1, damageEventId?: string, entityKind?: EntityKind): void {
     if (!this.active || !this.isHost()) return;
     const p = this.players.get(targetPlayerId);
     if (!p || !p.connected || p.downed) return;
@@ -742,8 +749,11 @@ export class CoopSessionManager {
     if (p.health <= 0 && this.getPlayerCount() > 1) {
       p.downed = true;
     }
-    this.send({ kind: 'damage_sync', targetId: targetPlayerId, health: p.health, downed: p.downed }, 'reliable');
-    this.callbacks.onPlayerDamaged?.(targetPlayerId, p.health, p.downed);
+    this.send(
+      { kind: 'damage_sync', targetId: targetPlayerId, health: p.health, downed: p.downed, damageEventId, entityKind },
+      'reliable',
+    );
+    this.callbacks.onPlayerDamaged?.(targetPlayerId, p.health, p.downed, damageEventId, entityKind);
   }
 
   /** Periodic tick: remote interpolation, teammate spatial footstep triggers, & host heartbeat timeout detection. */
@@ -1330,7 +1340,7 @@ export class CoopSessionManager {
           target.health = p.health;
           target.downed = p.downed;
         }
-        this.callbacks.onPlayerDamaged?.(p.targetId, p.health, p.downed);
+        this.callbacks.onPlayerDamaged?.(p.targetId, p.health, p.downed, p.damageEventId, p.entityKind);
         this.callbacks.onRosterChanged?.();
         break;
       }

@@ -64,7 +64,8 @@ export type EntityBehaviorState =
   | 'chase'
   | 'search'
   | 'return'
-  | 'stunned';
+  | 'stunned'
+  | 'attack';
 
 export interface PlayerPresence {
   id: string;
