@@ -237,6 +237,18 @@ export class SoundEngine {
 
     this.masterGain.connect(this.compressor);
     this.compressor.connect(this.ctx.destination);
+
+    if (typeof document !== 'undefined') {
+      const reviveAudio = () => {
+        if (!this.ctx || this.focusPaused) return;
+        const state = this.ctx.state as string;
+        if (state === 'suspended' || state === 'interrupted') {
+          void this.ctx.resume().catch(() => {});
+        }
+      };
+      document.addEventListener('touchend', reviveAudio, { passive: true });
+      document.addEventListener('pointerdown', reviveAudio, { passive: true });
+    }
   }
 
   private buildRoomImpulse(preset: ReverbPreset): AudioBuffer | null {

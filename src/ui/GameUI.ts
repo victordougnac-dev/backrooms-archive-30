@@ -166,7 +166,23 @@ export class GameUI {
     this.buildStaticShell();
     this.syncAutoTouchMode();
     this.engine.setMinimapCanvas(this.minimapCanvas);
-    this.showTitle();
+    const qs = typeof window !== 'undefined' ? window.location.search : '';
+    const hasPlatformLaunchHint =
+      qs.includes('instantJoin=true') || qs.includes('czy_invite=true') || /[?&](?:room|roomId|roomName)=/i.test(qs);
+    if (hasPlatformLaunchHint) {
+      this.setOverlayMode('connecting_party');
+      this.modalHost.innerHTML = `
+        <div class="screen-backdrop interactive">
+          <div class="menu-shell" style="max-width:480px;">
+            <div class="menu-kicker">M.E.G. TERMINAL // CRAZYGAMES UPLINK</div>
+            <h2 class="menu-title" style="font-size:26px;">INITIALIZING SESSION</h2>
+            <p class="menu-subtitle">Preparing private multiplayer room...</p>
+          </div>
+        </div>
+      `;
+    } else {
+      this.showTitle();
+    }
 
     window.addEventListener('resize', () => this.syncAutoTouchMode());
     window.addEventListener('touchstart', () => this.syncAutoTouchMode(), { passive: true });
@@ -504,6 +520,22 @@ export class GameUI {
     }
     this.root.classList.toggle('is-mobile-device', this.touchEnabled);
     this.touchLayer.classList.toggle('hidden', !this.touchEnabled || this.overlay !== 'hud');
+  }
+
+  refreshPlatformDeviceState(): void {
+    this.syncAutoTouchMode();
+  }
+
+  handleReturnToLobby(): void {
+    this.pendingSaveHostSlot = null;
+    this.coopLobbyError = '';
+    const coop = this.engine.getCoopState();
+    if (!coop.active) {
+      this.showTitle();
+      return;
+    }
+    this.showNotification('Squad returned to Private Party Lobby.');
+    this.showCoopLobby();
   }
 
   private setupTouchEvents(): void {
@@ -1062,7 +1094,6 @@ export class GameUI {
     this.setOverlayMode('title');
     this.engine.loadLevelPreview(0);
     this.engine.resetMenuTransition();
-    crazyGames.hideInviteButton();
 
     this.modalHost.innerHTML = `
       <div class="horror-title-backdrop interactive" id="title-backdrop">
@@ -1142,7 +1173,6 @@ export class GameUI {
   showResumeScreen(): void {
     this.setOverlayMode('resume');
     this.engine.loadLevelPreview(0);
-    crazyGames.hideInviteButton();
 
     const { corrupted } = loadSaveSlotsResult();
     const soloSlots = loadSoloSaveSlots();
@@ -1438,7 +1468,6 @@ export class GameUI {
   showPlayScreen(): void {
     this.setOverlayMode('play');
     this.engine.loadLevelPreview(0);
-    crazyGames.hideInviteButton();
 
     const t = getUiStrings(this.settings.language);
     this.save.playMode = 'story';
@@ -1648,7 +1677,7 @@ export class GameUI {
     }
     if (this.overlay === 'coop') {
       const focusedId = document.activeElement instanceof HTMLElement ? document.activeElement.id : '';
-      if (focusedId === 'coop-name-inp' || focusedId === 'rtc-token-box' || focusedId === 'coop-invite-url-inp') {
+      if (focusedId === 'coop-name-inp' || focusedId === 'rtc-token-box') {
         return;
       }
       this.showCoopLobby();
@@ -1661,6 +1690,9 @@ export class GameUI {
     }
     if (reason === 'ROOM_FULL') {
       return `Private lobby "${code}" is FULL (maximum 4/4 players reached).`;
+    }
+    if (reason === 'GAME_IN_PROGRESS') {
+      return `Private lobby "${code}" has already entered the Backrooms and is closed to new players.`;
     }
     if (reason === 'ROOM_CLOSED') {
       return `Private lobby "${code}" has closed or ended.`;
@@ -1720,7 +1752,6 @@ export class GameUI {
   private showJoiningScreen(roomCode: string, seq: number): void {
     this.setOverlayMode('connecting_party');
     this.engine.loadLevelPreview(0);
-    crazyGames.hideInviteButton();
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
@@ -1762,6 +1793,7 @@ export class GameUI {
     const clean = normalizePartyCode(roomCode);
     this.joinCodeDraft = clean || roomCode.trim().toUpperCase();
     if (!isValidPartyCode(clean)) {
+      this.engine.loadLevelPreview(0);
       this.joinErrorMsg = this.formatJoinFailure('INVALID_CODE', roomCode);
       this.returnToAfterModal = 'play';
       this.showJoinPartyModal();
@@ -1812,7 +1844,6 @@ export class GameUI {
 
   showJoinPartyModal(): void {
     this.setOverlayMode('join_party');
-    crazyGames.hideInviteButton();
 
     const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
     const myName = this.save.playerName ?? 'Operative';
@@ -1991,22 +2022,6 @@ export class GameUI {
   }
 
   private async shareOrCopyInviteLink(roomCode: string): Promise<string> {
-    const url = crazyGames.createInviteUrl(roomCode);
-    crazyGames.showInviteButton(roomCode);
-
-    // Attempt synchronous selectable copy immediately so headless/sandboxed frames never block feedback
-    let copiedSync = false;
-    const inp = this.modalHost.querySelector('#coop-invite-url-inp') as HTMLInputElement | null;
-    if (inp) {
-      try {
-        inp.focus();
-        inp.select();
-        copiedSync = document.execCommand?.('copy') ?? false;
-      } catch {
-        copiedSync = false;
-      }
-    }
-
     const showFeedback = (msg: string) => {
       this.inviteFeedbackMsg = msg;
       window.clearTimeout(this.inviteFeedbackTimer);
@@ -2023,6 +2038,30 @@ export class GameUI {
         fb.classList.remove('hidden');
       }
     };
+
+    let url = crazyGames.getCachedInviteUrl(roomCode);
+    try {
+      url = await crazyGames.createInviteUrlAsync(roomCode);
+    } catch {
+      url = crazyGames.createInviteUrl(roomCode);
+    }
+
+    const inp = this.modalHost.querySelector('#coop-invite-url-inp') as HTMLInputElement | null;
+    if (inp) {
+      inp.value = url;
+    }
+
+    let copiedSync = false;
+    if (inp) {
+      try {
+        inp.focus();
+        inp.select();
+        copiedSync = document.execCommand?.('copy') ?? false;
+        inp.blur();
+      } catch {
+        copiedSync = false;
+      }
+    }
 
     showFeedback(
       copiedSync
@@ -2069,13 +2108,7 @@ export class GameUI {
     const readyCount = connectedList.filter((p) => p.isHost || Boolean(p.ready)).length;
     const isFull = connectedList.length >= 4;
     const net = coop.networkStatus;
-    const inviteUrl = coop.active && coop.roomCode ? crazyGames.createInviteUrl(coop.roomCode) : '';
-
-    if (coop.active && coop.roomCode && !isFull) {
-      crazyGames.showInviteButton(coop.roomCode);
-    } else {
-      crazyGames.hideInviteButton();
-    }
+    const inviteUrl = coop.active && coop.roomCode ? crazyGames.getCachedInviteUrl(coop.roomCode) : '';
 
     const maxUnlocked = Math.max(0, Math.min(30, this.save.highestUnlocked));
     const levelOpts = [
@@ -2362,27 +2395,7 @@ export class GameUI {
     });
 
     this.modalHost.querySelector('#btn-coop-copy-link-inline')?.addEventListener('click', () => {
-      const url = crazyGames.createInviteUrl(coop.roomCode);
-      let ok = false;
-      if (navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(url);
-        ok = true;
-      }
-      const inp = this.modalHost.querySelector('#coop-invite-url-inp') as HTMLInputElement | null;
-      if (inp) {
-        inp.focus();
-        inp.select();
-        if (!ok) {
-          try { ok = document.execCommand?.('copy') ?? false; } catch { /* ignore */ }
-        }
-      }
-      this.inviteFeedbackMsg = `INVITE LINK COPIED ✓ (${coop.roomCode})`;
-      const fb = this.modalHost.querySelector('#coop-invite-feedback');
-      if (fb) {
-        fb.textContent = this.inviteFeedbackMsg;
-        fb.classList.remove('hidden');
-      }
-      this.showNotification(`Invite link copied for Party ${coop.roomCode}`);
+      void this.shareOrCopyInviteLink(coop.roomCode);
     });
 
     this.modalHost.querySelector('#btn-coop-leave')?.addEventListener('click', () => {
@@ -2815,7 +2828,6 @@ export class GameUI {
       </div>
     `;
 
-    const isFs = Boolean(document.fullscreenElement);
     const graphicsHtml = `
       <div class="setting-row">
         <div>
@@ -2841,13 +2853,6 @@ export class GameUI {
           <div class="setting-hint">Subtle peripheral vignette & analog tape grain (keeps center razor-sharp).</div>
         </div>
         <input id="set-vhs" type="checkbox" ${this.settings.vhsFilter ? 'checked' : ''} />
-      </div>
-      <div class="setting-row">
-        <div>
-          <label>FULLSCREEN DISPLAY</label>
-          <div class="setting-hint">Expand browser viewport to fullscreen (falls back cleanly if iframe blocks fullscreen).</div>
-        </div>
-        <button class="btn btn-sm" id="btn-set-fullscreen" type="button">${isFs ? 'EXIT FULLSCREEN' : 'ENTER FULLSCREEN'}</button>
       </div>
     `;
 
@@ -3073,12 +3078,6 @@ export class GameUI {
       writeSettings(this.settings);
     });
 
-    this.modalHost.querySelector('#btn-set-fullscreen')?.addEventListener('click', () => {
-      this.toggleFullscreen(() => {
-        if (this.overlay === 'settings') this.showSettings();
-      });
-    });
-
     const invEl = this.modalHost.querySelector('#set-invert') as HTMLInputElement;
     invEl?.addEventListener('change', () => {
       this.settings.invertY = invEl.checked;
@@ -3164,30 +3163,6 @@ export class GameUI {
     });
   }
 
-  private toggleFullscreen(onDone?: () => void): void {
-    try {
-      if (!document.fullscreenElement) {
-        const req = document.documentElement.requestFullscreen?.();
-        if (req && typeof req.then === 'function') {
-          void req
-            .then(() => onDone?.())
-            .catch(() => this.showNotification('Fullscreen blocked by browser or embed sandbox.'));
-        } else {
-          onDone?.();
-        }
-      } else {
-        const ex = document.exitFullscreen?.();
-        if (ex && typeof ex.then === 'function') {
-          void ex.then(() => onDone?.()).catch(() => {});
-        } else {
-          onDone?.();
-        }
-      }
-    } catch {
-      this.showNotification('Fullscreen unavailable in this frame.');
-    }
-  }
-
   showPause(): void {
     this.persistActiveSave();
     this.setOverlayMode('pause');
@@ -3217,10 +3192,10 @@ export class GameUI {
               <span class="btn-tag">PLAY ►</span>
             </button>
             ${
-              coop.active && coop.players.filter((p) => p.connected).length < 4
-                ? `<button class="btn" id="btn-pause-invite" type="button">
-                    <span>INVITE FRIENDS</span>
-                    <span class="btn-tag">${coop.roomCode}</span>
+              coop.active && coop.isHost
+                ? `<button class="btn" id="btn-pause-lobby" type="button">
+                    <span>RETURN TO PARTY LOBBY</span>
+                    <span class="btn-tag">KEEP SQUAD</span>
                   </button>`
                 : ''
             }
@@ -3229,14 +3204,13 @@ export class GameUI {
               <span class="btn-tag">${t.configTag}</span>
             </button>
             <button class="btn" id="btn-quit-menu" type="button">
-              <span>${t.quitMenuBtn}</span>
+              <span>${coop.active ? 'LEAVE PARTY & MENU' : t.quitMenuBtn}</span>
               <span class="btn-tag">EJECT</span>
             </button>
           </div>
 
           <div class="pause-secondary-links">
             ${canHostReset ? `<button class="quiet-link" id="btn-restart-lvl" type="button">${t.restartBtn}</button>` : ''}
-            <button class="quiet-link" id="btn-pause-fullscreen" type="button">${document.fullscreenElement ? 'EXIT FULLSCREEN' : 'FULLSCREEN'}</button>
           </div>
         </div>
       </div>
@@ -3246,8 +3220,9 @@ export class GameUI {
       this.setOverlayMode('hud');
       this.engine.setMode('playing');
     });
-    this.modalHost.querySelector('#btn-pause-invite')?.addEventListener('click', () => {
-      void this.shareOrCopyInviteLink(coop.roomCode);
+    this.modalHost.querySelector('#btn-pause-lobby')?.addEventListener('click', () => {
+      this.persistActiveSave();
+      this.engine.returnCoopToLobby();
     });
     this.modalHost.querySelector('#btn-restart-lvl')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
@@ -3260,11 +3235,6 @@ export class GameUI {
     this.modalHost.querySelector('#btn-pause-settings')?.addEventListener('click', () => {
       this.returnToAfterModal = 'pause';
       this.showSettings();
-    });
-    this.modalHost.querySelector('#btn-pause-fullscreen')?.addEventListener('click', () => {
-      this.toggleFullscreen(() => {
-        if (this.overlay === 'pause') this.showPause();
-      });
     });
     this.modalHost.querySelector('#btn-quit-menu')?.addEventListener('click', () => {
       this.persistActiveSave();
@@ -3400,6 +3370,8 @@ export class GameUI {
     this.setOverlayMode('dead');
     const t = getUiStrings(this.settings.language);
     const def = getLevelDefinition(levelId);
+    const coop = this.engine.getCoopState();
+    const canHostControl = !coop.active || coop.isHost;
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive" style="background:radial-gradient(circle at center, rgba(36, 6, 6, 0.72) 0%, rgba(4, 2, 2, 0.94) 100%);">
         <div class="menu-shell" style="max-width:520px; border-color:rgba(143, 40, 40, 0.56);">
@@ -3407,12 +3379,20 @@ export class GameUI {
           <h2 class="menu-title" style="color:#e6d4ca;">${t.tapeTerminated}</h2>
           <p class="menu-subtitle">${t.deathBody(def.code, def.name)}</p>
           <div class="btn-stack">
-            <button class="btn btn-danger" id="btn-retry-lvl" type="button">
-              <span>${t.retryBtn(def.code)}</span>
-              <span class="btn-tag">${t.respawnTag}</span>
+            <button class="btn btn-danger" id="btn-retry-lvl" type="button" ${canHostControl ? '' : 'disabled style="opacity:0.65;cursor:wait;"'}>
+              <span>${canHostControl ? t.retryBtn(def.code) : 'WAITING FOR HOST TO RETRY OR RETURN...'}</span>
+              <span class="btn-tag">${canHostControl ? t.respawnTag : 'CO-OP'}</span>
             </button>
+            ${
+              coop.active && coop.isHost
+                ? `<button class="btn" id="btn-dead-lobby" type="button">
+                    <span>RETURN TO PARTY LOBBY</span>
+                    <span class="btn-tag">KEEP SQUAD</span>
+                  </button>`
+                : ''
+            }
             <button class="btn" id="btn-dead-menu" type="button">
-              <span>${t.quitMenuBtn}</span>
+              <span>${coop.active ? 'LEAVE PARTY & MENU' : t.quitMenuBtn}</span>
               <span class="btn-tag">MENU</span>
             </button>
           </div>
@@ -3421,12 +3401,16 @@ export class GameUI {
     `;
 
     this.modalHost.querySelector('#btn-retry-lvl')?.addEventListener('click', () => {
+      if (!canHostControl) return;
       this.setOverlayMode('hud');
       if (this.engine.getCoopState().active) {
         this.engine.advanceCoopOrSoloNextLevel(levelId);
       } else {
         this.engine.startLevel(levelId, false);
       }
+    });
+    this.modalHost.querySelector('#btn-dead-lobby')?.addEventListener('click', () => {
+      this.engine.returnCoopToLobby();
     });
     this.modalHost.querySelector('#btn-dead-menu')?.addEventListener('click', () => {
       if (this.engine.getCoopState().active) {
@@ -3545,8 +3529,16 @@ export class GameUI {
                   </button>`
                 : ''
             }
+            ${
+              coop.active && coop.isHost
+                ? `<button class="btn" id="btn-vic-lobby" type="button">
+                    <span>RETURN TO PARTY LOBBY</span>
+                    <span class="btn-tag">KEEP SQUAD</span>
+                  </button>`
+                : ''
+            }
             <button class="btn" id="btn-vic-menu" type="button">
-              <span>${t.quitMenuBtn}</span>
+              <span>${coop.active ? 'LEAVE PARTY & MENU' : t.quitMenuBtn}</span>
               <span class="btn-tag">MENU</span>
             </button>
           </div>
@@ -3570,6 +3562,9 @@ export class GameUI {
       } else {
         this.engine.startLevel(-2, false);
       }
+    });
+    this.modalHost.querySelector('#btn-vic-lobby')?.addEventListener('click', () => {
+      this.engine.returnCoopToLobby();
     });
     this.modalHost.querySelector('#btn-vic-menu')?.addEventListener('click', () => {
       if (this.engine.getCoopState().active) {

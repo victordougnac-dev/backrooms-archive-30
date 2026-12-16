@@ -130,6 +130,7 @@ export interface EngineCallbacks {
   onNotification: (msg: string) => void;
   onSaveChanged: () => void;
   onCoopStateChanged?: () => void;
+  onReturnToLobbyRequested?: () => void;
 }
 
 export class GameEngine {
@@ -607,10 +608,18 @@ export class GameEngine {
           this.callbacks.onVictoryTriggered?.(elapsedRunSec ?? this.runElapsed);
         }
       },
+      onReturnToLobby: () => {
+        this.loadLevelPreview(0);
+        this.setMode('menu');
+        this.syncCrazyGamesRoomState();
+        this.callbacks.onReturnToLobbyRequested?.();
+        this.callbacks.onCoopStateChanged?.();
+      },
       onHostMigrated: (_newHostId, localBecameHost) => {
         if (localBecameHost) {
           this.callbacks.onNotification('Previous host left — you are now the authoritative Host.');
         }
+        this.syncCrazyGamesRoomState();
       },
       onStatusMessage: (msg) => this.callbacks.onNotification(msg),
     });
@@ -659,12 +668,17 @@ export class GameEngine {
       return;
     }
     const count = this.coop.getConnectedPlayers().length;
-    const isJoinable = count < MAX_COOP_PLAYERS;
+    const isJoinable = this.coop.isInLobby() && count < MAX_COOP_PLAYERS;
     crazyGames.updateRoomState({
       roomId: code,
       isJoinable,
-      inviteParams: { room: code },
+      inviteParams: isJoinable ? { room: code } : undefined,
     });
+  }
+
+  returnCoopToLobby(): boolean {
+    if (!this.coop.isActive() || !this.coop.isHost()) return false;
+    return this.coop.returnToLobby();
   }
 
   setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
@@ -937,18 +951,30 @@ export class GameEngine {
   loadLevelPreview(_levelId: number): void {
     this.menuEnterActive = false;
     this.menuEnterTimer = 0;
+    this.prologue = null;
+    this.bliss = null;
+    this.prologueLockTriggered = false;
+    this.epilogueHomeActive = false;
+    this.epilogueUneaseTriggered = false;
+    this.epilogueRevealTriggered = false;
+    this.epilogueCompleted = false;
+    this.scene8LandingActive = false;
+    this.pendingPostCutsceneLevel = null;
+    this.noclipCutscene.skip();
+    this.player.flashlightOn = false;
+    this.viewModel.setHazmatMode(false);
     crazyGames.clearGameContext();
-    if (this.mode === 'menu' && this.built?.root.name === 'menuLostFootageCorridor') return;
-    const def = getLevelDefinition(0);
-    this.disposeCurrentLevel();
-    this.built = buildMenuLostFootageScene(def);
-    this.scene.add(this.built.root);
-    this.scene.background = new THREE.Color(0x1b170b);
-    this.scene.fog = new THREE.FogExp2(0x1b170b, 0.025);
-    this.rebuildAmbientParticles(def);
-    this.menuOrbitTime = 0;
-    this.mode = 'menu';
-    this.sound.startMenuAmbience();
+    if (this.mode !== 'menu' || this.built?.root.name !== 'menuLostFootageCorridor') {
+      const def = getLevelDefinition(0);
+      this.disposeCurrentLevel();
+      this.built = buildMenuLostFootageScene(def);
+      this.scene.add(this.built.root);
+      this.scene.background = new THREE.Color(0x1b170b);
+      this.scene.fog = new THREE.FogExp2(0x1b170b, 0.025);
+      this.rebuildAmbientParticles(def);
+      this.menuOrbitTime = 0;
+    }
+    this.setMode('menu');
   }
 
   triggerMenuEnterTransition(): void {
@@ -3051,7 +3077,7 @@ export class GameEngine {
     ) {
       const moveKeys = `${formatKeyCodeLabel(binds.moveForward)}/${formatKeyCodeLabel(binds.moveLeft)}/${formatKeyCodeLabel(binds.moveBackward)}/${formatKeyCodeLabel(binds.moveRight)}`;
       onboardingHint =
-        this.coop.isActive()
+        this.coop.isActive() && !crazyGames.isChatDisabled()
           ? `[${moveKeys}] Move · Mouse Look · [${keyFlash} / RMB] Flashlight · [${keyInteract}] Interact · [${keyPing}] Radio Ping`
           : `[${moveKeys}] Move · Mouse Look · [${keySprint}] Sprint · [${keyFlash} / RMB] Flashlight · [${keyInteract}] Interact`;
     }

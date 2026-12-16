@@ -66,7 +66,10 @@ export function resolveDefaultCoopRelayUrl(): string | null {
   try {
     const { protocol, host, hostname } = window.location;
     if ((protocol === 'http:' || protocol === 'https:') && host) {
-      const isStaticPortal = /(?:^|\.)crazygames\.(?:com|io)$/i.test(hostname) || /(?:^|\.)1001juegos\.com$/i.test(hostname);
+      const isStaticPortal =
+        /(?:^|\.)crazygames\.(?:com|io|dev)$/i.test(hostname) ||
+        /(?:^|\.)crazygamescdn\.com$/i.test(hostname) ||
+        /(?:^|\.)1001juegos\.com$/i.test(hostname);
       if (!isStaticPortal) {
         const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
         return `${wsProto}//${host}/coop-ws`;

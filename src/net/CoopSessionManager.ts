@@ -83,6 +83,7 @@ export interface CoopSessionCallbacks {
   onRemoteStepAudio?: (playerId: string, x: number, z: number, sprinting: boolean) => void;
   onRemoteFlashlightAudio?: (playerId: string, x: number, z: number) => void;
   onEndingEvent?: (stage: EndingEventStage, elapsedRunSec?: number) => void;
+  onReturnToLobby?: () => void;
   onHostMigrated?: (newHostId: string, localBecameHost: boolean) => void;
   onStatusMessage?: (msg: string) => void;
 }
@@ -95,6 +96,21 @@ function normAngle(a: number): number {
 
 export function normalizePartyCode(rawInput: string): string {
   const trimmed = rawInput.trim();
+  try {
+    if (trimmed.includes('://') || trimmed.includes('?')) {
+      const u = new URL(trimmed.startsWith('?') ? `https://dummy.local/${trimmed}` : trimmed);
+      const czy = u.searchParams.get('czy_invite_params');
+      if (czy) {
+        const inner = new URLSearchParams(czy);
+        const r = inner.get('room') || inner.get('roomId') || inner.get('roomName');
+        if (r) return r.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      }
+      const direct = u.searchParams.get('room') || u.searchParams.get('roomId') || u.searchParams.get('roomName');
+      if (direct) return direct.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    }
+  } catch {
+    // fallback to regex
+  }
   const match = /[?&]room=([A-Za-z0-9]{4,10})/i.exec(trimmed);
   const extracted = match ? match[1] : trimmed;
   return extracted.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
@@ -116,7 +132,7 @@ export function generateRoomCode(): string {
 type PacketPayload =
   | { kind: 'join_req'; player: CoopPlayerState }
   | { kind: 'join_ack'; accepted: true; snapshot: FullRoomSnapshot }
-  | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' | 'ROOM_CLOSED' | 'TRANSPORT_UNAVAILABLE' }
+  | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' | 'ROOM_CLOSED' | 'GAME_IN_PROGRESS' | 'TRANSPORT_UNAVAILABLE' }
   | { kind: 'profile_update'; id: string; name: string; suitColor: SuitColorId }
   | { kind: 'ready_toggle'; id: string; ready: boolean }
   | { kind: 'roster_sync'; rosterVersion: number; players: CoopPlayerState[]; hostId: string; inLobby: boolean }
@@ -141,6 +157,7 @@ type PacketPayload =
     }
   | { kind: 'level_loaded'; levelId: number }
   | { kind: 'level_all_ready'; levelId: number }
+  | { kind: 'return_to_lobby' }
   | { kind: 'exit_req' }
   | { kind: 'downed_report'; health: number; downed: boolean }
   | { kind: 'revive_req'; targetId: string }
@@ -564,6 +581,30 @@ export class CoopSessionManager {
     if (this.getConnectedPlayers().length <= 1) {
       this.callbacks.onAllPlayersLevelLoaded?.(this.levelId);
     }
+  }
+
+  /**
+   * Returns all connected squad members back into the shared Private Party Lobby
+   * without closing or recreating the room (preserves CrazyGames room & party membership).
+   */
+  returnToLobby(): boolean {
+    if (!this.active || !this.isHost()) return false;
+    this.inLobby = true;
+    this.savedCheckpoint = null;
+    this.readyLevelLoadedIds.clear();
+    this.resetLevelSharedObjects();
+    for (const p of this.players.values()) {
+      p.downed = false;
+      p.ready = true;
+      p.health = this.playMode === 'test' ? 5 : 3;
+      p.maxHealth = this.playMode === 'test' ? 5 : 3;
+    }
+    this.rosterVersion += 1;
+    this.send({ kind: 'return_to_lobby' }, 'reliable');
+    this.broadcastRoster();
+    this.callbacks.onRosterChanged?.();
+    this.callbacks.onReturnToLobby?.();
+    return true;
   }
 
   /** Called by GameEngine on each peer once level geometry & start spawn are built cleanly. */
@@ -1032,6 +1073,10 @@ export class CoopSessionManager {
         }
 
         const connectedCount = this.getPlayerCount();
+        if (!this.inLobby) {
+          this.send({ kind: 'join_reject', reason: 'GAME_IN_PROGRESS' }, 'reliable', p.player.id);
+          return;
+        }
         if (connectedCount >= MAX_COOP_PLAYERS) {
           this.send({ kind: 'join_reject', reason: 'ROOM_FULL' }, 'reliable', p.player.id);
           return;
@@ -1309,6 +1354,21 @@ export class CoopSessionManager {
         if (p.levelId === this.levelId) {
           this.callbacks.onAllPlayersLevelLoaded?.(p.levelId);
         }
+        break;
+      }
+
+      case 'return_to_lobby': {
+        if (this.isHost()) return;
+        this.inLobby = true;
+        this.savedCheckpoint = null;
+        this.readyLevelLoadedIds.clear();
+        this.resetLevelSharedObjects();
+        for (const pl of this.players.values()) {
+          pl.downed = false;
+          pl.ready = true;
+        }
+        this.callbacks.onRosterChanged?.();
+        this.callbacks.onReturnToLobby?.();
         break;
       }
 

@@ -38,6 +38,7 @@ function bootstrap(): void {
       crazyGames.reportGameCompletedPercentage(Math.round((cleared / 31) * 100));
     },
     onCoopStateChanged: () => ui?.refreshCoopState(),
+    onReturnToLobbyRequested: () => ui?.handleReturnToLobby(),
   });
 
   ui = new GameUI(uiRoot, engine, settings, save);
@@ -57,6 +58,7 @@ function bootstrap(): void {
 
   void crazyGames.init().then(() => {
     crazyGames.loadingStart();
+    ui?.refreshPlatformDeviceState();
     const cgUser = crazyGames.getUsername();
     if (cgUser && (!save.playerName || save.playerName === 'Operative')) {
       save.playerName = cgUser.slice(0, 18);

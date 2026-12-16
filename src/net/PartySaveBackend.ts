@@ -31,7 +31,9 @@ export function resolvePartySaveApiUrl(): string | null {
     const { protocol, host, hostname } = window.location;
     if ((protocol === 'http:' || protocol === 'https:') && host) {
       const isStaticPortal =
-        /(?:^|\.)crazygames\.(?:com|io)$/i.test(hostname) || /(?:^|\.)1001juegos\.com$/i.test(hostname);
+        /(?:^|\.)crazygames\.(?:com|io|dev)$/i.test(hostname) ||
+        /(?:^|\.)crazygamescdn\.com$/i.test(hostname) ||
+        /(?:^|\.)1001juegos\.com$/i.test(hostname);
       if (!isStaticPortal) {
         return `${protocol}//${host}/api/party-save`;
       }

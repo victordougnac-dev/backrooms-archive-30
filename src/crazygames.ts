@@ -72,13 +72,20 @@ class CrazyGamesBridge {
   private initialized = false;
   private sdkReady = false;
   private activeGameplay = false;
+  private desiredGameplay: 'start' | 'stop' | null = null;
   private muteAudio = false;
   private disableChat = false;
   private cachedUsername: string | null = null;
   private lastReportedRoomKey = '';
+  private pendingRoomUpdate: { roomId: string; isJoinable: boolean; inviteParams?: Record<string, string> } | null = null;
+  private pendingLeaveRoom = false;
+  private pendingGameContext: Record<string, unknown> | null = null;
+  private pendingCompletedPct: number | null = null;
+  private inviteUrlCache = new Map<string, string>();
   private listeners = new Set<(s: CrazyGamesSettingsState) => void>();
   private joinRoomListeners = new Set<(inviteParams: Record<string, string>) => void>();
   private sdkJoinRoomHandler: ((inviteParams: Record<string, string>) => void) | null = null;
+  private sdkSettingsHandler: ((settings: Partial<CrazyGamesSettingsState>) => void) | null = null;
 
   private applyUrlHints(): void {
     try {
@@ -90,8 +97,24 @@ class CrazyGamesBridge {
     }
   }
 
+  isOnCrazyGamesHost(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      const host = window.location.hostname || '';
+      const env = window.CrazyGames?.SDK?.environment;
+      if (env === 'crazygames') return true;
+      return (
+        /(?:^|\.)crazygames\.(?:com|io|dev)$/i.test(host) ||
+        /(?:^|\.)crazygamescdn\.com$/i.test(host) ||
+        /(?:^|\.)1001juegos\.com$/i.test(host)
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Waits briefly if the CrazyGames SDK v3 async script tag is still downloading so
+   * Waits briefly if the CrazyGames SDK v3 script tag is still downloading so
    * `SDK.init()`, `isInstantMultiplayer`, and `inviteParams` are never missed at startup.
    */
   private async waitForSdkGlobal(): Promise<CrazyGamesSDKGlobal | null> {
@@ -116,7 +139,7 @@ class CrazyGamesBridge {
         scriptEl.removeEventListener('error', finish);
         resolve(window.CrazyGames?.SDK ?? null);
       };
-      const timer = setTimeout(finish, 900);
+      const timer = setTimeout(finish, 4000);
       const poll = setInterval(() => {
         if (window.CrazyGames?.SDK?.init) finish();
       }, 45);
@@ -135,9 +158,16 @@ class CrazyGamesBridge {
       try {
         const sdk = await this.waitForSdkGlobal();
         if (sdk?.init) {
-          const timeout = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1200));
-          const res = await Promise.race([sdk.init().then(() => 'ok' as const), timeout]);
-          this.sdkReady = res === 'ok';
+          const timeout = new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 8500));
+          const res = await Promise.race([
+            sdk
+              .init()
+              .then(() => 'ok' as const)
+              .catch(() => 'err' as const),
+            timeout,
+          ]);
+          const env = sdk.environment;
+          this.sdkReady = res === 'ok' && env !== 'disabled';
         }
         if (this.sdkReady && sdk?.game) {
           const s = sdk.game.settings;
@@ -145,13 +175,19 @@ class CrazyGamesBridge {
             this.muteAudio = Boolean(s.muteAudio ?? this.muteAudio);
             this.disableChat = Boolean(s.disableChat ?? this.disableChat);
           }
-          sdk.game.addSettingsChangeListener?.((updated) => {
-            if (typeof updated.muteAudio === 'boolean') this.muteAudio = updated.muteAudio;
-            if (typeof updated.disableChat === 'boolean') this.disableChat = updated.disableChat;
-            this.notifyListeners();
-          });
+          if (sdk.game.addSettingsChangeListener && !this.sdkSettingsHandler) {
+            this.sdkSettingsHandler = (updated) => {
+              if (typeof updated.muteAudio === 'boolean') this.muteAudio = updated.muteAudio;
+              if (typeof updated.disableChat === 'boolean') this.disableChat = updated.disableChat;
+              this.notifyListeners();
+            };
+            sdk.game.addSettingsChangeListener(this.sdkSettingsHandler);
+          }
 
-          if (sdk.game.addJoinRoomListener && !this.sdkJoinRoomHandler) {
+          if (sdk.game.addJoinRoomListener) {
+            if (this.sdkJoinRoomHandler) {
+              sdk.game.removeJoinRoomListener?.(this.sdkJoinRoomHandler);
+            }
             this.sdkJoinRoomHandler = (inviteParams: Record<string, string>) => {
               const cleanParams: Record<string, string> = {};
               if (inviteParams && typeof inviteParams === 'object') {
@@ -168,7 +204,7 @@ class CrazyGamesBridge {
           try {
             const user = await Promise.race([
               sdk.user.getUser(),
-              new Promise<null>((r) => setTimeout(() => r(null), 600)),
+              new Promise<null>((r) => setTimeout(() => r(null), 900)),
             ]);
             if (user?.username) {
               this.cachedUsername = user.username;
@@ -180,9 +216,60 @@ class CrazyGamesBridge {
       } catch {
         this.sdkReady = false;
       }
+
+      this.flushPendingSdkEvents();
       this.notifyListeners();
     })();
     return this.initPromise;
+  }
+
+  private flushPendingSdkEvents(): void {
+    if (!this.sdkReady) return;
+    if (this.pendingLeaveRoom) {
+      this.pendingLeaveRoom = false;
+      this.pendingRoomUpdate = null;
+      this.leftRoom();
+    } else if (this.pendingRoomUpdate) {
+      const u = this.pendingRoomUpdate;
+      this.pendingRoomUpdate = null;
+      this.lastReportedRoomKey = '';
+      this.updateRoomState(u);
+    }
+    if (this.pendingGameContext) {
+      const ctx = this.pendingGameContext;
+      this.pendingGameContext = null;
+      this.setGameContext(ctx);
+    }
+    if (this.pendingCompletedPct !== null) {
+      const pct = this.pendingCompletedPct;
+      this.pendingCompletedPct = null;
+      this.reportGameCompletedPercentage(pct);
+    }
+    if (this.desiredGameplay === 'start') {
+      this.activeGameplay = false;
+      this.gameplayStart();
+    } else if (this.desiredGameplay === 'stop') {
+      this.activeGameplay = true;
+      this.gameplayStop();
+    }
+  }
+
+  dispose(): void {
+    try {
+      const game = window.CrazyGames?.SDK?.game;
+      if (this.sdkJoinRoomHandler) {
+        game?.removeJoinRoomListener?.(this.sdkJoinRoomHandler);
+        this.sdkJoinRoomHandler = null;
+      }
+      if (this.sdkSettingsHandler) {
+        game?.removeSettingsChangeListener?.(this.sdkSettingsHandler);
+        this.sdkSettingsHandler = null;
+      }
+    } catch {
+      // ignore
+    }
+    this.listeners.clear();
+    this.joinRoomListeners.clear();
   }
 
   isSdkReady(): boolean {
@@ -297,26 +384,15 @@ class CrazyGamesBridge {
     }
   }
 
-  createInviteUrl(roomCode: string): string {
-    try {
-      const sdk = window.CrazyGames?.SDK;
-      const link = sdk?.game?.inviteLink?.({ room: roomCode });
-      if (typeof link === 'string' && link.trim().length > 0) {
-        const isPlaceholderLocal = link.includes('your-game-will-appear-here');
-        const isCgHost =
-          sdk?.environment === 'crazygames' ||
-          /(?:^|\.)crazygames\.(?:com|io)$/i.test(window.location.hostname || '');
-        if (!isPlaceholderLocal || isCgHost) {
-          return link;
-        }
-      }
-    } catch {
-      // ignore
-    }
+  private buildLocalFallbackInviteUrl(roomCode: string): string {
     try {
       const u = new URL(window.location.href);
       u.searchParams.delete('czy_invite');
       u.searchParams.delete('czy_invite_params');
+      u.searchParams.delete('utm_source');
+      u.searchParams.delete('instantJoin');
+      u.searchParams.delete('disableChat');
+      u.searchParams.delete('muteAudio');
       u.searchParams.set('room', roomCode);
       return u.toString();
     } catch {
@@ -324,26 +400,84 @@ class CrazyGamesBridge {
     }
   }
 
+  getCachedInviteUrl(roomCode: string): string {
+    const clean = roomCode.trim().toUpperCase();
+    return this.inviteUrlCache.get(clean) ?? this.buildLocalFallbackInviteUrl(clean);
+  }
+
+  async createInviteUrlAsync(roomCode: string): Promise<string> {
+    const clean = roomCode.trim().toUpperCase();
+    if (!clean) return this.buildLocalFallbackInviteUrl('');
+    try {
+      const sdk = window.CrazyGames?.SDK;
+      if (this.sdkReady && sdk?.game?.inviteLink) {
+        const rawResult = sdk.game.inviteLink({ room: clean }) as string | Promise<string>;
+        const link = await Promise.resolve(rawResult);
+        if (typeof link === 'string' && link.trim().length > 0) {
+          const isPlaceholderLocal = link.includes('your-game-will-appear-here');
+          if (!isPlaceholderLocal || this.isOnCrazyGamesHost()) {
+            this.inviteUrlCache.set(clean, link);
+            return link;
+          }
+        }
+      }
+    } catch {
+      // ignore and fall back cleanly
+    }
+    const localUrl = this.buildLocalFallbackInviteUrl(clean);
+    this.inviteUrlCache.set(clean, localUrl);
+    return localUrl;
+  }
+
+  createInviteUrl(roomCode: string): string {
+    const clean = roomCode.trim().toUpperCase();
+    try {
+      const sdk = window.CrazyGames?.SDK;
+      if (this.sdkReady && sdk?.game?.inviteLink) {
+        const rawResult = sdk.game.inviteLink({ room: clean }) as string | Promise<string>;
+        if (typeof rawResult === 'string' && rawResult.trim().length > 0) {
+          const isPlaceholderLocal = rawResult.includes('your-game-will-appear-here');
+          if (!isPlaceholderLocal || this.isOnCrazyGamesHost()) {
+            this.inviteUrlCache.set(clean, rawResult);
+            return rawResult;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const localUrl = this.buildLocalFallbackInviteUrl(clean);
+    this.inviteUrlCache.set(clean, localUrl);
+    return localUrl;
+  }
+
   updateRoomState(opts: { roomId: string; isJoinable: boolean; inviteParams?: Record<string, string> }): void {
     const roomId = opts.roomId.trim().toUpperCase();
     if (!roomId) return;
-    const inviteParams = opts.inviteParams ?? { room: roomId };
-    const sig = `${roomId}:${opts.isJoinable}:${JSON.stringify(inviteParams)}`;
-    if (sig === this.lastReportedRoomKey) return;
+    const inviteParams = opts.isJoinable ? opts.inviteParams ?? { room: roomId } : undefined;
+    const sig = `${roomId}:${opts.isJoinable}:${inviteParams ? JSON.stringify(inviteParams) : 'closed'}`;
+    if (sig === this.lastReportedRoomKey && this.sdkReady) return;
     this.lastReportedRoomKey = sig;
+    this.pendingLeaveRoom = false;
 
-    if (!this.sdkReady) return;
+    if (!this.sdkReady) {
+      this.pendingRoomUpdate = { roomId, isJoinable: opts.isJoinable, inviteParams };
+      return;
+    }
+    this.pendingRoomUpdate = null;
     try {
       const game = window.CrazyGames?.SDK?.game;
-      game?.updateRoom?.({
-        roomId,
-        isJoinable: opts.isJoinable,
-        inviteParams,
-      });
-      if (opts.isJoinable) {
-        game?.showInviteButton?.(inviteParams);
+      if (opts.isJoinable && inviteParams) {
+        game?.updateRoom?.({
+          roomId,
+          isJoinable: true,
+          inviteParams,
+        });
       } else {
-        game?.hideInviteButton?.();
+        game?.updateRoom?.({
+          roomId,
+          isJoinable: false,
+        });
       }
     } catch {
       // ignore
@@ -352,36 +486,27 @@ class CrazyGamesBridge {
 
   leftRoom(): void {
     this.lastReportedRoomKey = '';
-    if (!this.sdkReady) return;
+    this.pendingRoomUpdate = null;
+    this.inviteUrlCache.clear();
+    if (!this.sdkReady) {
+      this.pendingLeaveRoom = true;
+      return;
+    }
+    this.pendingLeaveRoom = false;
     try {
       const game = window.CrazyGames?.SDK?.game;
       game?.leftRoom?.();
-      game?.hideInviteButton?.();
-    } catch {
-      // ignore
-    }
-  }
-
-  showInviteButton(roomCode: string): void {
-    if (!this.sdkReady) return;
-    try {
-      window.CrazyGames?.SDK?.game?.showInviteButton?.({ room: roomCode });
-    } catch {
-      // ignore
-    }
-  }
-
-  hideInviteButton(): void {
-    if (!this.sdkReady) return;
-    try {
-      window.CrazyGames?.SDK?.game?.hideInviteButton?.();
     } catch {
       // ignore
     }
   }
 
   setGameContext(context: Record<string, unknown>): void {
-    if (!this.sdkReady) return;
+    if (!this.sdkReady) {
+      this.pendingGameContext = context;
+      return;
+    }
+    this.pendingGameContext = null;
     try {
       window.CrazyGames?.SDK?.game?.setGameContext?.(context);
     } catch {
@@ -390,6 +515,7 @@ class CrazyGamesBridge {
   }
 
   clearGameContext(): void {
+    this.pendingGameContext = null;
     if (!this.sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.clearGameContext?.();
@@ -399,8 +525,12 @@ class CrazyGamesBridge {
   }
 
   reportGameCompletedPercentage(percentage: number): void {
-    if (!this.sdkReady) return;
     const clamped = Math.max(0, Math.min(100, Math.round(percentage)));
+    if (!this.sdkReady) {
+      this.pendingCompletedPct = clamped;
+      return;
+    }
+    this.pendingCompletedPct = null;
     try {
       window.CrazyGames?.SDK?.game?.reportGameCompletedPercentage?.(clamped);
     } catch {
@@ -458,8 +588,10 @@ class CrazyGamesBridge {
   }
 
   gameplayStart(): void {
+    this.desiredGameplay = 'start';
     if (this.activeGameplay) return;
     this.activeGameplay = true;
+    if (!this.sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.gameplayStart?.();
     } catch {
@@ -468,8 +600,10 @@ class CrazyGamesBridge {
   }
 
   gameplayStop(): void {
+    this.desiredGameplay = 'stop';
     if (!this.activeGameplay) return;
     this.activeGameplay = false;
+    if (!this.sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.gameplayStop?.();
     } catch {
@@ -478,6 +612,7 @@ class CrazyGamesBridge {
   }
 
   happytime(): void {
+    if (!this.sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.happytime?.();
     } catch {
@@ -487,7 +622,7 @@ class CrazyGamesBridge {
 
   requestMidgameAd(onPause: () => void, onResume: () => void): void {
     try {
-      const requestAd = window.CrazyGames?.SDK?.ad?.requestAd;
+      const requestAd = this.sdkReady ? window.CrazyGames?.SDK?.ad?.requestAd : undefined;
       if (!requestAd) {
         onResume();
         return;
