@@ -16,6 +16,7 @@ export class PlayerController {
   private sprintCooldown = 0;
   sanity = 100;
   battery = 100;
+  private flashlightDrainTimer = 0;
   health = 3;
   maxHealth = 3;
   flashlightOn = true;
@@ -335,19 +336,63 @@ export class PlayerController {
     this.hurtImpulseX = 0;
     this.hurtImpulseZ = 0;
     this.maxHealth = maxHealth;
+    this.battery = 100;
+    this.flashlightDrainTimer = 0;
     if (!keepStats) {
       this.health = maxHealth;
       this.stamina = 100;
       this.isExhausted = false;
       this.sprintCooldown = 0;
       this.sanity = 100;
-      this.battery = 100;
       this.flashlightOn = true;
     } else {
       this.health = Math.min(maxHealth, Math.max(this.health, 1));
       this.stamina = Math.max(35, Math.min(100, this.stamina));
       this.isExhausted = false;
       this.sprintCooldown = 0;
+    }
+  }
+
+  /** Turning the flashlight ON deducts 1% immediately and resets the 5-second drain interval. */
+  toggleFlashlight(): { on: boolean; changed: boolean; depleted: boolean } {
+    if (this.flashlightOn) {
+      this.flashlightOn = false;
+      return { on: false, changed: true, depleted: false };
+    }
+    if (this.battery <= 0) {
+      return { on: false, changed: false, depleted: true };
+    }
+    this.flashlightOn = true;
+    this.battery = Math.max(0, this.battery - 1);
+    this.flashlightDrainTimer = 0;
+    if (this.battery <= 0) {
+      this.flashlightOn = false;
+      return { on: false, changed: false, depleted: true };
+    }
+    return { on: true, changed: true, depleted: false };
+  }
+
+  /** While ON, the flashlight loses 1% every 5 seconds. Returns true if battery just ran out. */
+  stepFlashlightDrain(dt: number): boolean {
+    if (!this.flashlightOn || this.battery <= 0) return false;
+    this.flashlightDrainTimer += Math.max(0, dt);
+    while (this.flashlightDrainTimer >= 5.0 && this.battery > 0) {
+      this.flashlightDrainTimer -= 5.0;
+      this.battery = Math.max(0, this.battery - 1);
+    }
+    if (this.battery <= 0) {
+      this.flashlightOn = false;
+      this.flashlightDrainTimer = 0;
+      return true;
+    }
+    return false;
+  }
+
+  rechargeBattery(amount: number, turnOn = false): void {
+    this.battery = Math.min(100, Math.max(0, this.battery + amount));
+    if (turnOn && this.battery > 0) {
+      this.flashlightOn = true;
+      this.flashlightDrainTimer = 0;
     }
   }
 

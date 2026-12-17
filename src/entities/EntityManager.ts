@@ -98,6 +98,11 @@ interface EntityInstance {
   recoveryTimer: number;
   recoveryYaw: number;
   tempBlockedSubCells: Map<number, number>;
+  fleeTimer: number;
+  fleeTargetX: number;
+  fleeTargetZ: number;
+  faceFlashAccum: number;
+  fearedPlayers: Map<string, number>;
 }
 
 export interface EntityHitboxZones {
@@ -249,6 +254,11 @@ export class EntityManager {
         recoveryTimer: 0,
         recoveryYaw: yaw,
         tempBlockedSubCells: new Map<number, number>(),
+        fleeTimer: 0,
+        fleeTargetX: safePos.x,
+        fleeTargetZ: safePos.z,
+        faceFlashAccum: 0,
+        fearedPlayers: new Map<string, number>(),
       });
     }
   }
@@ -318,7 +328,7 @@ export class EntityManager {
         ent.animPhase,
         ent.state,
         ent.elapsed,
-        ent.state === 'chase' ? 1.0 : ent.state === 'idle' ? 0 : 0.6,
+        ent.state === 'chase' || ent.state === 'flee' ? 1.0 : ent.state === 'idle' ? 0 : 0.6,
         ent.turnDelta,
         ent.frozenByGaze,
         ent.lookTargetYaw,
@@ -395,6 +405,60 @@ export class EntityManager {
       boss.path = [];
       boss.worldPath = [];
     }
+  }
+
+  private pickFleeDestination(
+    ent: EntityInstance,
+    fromPlayer: PlayerPresence,
+  ): { x: number; z: number; worldPath: Array<{ x: number; z: number }> } {
+    if (!this.levelData) {
+      const ang = Math.atan2(ent.x - fromPlayer.x, ent.z - fromPlayer.z);
+      return { x: ent.x + Math.sin(ang) * 8, z: ent.z + Math.cos(ang) * 8, worldPath: [] };
+    }
+    const gs = this.levelData.gridSize;
+    const cs = this.levelData.cellSize;
+    const awayDx = ent.x - fromPlayer.x;
+    const awayDz = ent.z - fromPlayer.z;
+    const awayLen = Math.hypot(awayDx, awayDz);
+    const ux = awayLen > 0.05 ? awayDx / awayLen : -Math.sin(ent.yaw);
+    const uz = awayLen > 0.05 ? awayDz / awayLen : -Math.cos(ent.yaw);
+
+    const scored: Array<{ x: number; z: number; score: number }> = [];
+    for (const c of this.levelData.walkableCells) {
+      const wp = gridToWorld(c.gx, c.gz, gs, cs);
+      const wy = this.levelData.sampleFloorHeight(wp.x, wp.z);
+      if (Math.abs(wy - ent.y) > 2.4) continue;
+      if (this.entityCollides(wp.x, wp.z, wy, ent.profile.colliderRadius, ent.profile.colliderHeight)) continue;
+      const distFromBlinder = Math.hypot(wp.x - fromPlayer.x, wp.z - fromPlayer.z);
+      const distFromEnt = Math.hypot(wp.x - ent.x, wp.z - ent.z);
+      if (distFromEnt < 2.2) continue;
+      const dirDot = ((wp.x - ent.x) * ux + (wp.z - ent.z) * uz) / Math.max(0.5, distFromEnt);
+      const idealDistScore = distFromBlinder <= 26 ? distFromBlinder : 26 - (distFromBlinder - 26) * 0.4;
+      const score = idealDistScore + dirDot * 8.0;
+      scored.push({ x: wp.x, z: wp.z, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+
+    const maxTries = Math.min(8, scored.length);
+    for (let i = 0; i < maxTries; i++) {
+      const cand = scored[i];
+      const worldPath = this.computeWorldPath(
+        ent.x,
+        ent.z,
+        cand.x,
+        cand.z,
+        ent.profile.colliderRadius,
+        ent.tempBlockedSubCells,
+      );
+      if (worldPath.length > 0) {
+        return { x: cand.x, z: cand.z, worldPath };
+      }
+    }
+
+    if (scored.length > 0) {
+      return { x: scored[0].x, z: scored[0].z, worldPath: [] };
+    }
+    return { x: ent.x + ux * 8, z: ent.z + uz * 8, worldPath: [] };
   }
 
   clear(): void {
@@ -1233,6 +1297,14 @@ export class EntityManager {
         }
       }
 
+      if (ent.fearedPlayers.size > 0) {
+        for (const [fid, rem] of ent.fearedPlayers.entries()) {
+          const nextRem = rem - dt;
+          if (nextRem <= 0) ent.fearedPlayers.delete(fid);
+          else ent.fearedPlayers.set(fid, nextRem);
+        }
+      }
+
       const entY = this.levelData.sampleFloorHeight(ent.x, ent.z);
       ent.y = entY;
       const hitboxes = this.computeEntityHitboxes(ent);
@@ -1245,6 +1317,8 @@ export class EntityManager {
       let burnBeamCount = 0;
       let burnIntensity = 0;
       let anyDirectLight = false;
+      let faceFlashPlayer: PlayerPresence | null = null;
+      let bestFaceFlashDist = 999;
       let bestTargetPlayer: PlayerPresence | null = null;
       let bestAggroScore = -1;
       let heardSource: { x: number; z: number; urgency: number } | null = null;
@@ -1306,9 +1380,40 @@ export class EntityManager {
               else burnIntensity += 0.65;
             }
           }
+
+          // Close-range (<= 2.5m) flashlight directly in the entity's face scares it away!
+          const headFlatDist = Math.hypot(hitboxes.head.x - p.x, hitboxes.head.z - p.z);
+          if (!ent.isBoss && !prof.gazeFreeze && !p.isHiding && Math.min(dist, headFlatDist) <= 2.55 && dy < 3.0) {
+            const closeFaceHit =
+              headHit ||
+              rayHitsSphere(
+                p.x, eyeY, p.z, rdx, rdy, rdz,
+                hitboxes.head.x, hitboxes.head.y, hitboxes.head.z, Math.max(0.45, hitboxes.head.r * 1.65), 2.8,
+              );
+            const toHeadX = hitboxes.head.x - p.x;
+            const toHeadY = hitboxes.head.y - eyeY;
+            const toHeadZ = hitboxes.head.z - p.z;
+            const toHeadLen = Math.hypot(toHeadX, toHeadY, toHeadZ) || 1;
+            const headAimDot = (toHeadX * rdx + toHeadY * rdy + toHeadZ * rdz) / toHeadLen;
+            const entFx = Math.sin(ent.yaw);
+            const entFz = Math.cos(ent.yaw);
+            const flatLenToP = Math.hypot(p.x - ent.x, p.z - ent.z) || 1;
+            const faceDot = ((p.x - ent.x) * entFx + (p.z - ent.z) * entFz) / flatLenToP;
+            const facingPlayer =
+              faceDot > -0.15 ||
+              ent.state === 'chase' ||
+              ent.state === 'stalk' ||
+              ent.state === 'windup' ||
+              ent.state === 'attack';
+            if ((closeFaceHit || headAimDot >= 0.84) && facingPlayer && dist < bestFaceFlashDist) {
+              bestFaceFlashDist = dist;
+              faceFlashPlayer = p;
+            }
+          }
         }
 
         if (p.isHiding && dist > 1.5) continue;
+        if (ent.fearedPlayers.has(p.id)) continue;
 
         // Per-species sensory range evaluation + co-op isolation horror bonus
         let sightR = p.flashlightOn ? prof.sightRange : prof.darkSightRange;
@@ -1341,8 +1446,43 @@ export class EntityManager {
         }
       }
 
+      // 0. Close-range (<= 2.5m) Flashlight in Monster Face -> Scared Flee & Temporary Chase Grace
+      if (faceFlashPlayer && !ent.isBoss && !prof.gazeFreeze && ent.state !== 'stunned') {
+        ent.faceFlashAccum += dt;
+        if (ent.faceFlashAccum >= 0.12 && (ent.state !== 'flee' || ent.fleeTimer < 2.2)) {
+          ent.faceFlashAccum = 0;
+          ent.windupTimer = 0;
+          ent.attackTimer = 0;
+          ent.burnAccum = 0;
+          ent.targetPlayerId = null;
+          ent.lostSightTimer = 0;
+          ent.fearedPlayers.set(faceFlashPlayer.id, 11.5 + Math.random() * 2.5);
+          ent.state = 'flee';
+          ent.fleeTimer = 4.4 + Math.random() * 1.8;
+          const fleeDest = this.pickFleeDestination(ent, faceFlashPlayer);
+          ent.fleeTargetX = fleeDest.x;
+          ent.fleeTargetZ = fleeDest.z;
+          ent.worldPath = fleeDest.worldPath;
+          ent.path = fleeDest.worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
+          ent.repathTimer = 0.65;
+          ent.recoveryTimer = 0;
+          audioCues.push({
+            entityId: ent.id,
+            kind: ent.kind,
+            cue: 'stun',
+            x: ent.x,
+            y: entY,
+            z: ent.z,
+            distance: closestDist,
+            occluded: listenerOccluded,
+          });
+        }
+      } else {
+        ent.faceFlashAccum = Math.max(0, ent.faceFlashAccum - dt * 1.5);
+      }
+
       // 1. Flashlight stun / Boss Chest-Core Damage (head/core accuracy + crossed teammate beams burn faster!)
-      if (burnBeamCount > 0 && ent.state !== 'stunned' && prof.flashlightBurnSec > 0) {
+      if (burnBeamCount > 0 && ent.state !== 'stunned' && ent.state !== 'flee' && prof.flashlightBurnSec > 0) {
         const avgZoneMult = burnIntensity / burnBeamCount;
         const focusMult = (1 + Math.max(0, burnBeamCount - 1) * 0.65) * avgZoneMult;
         ent.burnAccum += dt * focusMult;
@@ -1580,8 +1720,29 @@ export class EntityManager {
         }
       }
 
-      // 5. State Machine Transitions (patrol / idle / investigate / stalk / chase / search / return)
-      if (bestTargetPlayer) {
+      // 5. State Machine Transitions (patrol / idle / investigate / stalk / chase / search / return / flee)
+      if (ent.state === 'flee') {
+        ent.fleeTimer -= dt;
+        if (bestTargetPlayer && ent.fleeTimer <= 2.8) {
+          ent.lostSightTimer = 0;
+          ent.targetPlayerId = bestTargetPlayer.id;
+          ent.investigateX = bestTargetPlayer.x;
+          ent.investigateZ = bestTargetPlayer.z;
+          ent.state = 'chase';
+          ent.worldPath = [];
+          ent.repathTimer = 0.08;
+        } else if (
+          ent.fleeTimer <= 0 ||
+          (Math.hypot(ent.fleeTargetX - ent.x, ent.fleeTargetZ - ent.z) < 1.0 && ent.worldPath.length === 0)
+        ) {
+          ent.state = 'patrol';
+          ent.targetPlayerId = null;
+          ent.patrolTarget = null;
+          ent.worldPath = [];
+          ent.repathTimer = 0.05;
+          ent.idlePause = 0.35;
+        }
+      } else if (bestTargetPlayer) {
         ent.lostSightTimer = 0;
         ent.targetPlayerId = bestTargetPlayer.id;
         ent.investigateX = bestTargetPlayer.x;
@@ -1678,10 +1839,20 @@ export class EntityManager {
       // 6. Sub-cell Obstacle-Aware Pathfinding (navigates around chairs, tables, poles, furniture, doorframes & stuck regions)
       ent.repathTimer -= dt;
       if (ent.repathTimer <= 0) {
-        ent.repathTimer = ent.state === 'chase' ? 0.34 : ent.state === 'stalk' ? 0.50 : 0.85;
+        ent.repathTimer = ent.state === 'chase' ? 0.34 : ent.state === 'flee' ? 0.65 : ent.state === 'stalk' ? 0.50 : 0.85;
         const entGrid = worldToGrid(ent.x, ent.z, gs, cs);
         const chasedPlayer = clampedPlayers.find((p) => p.id === ent.targetPlayerId) ?? closestPlayer;
-        if (ent.state === 'chase') {
+        if (ent.state === 'flee') {
+          ent.worldPath = this.computeWorldPath(
+            ent.x,
+            ent.z,
+            ent.fleeTargetX,
+            ent.fleeTargetZ,
+            prof.colliderRadius,
+            ent.tempBlockedSubCells,
+          );
+          ent.path = ent.worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
+        } else if (ent.state === 'chase') {
           ent.worldPath = this.computeWorldPath(
             ent.x,
             ent.z,
@@ -1756,10 +1927,20 @@ export class EntityManager {
 
       // Compute reactive head-track angle toward active threat/sound stimulus relative to body yaw
       const activeTarget = clampedPlayers.find((p) => p.id === ent.targetPlayerId) ?? closestPlayer;
-      const focusX = ent.state === 'investigate' || ent.state === 'search' ? ent.investigateX : activeTarget.x;
-      const focusZ = ent.state === 'investigate' || ent.state === 'search' ? ent.investigateZ : activeTarget.z;
+      const focusX =
+        ent.state === 'flee'
+          ? ent.fleeTargetX
+          : ent.state === 'investigate' || ent.state === 'search'
+            ? ent.investigateX
+            : activeTarget.x;
+      const focusZ =
+        ent.state === 'flee'
+          ? ent.fleeTargetZ
+          : ent.state === 'investigate' || ent.state === 'search'
+            ? ent.investigateZ
+            : activeTarget.z;
       const rawLookDiff = normalizeAngle(Math.atan2(focusX - ent.x, focusZ - ent.z) - ent.yaw);
-      ent.lookTargetYaw = ent.state === 'patrol' || ent.state === 'idle' ? rawLookDiff * 0.25 : rawLookDiff;
+      ent.lookTargetYaw = ent.state === 'patrol' || ent.state === 'idle' || ent.state === 'flee' ? rawLookDiff * 0.25 : rawLookDiff;
 
       // 7. Idle / Search scanning pause
       if ((ent.state === 'patrol' || ent.state === 'idle') && ent.idlePause > 0) {
@@ -1810,6 +1991,9 @@ export class EntityManager {
             moveZ = ent.worldPath[0].z;
           }
         }
+      } else if (ent.state === 'flee') {
+        moveX = ent.fleeTargetX;
+        moveZ = ent.fleeTargetZ;
       } else if (ent.state === 'search') {
         // Scanning in place toward sound/doorway
         ent.currentSpeed = 0;
@@ -1837,15 +2021,17 @@ export class EntityManager {
       const mlen = Math.hypot(mdx, mdz);
 
       let desiredSpeed =
-        ent.state === 'chase'
-          ? prof.chaseSpeed
-          : ent.state === 'stalk'
-            ? prof.stalkSpeed * (ent.seenBehindTimer > 0 ? 1.42 : 1.05)
-            : ent.state === 'investigate'
-              ? prof.stalkSpeed
-              : prof.patrolSpeed;
-      if (prof.darknessSurge && !closestPlayer.flashlightOn) desiredSpeed *= 1.18;
-      if (prof.lightShy && anyDirectLight && ent.state !== 'chase') desiredSpeed *= 0.72;
+        ent.state === 'flee'
+          ? Math.max(prof.chaseSpeed * 1.06, prof.patrolSpeed * 1.55)
+          : ent.state === 'chase'
+            ? prof.chaseSpeed
+            : ent.state === 'stalk'
+              ? prof.stalkSpeed * (ent.seenBehindTimer > 0 ? 1.42 : 1.05)
+              : ent.state === 'investigate'
+                ? prof.stalkSpeed
+                : prof.patrolSpeed;
+      if (prof.darknessSurge && !closestPlayer.flashlightOn && ent.state !== 'flee') desiredSpeed *= 1.18;
+      if (prof.lightShy && anyDirectLight && ent.state !== 'chase' && ent.state !== 'flee') desiredSpeed *= 0.72;
       if (this.levelData.definition.objective === 'escape_chase') desiredSpeed = Math.max(desiredSpeed, 3.6);
       if (ent.isBoss && ent.bossHp <= 1) desiredSpeed *= 1.16;
 
@@ -1864,7 +2050,8 @@ export class EntityManager {
         }
 
         const diff = normalizeAngle(targetYaw - ent.yaw);
-        const maxTurn = prof.turnRate * (ent.recoveryTimer > 0 ? 1.55 : 1.15) * dt;
+        const turnMult = ent.state === 'flee' ? 1.85 : ent.recoveryTimer > 0 ? 1.55 : 1.15;
+        const maxTurn = prof.turnRate * turnMult * dt;
         const deltaYaw = Math.max(-maxTurn, Math.min(maxTurn, diff));
         ent.yaw = normalizeAngle(ent.yaw + deltaYaw);
         ent.turnDelta = deltaYaw / Math.max(0.001, dt);
@@ -1885,6 +2072,7 @@ export class EntityManager {
             ? Math.hypot(closestPlayer.x - (ent.x + uxFace * 0.62), closestPlayer.z - (ent.z + uzFace * 0.62))
             : flatPlayerDist;
         const approachingInsideCamera =
+          ent.state !== 'flee' &&
           (flatPlayerDist < minCamStandoff || (prof.gait === 'quadruped' && snoutDist < 0.84)) &&
           (closestPlayer.x - ent.x) * uxFace + (closestPlayer.z - ent.z) * uzFace > -0.15;
         const stepSpeed = approachingInsideCamera ? 0 : desiredSpeed * alignFactor * speedMult;
@@ -2032,7 +2220,7 @@ export class EntityManager {
           (prof.combat.proximityTriggered && (ent.state === 'patrol' || ent.state === 'investigate' || ent.state === 'search')));
       if (canInitiateAttack) {
         for (const p of clampedPlayers) {
-          if (p.isHiding || this.hitCooldowns.has(p.id)) continue;
+          if (p.isHiding || this.hitCooldowns.has(p.id) || ent.fearedPlayers.has(p.id)) continue;
           const pY = p.y ?? this.levelData.sampleFloorHeight(p.x, p.z);
           if (
             Math.hypot(p.x - ent.x, p.z - ent.z) <= prof.combat.triggerRange &&

@@ -1628,11 +1628,16 @@ export class GameEngine {
   }
 
   toggleFlashlight(): void {
-    if (this.player.battery > 0) {
-      this.player.flashlightOn = !this.player.flashlightOn;
-      this.sound.playFlashlightClick(this.player.flashlightOn);
-    } else {
-      this.callbacks.onNotification('Flashlight battery depleted!');
+    const res = this.player.toggleFlashlight();
+    if (res.changed) {
+      this.sound.playFlashlightClick(res.on);
+    } else if (res.depleted) {
+      if (this.save.inventory.batteries > 0) {
+        this.useBatteryItem();
+      } else {
+        this.sound.playFlashlightClick(false);
+        this.callbacks.onNotification('Flashlight battery depleted!');
+      }
     }
   }
 
@@ -1715,8 +1720,7 @@ export class GameEngine {
       return;
     }
     this.save.inventory.batteries -= 1;
-    this.player.battery = Math.min(100, this.player.battery + 65);
-    this.player.flashlightOn = true;
+    this.player.rechargeBattery(65, true);
     this.sound.playObjectInteraction('battery_swap');
     this.callbacks.onNotification('Loaded Fresh Battery (+65%)');
     this.callbacks.onSaveChanged();
@@ -2908,22 +2912,13 @@ export class GameEngine {
     // Update Explored Minimap cells
     this.markExplored(this.player.x, this.player.z);
 
-    // Flashlight battery drain
-    if (this.player.flashlightOn) {
-      const drainRate = this.built.data.definition.biome === 'darkness' ? 0.85 : 0.48;
-      this.player.battery = Math.max(0, this.player.battery - drainRate * dt);
-      if (this.player.battery <= 0) {
-        if (this.save.inventory.batteries > 0) {
-          this.useBatteryItem();
-        } else {
-          this.player.flashlightOn = false;
-          this.sound.playFlashlightClick(false);
-          this.callbacks.onNotification('Flashlight battery exhausted.');
-        }
-      }
-    } else {
-      if (this.player.battery < 12) {
-        this.player.battery = Math.min(12, this.player.battery + 1.4 * dt);
+    // Flashlight battery drain: 1% every 5 seconds while ON (plus 1% on toggle-on)
+    if (this.player.stepFlashlightDrain(dt)) {
+      if (this.save.inventory.batteries > 0) {
+        this.useBatteryItem();
+      } else {
+        this.sound.playFlashlightClick(false);
+        this.callbacks.onNotification('Flashlight battery exhausted.');
       }
     }
 
@@ -3802,7 +3797,7 @@ export class GameEngine {
       this.callbacks.onNotification(`+1 Almond Water ([${formatKeyCodeLabel(binds.almondWater)}] to drink)`);
     } else if (p.kind === 'battery') {
       this.save.inventory.batteries += 1;
-      this.player.battery = Math.min(100, this.player.battery + 30);
+      this.player.rechargeBattery(30, false);
       this.sound.playPickup('item');
       this.callbacks.onNotification('+1 Battery Cell (+30% charge)');
     } else if (p.kind === 'medkit') {

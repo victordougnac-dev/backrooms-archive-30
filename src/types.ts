@@ -90,6 +90,7 @@ export type EntityBehaviorState =
   | 'chase'
   | 'search'
   | 'return'
+  | 'flee'
   | 'stunned'
   | 'windup'
   | 'attack';

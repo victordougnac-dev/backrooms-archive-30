@@ -159,11 +159,12 @@ export function animateEntityRig(
   const isStalk = state === 'stalk';
   const isInvestigate = state === 'investigate';
   const isSearch = state === 'search';
+  const isFlee = state === 'flee';
   const isStunned = state === 'stunned';
   const isWindup = state === 'windup';
   const isAttack = state === 'attack';
   const isIdle = state === 'idle';
-  const isActive = isChase || isStalk;
+  const isActive = isChase || isStalk || isFlee;
   const moveAmp = isIdle || speedRatio < 0.04 ? 0.02 : isSearch && speedRatio < 0.08 ? 0.04 : Math.min(1.18, Math.max(0.14, speedRatio));
 
   // Smooth reactive neck/head orientation toward stimuli / threats
@@ -283,8 +284,8 @@ export function animateEntityRig(
   }
 
   // Organic lung breathing (mannequins stay uncanny; constructs pulse subtly)
-  const breathSpeed = profile.gait === 'heavy_biped' ? 1.45 : isChase ? 3.9 : isStalk ? 2.2 : 1.7;
-  const breathDepth = profile.kind === 'showroom_mannequin' ? 0 : isChase ? 0.048 : isInvestigate ? 0.032 : 0.024;
+  const breathSpeed = profile.gait === 'heavy_biped' ? 1.45 : isChase || isFlee ? 3.9 : isStalk ? 2.2 : 1.7;
+  const breathDepth = profile.kind === 'showroom_mannequin' ? 0 : isChase || isFlee ? 0.048 : isInvestigate ? 0.032 : 0.024;
   const b = Math.sin(elapsed * breathSpeed);
   rig.chest.scale.set(1 + b * breathDepth, 1, 1 + b * breathDepth * 1.15);
 
@@ -298,17 +299,19 @@ export function animateEntityRig(
   const groundedDip = -Math.abs(Math.sin(phase)) * 0.042 * moveAmp;
 
   if (profile.gait === 'quadruped') {
-    const stride = (isStalk ? 0.42 : 0.56) * moveAmp;
-    const stalkDrop = isStalk ? -0.10 : isInvestigate ? -0.04 : 0;
+    const stride = (isStalk ? 0.42 : isFlee ? 0.64 : 0.56) * moveAmp;
+    const stalkDrop = isStalk ? -0.10 : isFlee ? -0.07 : isInvestigate ? -0.04 : 0;
     rig.pelvis.position.y = rig.basePelvisY + stalkDrop + groundedDip * 0.8;
-    rig.spine.rotation.set(isChase ? 0.14 : isStalk ? 0.18 : 0.04, swing * 0.06 * moveAmp, turnBank);
-    const headPitch = isChase ? -0.2 : isInvestigate ? 0.12 : 0.04;
+    rig.spine.rotation.set(isChase ? 0.14 : isFlee ? 0.22 : isStalk ? 0.18 : 0.04, swing * 0.06 * moveAmp, turnBank);
+    const headPitch = isFlee ? 0.18 : isChase ? -0.2 : isInvestigate ? 0.12 : 0.04;
     const headYaw = isSearch
       ? Math.sin(elapsed * 2.2) * 0.38
-      : isInvestigate
-        ? targetLook * 0.8 + Math.sin(elapsed * 2.8) * 0.12
-        : Math.sin(elapsed * 1.3) * 0.14 + targetLook * 0.5 - turnBank * 0.5;
-    const headRoll = isInvestigate ? 0.26 : 0;
+      : isFlee
+        ? Math.sin(elapsed * 6.5) * 0.28
+        : isInvestigate
+          ? targetLook * 0.8 + Math.sin(elapsed * 2.8) * 0.12
+          : Math.sin(elapsed * 1.3) * 0.14 + targetLook * 0.5 - turnBank * 0.5;
+    const headRoll = isInvestigate ? 0.26 : isFlee ? Math.sin(elapsed * 9) * 0.12 : 0;
     rig.head.rotation.set(headPitch, headYaw, headRoll);
     // Diagonal quadruped trot: Front-Left syncs with Rear-Right
     rig.legL.rotation.x = swing * stride;
@@ -323,14 +326,14 @@ export function animateEntityRig(
     rig.forearmR.rotation.x = -Math.max(0, -swing) * 0.45 * moveAmp;
     rig.handL.rotation.x = -(rig.armL.rotation.x + rig.forearmL.rotation.x) * 0.5;
     rig.handR.rotation.x = -(rig.armR.rotation.x + rig.forearmR.rotation.x) * 0.5;
-    rig.jaw.rotation.x = isChase ? 0.28 + Math.abs(Math.sin(elapsed * 8)) * 0.18 : isInvestigate ? 0.1 : 0.04;
+    rig.jaw.rotation.x = isChase ? 0.28 + Math.abs(Math.sin(elapsed * 8)) * 0.18 : isFlee ? 0.14 : isInvestigate ? 0.1 : 0.04;
   } else if (profile.gait === 'hover_pendulum' || profile.gait === 'architect_sovereign') {
-    const floatBob = Math.sin(elapsed * 1.8) * 0.075;
-    rig.pelvis.position.y = rig.basePelvisY + (isStalk ? -0.14 : 0) + floatBob;
-    rig.spine.rotation.set(isChase ? 0.24 : isStalk ? 0.16 : 0.06, Math.sin(elapsed * 0.85) * 0.08, turnBank * 0.8);
+    const floatBob = Math.sin(elapsed * (isFlee ? 3.2 : 1.8)) * 0.075;
+    rig.pelvis.position.y = rig.basePelvisY + (isStalk ? -0.14 : isFlee ? -0.1 : 0) + floatBob;
+    rig.spine.rotation.set(isFlee ? 0.28 : isChase ? 0.24 : isStalk ? 0.16 : 0.06, Math.sin(elapsed * 0.85) * 0.08, turnBank * 0.8);
     rig.head.rotation.set(
-      isInvestigate ? 0.08 : -0.06,
-      (isSearch ? Math.sin(elapsed * 2.1) * 0.34 : Math.sin(elapsed * 1.1) * 0.14) + targetLook * 0.65,
+      isFlee ? 0.22 : isInvestigate ? 0.08 : -0.06,
+      (isSearch ? Math.sin(elapsed * 2.1) * 0.34 : isFlee ? Math.sin(elapsed * 6.0) * 0.26 : Math.sin(elapsed * 1.1) * 0.14) + targetLook * (isFlee ? 0.15 : 0.65),
       isInvestigate ? 0.18 : 0,
     );
     rig.legL.rotation.x = 0.16 + swing * 0.22 * moveAmp;
@@ -339,10 +342,10 @@ export function animateEntityRig(
     rig.shinR.rotation.x = 0.18;
     rig.footL.rotation.x = 0.15;
     rig.footR.rotation.x = 0.15;
-    rig.armL.rotation.set(isChase ? -0.78 + swingOpp * 0.35 : -0.22 + Math.sin(elapsed * 1.4) * 0.1, 0, 0.18);
-    rig.armR.rotation.set(isChase ? -0.78 + swing * 0.35 : -0.22 - Math.sin(elapsed * 1.4) * 0.1, 0, -0.18);
-    rig.forearmL.rotation.x = -0.38;
-    rig.forearmR.rotation.x = -0.38;
+    rig.armL.rotation.set(isFlee ? -0.95 : isChase ? -0.78 + swingOpp * 0.35 : -0.22 + Math.sin(elapsed * 1.4) * 0.1, 0, isFlee ? 0.34 : 0.18);
+    rig.armR.rotation.set(isFlee ? -0.95 : isChase ? -0.78 + swing * 0.35 : -0.22 - Math.sin(elapsed * 1.4) * 0.1, 0, isFlee ? -0.34 : -0.18);
+    rig.forearmL.rotation.x = isFlee ? -0.95 : -0.38;
+    rig.forearmR.rotation.x = isFlee ? -0.95 : -0.38;
     rig.handL.rotation.x = isChase ? -0.28 : 0.12;
     rig.handR.rotation.x = isChase ? -0.28 : 0.12;
   } else if (profile.gait === 'mannequin') {
@@ -369,18 +372,20 @@ export function animateEntityRig(
     // 'biped_stalker', 'heavy_biped', 'aquatic'
     const isHeavy = profile.gait === 'heavy_biped';
     const isAquatic = profile.gait === 'aquatic';
-    const strideAmp = (isHeavy ? 0.44 : isAquatic ? 0.48 : isStalk ? 0.52 : 0.62) * moveAmp;
-    const pitchForward = isChase
-      ? (isHeavy ? 0.24 : 0.34)
-      : isStalk
-        ? 0.40
-        : isInvestigate
-          ? 0.22
-          : isAquatic
-            ? 0.25
-            : 0.10;
+    const strideAmp = (isHeavy ? 0.44 : isAquatic ? 0.48 : isFlee ? 0.68 : isStalk ? 0.52 : 0.62) * moveAmp;
+    const pitchForward = isFlee
+      ? 0.28
+      : isChase
+        ? (isHeavy ? 0.24 : 0.34)
+        : isStalk
+          ? 0.40
+          : isInvestigate
+            ? 0.22
+            : isAquatic
+              ? 0.25
+              : 0.10;
     const camoSink = profile.camoIdle && isIdle ? -0.32 : 0;
-    const crouchDrop = isStalk ? -0.15 : isInvestigate ? -0.05 : 0;
+    const crouchDrop = isStalk ? -0.15 : isFlee ? -0.08 : isInvestigate ? -0.05 : 0;
 
     rig.pelvis.position.y = rig.basePelvisY + camoSink + crouchDrop + groundedDip * (isHeavy ? 1.1 : 0.9);
 
@@ -391,11 +396,11 @@ export function animateEntityRig(
       turnBank,
     );
     rig.chest.rotation.y = -swing * 0.08 * moveAmp + searchSweep * 0.55;
-    rig.neck.rotation.set(-pitchForward * 0.55, targetLook * 0.45, 0);
+    rig.neck.rotation.set(-pitchForward * 0.55, targetLook * (isFlee ? 0.12 : 0.45), 0);
     rig.head.rotation.set(
-      isIdle || isSearch ? Math.sin(elapsed * 0.9) * 0.08 : isInvestigate ? 0.10 : -0.05,
-      (isIdle || isSearch ? Math.sin(elapsed * 1.45) * 0.26 : -turnBank * 0.45) + targetLook * 0.55,
-      isChase ? Math.sin(elapsed * 12) * 0.05 : isInvestigate ? 0.26 : Math.sin(elapsed * 0.7) * 0.06,
+      isFlee ? 0.22 : isIdle || isSearch ? Math.sin(elapsed * 0.9) * 0.08 : isInvestigate ? 0.10 : -0.05,
+      (isFlee ? Math.sin(elapsed * 6.5) * 0.24 : isIdle || isSearch ? Math.sin(elapsed * 1.45) * 0.26 : -turnBank * 0.45) + targetLook * (isFlee ? 0.15 : 0.55),
+      isFlee ? Math.sin(elapsed * 10) * 0.09 : isChase ? Math.sin(elapsed * 12) * 0.05 : isInvestigate ? 0.26 : Math.sin(elapsed * 0.7) * 0.06,
     );
 
     // Extra knee crouch during cover stalk so feet stay anchored cleanly at y = 0
@@ -407,11 +412,11 @@ export function animateEntityRig(
     rig.footL.rotation.x = -(rig.legL.rotation.x + rig.shinL.rotation.x) * 0.72;
     rig.footR.rotation.x = -(rig.legR.rotation.x + rig.shinR.rotation.x) * 0.72;
 
-    const armReach = isChase ? -0.82 : isStalk ? -0.44 : isInvestigate ? -0.28 : isAquatic ? -0.45 : -0.14;
-    rig.armL.rotation.set(armReach + swingOpp * strideAmp * 0.68, 0, isHeavy ? 0.22 : isStalk ? 0.18 : 0.12);
-    rig.armR.rotation.set(armReach + swing * strideAmp * 0.68, 0, isHeavy ? -0.22 : isStalk ? -0.18 : -0.12);
-    rig.forearmL.rotation.x = isChase ? -0.58 : isStalk ? -0.78 : -0.34;
-    rig.forearmR.rotation.x = isChase ? -0.58 : isStalk ? -0.78 : -0.34;
+    const armReach = isFlee ? -0.92 : isChase ? -0.82 : isStalk ? -0.44 : isInvestigate ? -0.28 : isAquatic ? -0.45 : -0.14;
+    rig.armL.rotation.set(armReach + swingOpp * strideAmp * 0.68, 0, isFlee ? 0.34 : isHeavy ? 0.22 : isStalk ? 0.18 : 0.12);
+    rig.armR.rotation.set(armReach + swing * strideAmp * 0.68, 0, isFlee ? -0.34 : isHeavy ? -0.22 : isStalk ? -0.18 : -0.12);
+    rig.forearmL.rotation.x = isFlee ? -1.05 : isChase ? -0.58 : isStalk ? -0.78 : -0.34;
+    rig.forearmR.rotation.x = isFlee ? -1.05 : isChase ? -0.58 : isStalk ? -0.78 : -0.34;
     rig.handL.rotation.set(isChase ? -0.32 : isStalk ? -0.18 : 0.05, 0, 0.08);
     rig.handR.rotation.set(isChase ? -0.32 : isStalk ? -0.18 : 0.05, 0, -0.08);
     rig.jaw.rotation.x = isChase ? 0.24 + Math.abs(Math.sin(elapsed * 9)) * 0.14 : isInvestigate ? 0.09 : 0.03;
