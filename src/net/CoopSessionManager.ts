@@ -107,6 +107,7 @@ export interface CoopSessionCallbacks {
   onRemoteFlashlightAudio?: (playerId: string, x: number, z: number) => void;
   onEndingEvent?: (stage: EndingEventStage, elapsedRunSec?: number) => void;
   onReturnToLobby?: () => void;
+  onPartyPauseChanged?: (paused: boolean, byId: string | null, byName: string) => void;
   onHostMigrated?: (newHostId: string, localBecameHost: boolean) => void;
   onStatusMessage?: (msg: string) => void;
 }
@@ -182,6 +183,8 @@ type PacketPayload =
   | { kind: 'level_loaded'; levelId: number }
   | { kind: 'level_all_ready'; levelId: number }
   | { kind: 'return_to_lobby' }
+  | { kind: 'party_pause_req'; paused: boolean }
+  | { kind: 'party_pause_sync'; paused: boolean; byId: string | null; byName: string }
   | { kind: 'exit_req' }
   | { kind: 'downed_report'; health: number; downed: boolean; meta?: CoopDamageMeta }
   | { kind: 'revive_req'; targetId: string }
@@ -214,6 +217,9 @@ interface FullRoomSnapshot {
   entities: EntitySnapshot[];
   savedCheckpoint?: LevelCheckpointState | null;
   pendingTransition?: PendingTransitionState | null;
+  partyPaused?: boolean;
+  partyPausedById?: string | null;
+  partyPausedByName?: string;
 }
 
 export class CoopSessionManager {
@@ -244,6 +250,9 @@ export class CoopSessionManager {
   private savedCheckpoint: LevelCheckpointState | null = null;
   private pendingTransition: PendingTransitionState | null = null;
   private readyLevelLoadedIds = new Set<string>();
+  private partyPaused = false;
+  private partyPausedById: string | null = null;
+  private partyPausedByName = '';
 
   private nextSeq = 1;
   private rosterVersion = 0;
@@ -284,6 +293,50 @@ export class CoopSessionManager {
 
   isHost(): boolean {
     return this.active && this.hostId === this.localId;
+  }
+
+  isPartyPaused(): boolean {
+    return this.active && !this.inLobby && this.partyPaused;
+  }
+
+  getPartyPauseInfo(): { paused: boolean; byId: string | null; byName: string } {
+    return {
+      paused: this.isPartyPaused(),
+      byId: this.partyPaused ? this.partyPausedById : null,
+      byName: this.partyPaused ? this.partyPausedByName : '',
+    };
+  }
+
+  setPartyPaused(paused: boolean): void {
+    if (!this.active || this.inLobby) return;
+    if (this.isHost()) {
+      this.applyHostPartyPause(paused, this.localId);
+    } else {
+      this.send({ kind: 'party_pause_req', paused }, 'reliable');
+    }
+  }
+
+  private applyHostPartyPause(paused: boolean, requesterId: string): void {
+    if (!this.active || !this.isHost() || this.inLobby) return;
+    const requesterName = this.players.get(requesterId)?.name ?? 'Squad';
+    const nextPaused = Boolean(paused);
+    const nextById = nextPaused ? requesterId : null;
+    const nextByName = nextPaused ? requesterName : '';
+    if (this.partyPaused === nextPaused && this.partyPausedById === nextById) return;
+    this.partyPaused = nextPaused;
+    this.partyPausedById = nextById;
+    this.partyPausedByName = nextByName;
+    this.send(
+      {
+        kind: 'party_pause_sync',
+        paused: this.partyPaused,
+        byId: this.partyPausedById,
+        byName: this.partyPausedByName,
+      },
+      'reliable',
+    );
+    this.callbacks.onPartyPauseChanged?.(this.partyPaused, this.partyPausedById, this.partyPausedByName);
+    this.callbacks.onRosterChanged?.();
   }
 
   getRoomCode(): string {
@@ -631,6 +684,9 @@ export class CoopSessionManager {
   returnToLobby(): boolean {
     if (!this.active || !this.isHost()) return false;
     this.inLobby = true;
+    this.partyPaused = false;
+    this.partyPausedById = null;
+    this.partyPausedByName = '';
     this.pendingTransition = null;
     this.savedCheckpoint = null;
     this.readyLevelLoadedIds.clear();
@@ -937,6 +993,9 @@ export class CoopSessionManager {
           if (dropped) {
             this.callbacks.onStatusMessage?.(`${dropped.name} timed out — slot opened`);
           }
+        }
+        if (this.partyPaused && this.partyPausedById && timedOutIds.includes(this.partyPausedById)) {
+          this.applyHostPartyPause(false, this.localId);
         }
         this.rosterVersion += 1;
         this.broadcastRoster();
@@ -1447,6 +1506,9 @@ export class CoopSessionManager {
       case 'level_transition': {
         if (this.isHost()) return;
         this.inLobby = false;
+        this.partyPaused = false;
+        this.partyPausedById = null;
+        this.partyPausedByName = '';
         this.pendingTransition = null;
         this.levelId = p.levelId;
         this.levelSeed = p.levelSeed;
@@ -1505,6 +1567,9 @@ export class CoopSessionManager {
       case 'return_to_lobby': {
         if (this.isHost()) return;
         this.inLobby = true;
+        this.partyPaused = false;
+        this.partyPausedById = null;
+        this.partyPausedByName = '';
         this.pendingTransition = null;
         this.savedCheckpoint = null;
         this.readyLevelLoadedIds.clear();
@@ -1517,6 +1582,22 @@ export class CoopSessionManager {
         }
         this.callbacks.onRosterChanged?.();
         this.callbacks.onReturnToLobby?.();
+        break;
+      }
+
+      case 'party_pause_req': {
+        if (!this.isHost()) return;
+        this.applyHostPartyPause(p.paused, env.senderId);
+        break;
+      }
+
+      case 'party_pause_sync': {
+        if (this.isHost()) return;
+        this.partyPaused = Boolean(p.paused);
+        this.partyPausedById = this.partyPaused ? p.byId : null;
+        this.partyPausedByName = this.partyPaused ? p.byName : '';
+        this.callbacks.onPartyPauseChanged?.(this.partyPaused, this.partyPausedById, this.partyPausedByName);
+        this.callbacks.onRosterChanged?.();
         break;
       }
 
@@ -1634,6 +1715,9 @@ export class CoopSessionManager {
         if (env.senderId === this.hostId) {
           this.electDeterministicHost();
         } else if (this.isHost()) {
+          if (this.partyPaused && this.partyPausedById === env.senderId) {
+            this.applyHostPartyPause(false, this.localId);
+          }
           this.rosterVersion += 1;
           this.broadcastRoster();
         }
@@ -1655,6 +1739,9 @@ export class CoopSessionManager {
     }
     const localBecameHost = this.hostId === this.localId;
     if (localBecameHost) {
+      if (this.partyPaused && (!this.partyPausedById || !this.players.has(this.partyPausedById))) {
+        this.applyHostPartyPause(false, this.localId);
+      }
       this.rosterVersion += 1;
       this.broadcastRoster();
     }
@@ -1757,6 +1844,9 @@ export class CoopSessionManager {
       entities: this.lastEntities,
       savedCheckpoint: cp,
       pendingTransition: this.pendingTransition ? { ...this.pendingTransition } : null,
+      partyPaused: this.partyPaused,
+      partyPausedById: this.partyPausedById,
+      partyPausedByName: this.partyPausedByName,
     };
   }
 
@@ -1782,6 +1872,9 @@ export class CoopSessionManager {
     this.playMode = snap.playMode;
     this.savedCheckpoint = snap.savedCheckpoint ? { ...snap.savedCheckpoint } : null;
     this.pendingTransition = snap.pendingTransition ? { ...snap.pendingTransition } : null;
+    this.partyPaused = Boolean(snap.partyPaused);
+    this.partyPausedById = this.partyPaused ? (snap.partyPausedById ?? null) : null;
+    this.partyPausedByName = this.partyPaused ? (snap.partyPausedByName ?? '') : '';
     if (snap.rosterVersion >= this.lastAppliedRosterVersion) {
       this.hostId = snap.hostId;
       this.inLobby = snap.inLobby;
@@ -1820,6 +1913,9 @@ export class CoopSessionManager {
     this.transport?.setActiveRoom?.('', this.localId);
     this.active = false;
     this.inLobby = false;
+    this.partyPaused = false;
+    this.partyPausedById = null;
+    this.partyPausedByName = '';
     this.roomCode = '';
     this.hostId = '';
     this.partySaveId = '';

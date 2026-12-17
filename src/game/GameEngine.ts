@@ -129,6 +129,7 @@ export interface EngineCallbacks {
   onVictoryTriggered?: (elapsedRunSec: number) => void;
   onPlayerDeath: (levelId: number, killerKind?: EntityKind) => void;
   onPauseRequested: () => void;
+  onPartyResumedRequested?: () => void;
   onNotification: (msg: string) => void;
   onSaveChanged: () => void;
   onCoopStateChanged?: () => void;
@@ -425,6 +426,10 @@ export class GameEngine {
         this.startLevel(lvlId, lvlId > 0 && !cp, shouldFall, levelSeed, cp);
         this.coop.markLocalLevelReady(lvlId);
         this.callbacks.onCoopTransitionSync?.(null);
+        if (this.coop.isPartyPaused()) {
+          this.setMode('paused');
+          this.callbacks.onPauseRequested();
+        }
         this.callbacks.onCoopStateChanged?.();
       },
       onPendingTransition: (state) => {
@@ -689,6 +694,22 @@ export class GameEngine {
         this.callbacks.onReturnToLobbyRequested?.();
         this.callbacks.onCoopStateChanged?.();
       },
+      onPartyPauseChanged: (paused, _byId, byName) => {
+        if (paused) {
+          if (this.mode === 'playing') {
+            this.setMode('paused');
+            this.callbacks.onPauseRequested();
+          }
+          this.callbacks.onNotification(`Game paused for everybody by ${byName || 'Squad'}.`);
+        } else {
+          if (this.mode === 'paused') {
+            this.setMode('playing');
+            this.callbacks.onPartyResumedRequested?.();
+          }
+          this.callbacks.onNotification('Squad resumed the game.');
+        }
+        this.callbacks.onCoopStateChanged?.();
+      },
       onHostMigrated: (_newHostId, localBecameHost) => {
         if (localBecameHost) {
           this.callbacks.onNotification('Previous host left — you are now the authoritative Host.');
@@ -871,7 +892,12 @@ export class GameEngine {
     );
   }
 
+  setPartyPaused(paused: boolean): void {
+    this.coop.setPartyPaused(paused);
+  }
+
   getCoopState() {
+    const pauseInfo = this.coop.getPartyPauseInfo();
     return {
       active: this.coop.isActive(),
       inLobby: this.coop.isInLobby(),
@@ -883,6 +909,9 @@ export class GameEngine {
       players: this.coop.getAllPlayers(),
       allReady: this.coop.areAllPlayersReady(),
       startInProgress: this.coopStartInProgress,
+      partyPaused: pauseInfo.paused,
+      partyPausedById: pauseInfo.byId,
+      partyPausedByName: pauseInfo.byName,
       webrtcPeerCount: this.webrtcBridge?.getConnectedPeerCount() ?? 0,
       networkStatus: this.getCoopNetworkStatus(),
     };
@@ -1955,7 +1984,7 @@ export class GameEngine {
     if (this.coop.isActive()) {
       this.coop.tick(dt);
       if (this.mode === 'playing' || this.mode === 'paused') {
-        this.syncRemoteAvatarsAndDoors(dt, elapsedSec);
+        this.syncRemoteAvatarsAndDoors(this.coop.isPartyPaused() ? 0 : dt, elapsedSec);
       }
     } else if (this.mode === 'playing' && this.built.data.sharedDoors?.length) {
       this.animateSharedDoors(dt);
@@ -2096,6 +2125,7 @@ export class GameEngine {
     }
 
     if ((this.mode === 'paused' || this.mode === 'dead') && this.coop.isActive()) {
+      const partyFrozen = this.coop.isPartyPaused();
       const lookDir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation);
       this.coop.pushLocalTransform({
         x: this.player.x,
@@ -2119,66 +2149,68 @@ export class GameEngine {
         maxHealth: this.player.maxHealth,
         downed: this.localDowned,
       });
-      if (this.coop.isHost()) {
-        const effectiveDifficulty = this.save.playMode === 'test' ? 'explorer' : this.save.difficulty;
-        const presences: PlayerPresence[] = [
-          {
-            id: this.coop.localId,
-            x: this.player.x,
-            y: this.player.currentFloorY,
-            z: this.player.z,
-            lookDirX: lookDir.x,
-            lookDirY: lookDir.y,
-            lookDirZ: lookDir.z,
-            flashlightOn: this.localDead ? false : this.player.flashlightOn,
-            isCrouching: this.player.isCrouching,
-            isSprinting: false,
-            isHiding: this.player.isHiding || this.localDowned || this.localDead,
-            lowHealth: this.player.health <= 1,
-          },
-        ];
-        for (const r of this.coop.getRemoteRenderStates()) {
-          const rs = r.state;
-          presences.push({
-            id: rs.id,
-            x: r.renderX,
-            y: r.renderY,
-            z: r.renderZ,
-            lookDirX: rs.lookDirX,
-            lookDirY: rs.lookDirY,
-            lookDirZ: rs.lookDirZ,
-            flashlightOn: rs.flashlightOn,
-            isCrouching: rs.isCrouching,
-            isSprinting: rs.isSprinting,
-            isHiding: rs.isHiding || rs.downed || Boolean(rs.dead),
-            lowHealth: rs.health <= 1,
-          });
-        }
-        const entRes = this.entities.updateMultiPlayer(dt, presences, effectiveDifficulty);
-        this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
-        for (const ev of entRes.damageEvents) {
-          if (ev.targetId !== this.coop.localId) {
-            this.coop.applyHostEntityDamage(ev.targetId, ev.damageAmount, ev.damageEventId, ev.entityKind, {
-              lethalStrike: ev.lethalStrike,
-              slowFactor: ev.slowFactor,
-              slowDuration: ev.slowDuration,
-              staminaDrain: ev.staminaDrain,
-              sanityLoss: ev.sanityLoss,
-              batteryDrain: ev.batteryDrain,
-              knockbackForce: ev.knockbackForce,
-              attackerX: ev.attackerX,
-              attackerZ: ev.attackerZ,
+      if (!partyFrozen) {
+        if (this.coop.isHost()) {
+          const effectiveDifficulty = this.save.playMode === 'test' ? 'explorer' : this.save.difficulty;
+          const presences: PlayerPresence[] = [
+            {
+              id: this.coop.localId,
+              x: this.player.x,
+              y: this.player.currentFloorY,
+              z: this.player.z,
+              lookDirX: lookDir.x,
+              lookDirY: lookDir.y,
+              lookDirZ: lookDir.z,
+              flashlightOn: this.localDead ? false : this.player.flashlightOn,
+              isCrouching: this.player.isCrouching,
+              isSprinting: false,
+              isHiding: this.player.isHiding || this.localDowned || this.localDead,
+              lowHealth: this.player.health <= 1,
+            },
+          ];
+          for (const r of this.coop.getRemoteRenderStates()) {
+            const rs = r.state;
+            presences.push({
+              id: rs.id,
+              x: r.renderX,
+              y: r.renderY,
+              z: r.renderZ,
+              lookDirX: rs.lookDirX,
+              lookDirY: rs.lookDirY,
+              lookDirZ: rs.lookDirZ,
+              flashlightOn: rs.flashlightOn,
+              isCrouching: rs.isCrouching,
+              isSprinting: rs.isSprinting,
+              isHiding: rs.isHiding || rs.downed || Boolean(rs.dead),
+              lowHealth: rs.health <= 1,
             });
           }
+          const entRes = this.entities.updateMultiPlayer(dt, presences, effectiveDifficulty);
+          this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
+          for (const ev of entRes.damageEvents) {
+            if (ev.targetId !== this.coop.localId) {
+              this.coop.applyHostEntityDamage(ev.targetId, ev.damageAmount, ev.damageEventId, ev.entityKind, {
+                lethalStrike: ev.lethalStrike,
+                slowFactor: ev.slowFactor,
+                slowDuration: ev.slowDuration,
+                staminaDrain: ev.staminaDrain,
+                sanityLoss: ev.sanityLoss,
+                batteryDrain: ev.batteryDrain,
+                knockbackForce: ev.knockbackForce,
+                attackerX: ev.attackerX,
+                attackerZ: ev.attackerZ,
+              });
+            }
+          }
+        } else {
+          const snaps = this.entities.getSnapshots();
+          if (snaps.length > 0) this.entities.applySnapshots(snaps, dt);
         }
-      } else {
-        const snaps = this.entities.getSnapshots();
-        if (snaps.length > 0) this.entities.applySnapshots(snaps, dt);
       }
       return;
     }
 
-    if (this.mode !== 'playing') return;
+    if (this.mode !== 'playing' || this.coop.isPartyPaused()) return;
 
     if (this.pendingDeathTimer > 0) {
       this.pendingDeathTimer -= dt;

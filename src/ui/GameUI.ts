@@ -215,19 +215,32 @@ export class GameUI {
     window.setTimeout(() => this.syncAutoTouchMode(), 1500);
 
     window.addEventListener('keydown', (e) => {
-      if (e.code !== 'Escape' || e.repeat) return;
+      if ((e.code !== 'Escape' && e.code !== 'KeyP') || e.repeat) return;
       if (this.listeningBindAction) {
-        e.preventDefault();
-        this.cancelKeybindCapture();
-        this.showSettings();
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          this.cancelKeybindCapture();
+          this.showSettings();
+        }
         return;
       }
       if (performance.now() - this.overlayOpenedAt < 180) return;
       if (this.overlay === 'pause') {
         e.preventDefault();
+        const coop = this.engine.getCoopState();
+        if (coop.partyPaused) {
+          const connected = coop.players.filter((p) => p.connected).length;
+          if (connected <= 1) {
+            this.engine.getSoundEngine().playUiClick(true);
+            this.engine.setPartyPaused(false);
+          }
+          return;
+        }
         this.engine.getSoundEngine().playUiClick(true);
         this.setOverlayMode('hud');
         this.engine.setMode('playing');
+      } else if (e.code !== 'Escape') {
+        return;
       } else if (this.overlay === 'controls') {
         e.preventDefault();
         this.showSettings();
@@ -617,6 +630,12 @@ export class GameUI {
     }
     this.showNotification('Squad returned to Private Party Lobby.');
     this.showCoopLobby();
+  }
+
+  handlePartyResumed(): void {
+    if (this.overlay === 'pause') {
+      this.setOverlayMode('hud');
+    }
   }
 
   private setupTouchEvents(): void {
@@ -1921,6 +1940,10 @@ export class GameUI {
         this.setOverlayMode('hud');
         return;
       }
+    }
+    if (this.overlay === 'pause') {
+      this.showPause();
+      return;
     }
     if (this.overlay === 'coop') {
       const focusedId = document.activeElement instanceof HTMLElement ? document.activeElement.id : '';
@@ -3406,31 +3429,50 @@ export class GameUI {
     const def = getLevelDefinition(activeId);
     const coop = this.engine.getCoopState();
     const canHostReset = !coop.active || coop.isHost;
+    const connectedCount = coop.players.filter((p) => p.connected).length;
+    const isPartyFrozen = Boolean(coop.active && coop.partyPaused);
+    const pausedBy = this.escapeHtml(coop.partyPausedByName || 'Squad');
 
     this.modalHost.innerHTML = `
       <div class="pause-backdrop interactive">
         <div class="pause-panel">
-          <div class="menu-kicker">TAPE PAUSED // ${def.code}</div>
-          <h2 class="pause-title">PAUSED</h2>
+          <div class="menu-kicker">${isPartyFrozen ? `SQUAD FROZEN // ${def.code}` : `TAPE PAUSED // ${def.code}`}</div>
+          <h2 class="pause-title">${isPartyFrozen ? 'PAUSED FOR ALL' : 'PAUSED'}</h2>
           <div class="pause-sector">${def.name.toUpperCase()}</div>
           ${
             coop.active
               ? `<div class="pause-coop-pill">
                   <span class="rec-dot"></span>
-                  <span>CO-OP LIVE (${coop.players.filter((p) => p.connected).length}/4) — PARTY ${coop.roomCode}</span>
+                  <span>${
+                    isPartyFrozen
+                      ? `FROZEN FOR EVERYBODY BY ${pausedBy} (${connectedCount}/4) — PARTY ${coop.roomCode}`
+                      : `CO-OP LIVE (${connectedCount}/4) — PARTY ${coop.roomCode}`
+                  }</span>
                 </div>`
               : ''
           }
           <div class="btn-stack">
-            <button class="btn btn-primary" id="btn-resume" type="button">
-              <span>${t.resumeBtn}</span>
-              <span class="btn-tag">PLAY ►</span>
-            </button>
             ${
-              coop.active && coop.players.filter((p) => p.connected).length < 4
+              !isPartyFrozen
+                ? `<button class="btn btn-primary" id="btn-resume" type="button">
+                    <span>${t.resumeBtn}</span>
+                    <span class="btn-tag">PLAY ►</span>
+                  </button>`
+                : ''
+            }
+            ${
+              coop.active
+                ? `<button class="btn ${isPartyFrozen ? 'btn-primary' : ''}" id="btn-pause-everybody" type="button">
+                    <span>${isPartyFrozen ? 'RESUME GAME FOR EVERYBODY' : 'PAUSE GAME FOR EVERYBODY'}</span>
+                    <span class="btn-tag">${isPartyFrozen ? 'UNFREEZE ALL' : 'FREEZE ALL'}</span>
+                  </button>`
+                : ''
+            }
+            ${
+              coop.active && connectedCount < 4
                 ? `<button class="btn" id="btn-pause-invite" type="button">
                     <span>INVITE FRIENDS</span>
-                    <span class="btn-tag">OPEN SLOT (${coop.players.filter((p) => p.connected).length}/4)</span>
+                    <span class="btn-tag">OPEN SLOT (${connectedCount}/4)</span>
                   </button>`
                 : ''
             }
@@ -3463,6 +3505,13 @@ export class GameUI {
     this.modalHost.querySelector('#btn-resume')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
       this.engine.setMode('playing');
+    });
+    this.modalHost.querySelector('#btn-pause-everybody')?.addEventListener('click', () => {
+      const nextPaused = !this.engine.getCoopState().partyPaused;
+      this.engine.setPartyPaused(nextPaused);
+      if (!nextPaused) {
+        this.setOverlayMode('hud');
+      }
     });
     this.modalHost.querySelector('#btn-pause-invite')?.addEventListener('click', () => {
       void this.shareOrCopyInviteLink(coop.roomCode);
