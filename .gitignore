@@ -23,3 +23,5 @@ crazygames-build.zip
 *.njsproj
 *.sln
 *.sw?
+
+.party-saves.json
