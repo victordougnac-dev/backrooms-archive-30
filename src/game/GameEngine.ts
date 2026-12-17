@@ -1217,10 +1217,10 @@ export class GameEngine {
     } else if (withCutscene && levelId >= 0) {
       this.noclipLandingAudioPlayed = false;
       this.noclipCutscene.start(
-        this.built.data.spawnPos.x,
+        this.player.x,
         spawnY,
-        this.built.data.spawnPos.z,
-        this.built.data.spawnPos.yaw,
+        this.player.z,
+        this.player.yaw,
         'ny_city',
       );
       this.sound.playNoclipFallCutscene();
@@ -2426,6 +2426,8 @@ export class GameEngine {
         cutscene: cut,
         prologueStage: this.prologueLockTriggered ? 'road_freeze' : null,
         cutsceneBlurPx: Number((cut.blurFactor * 9.5).toFixed(2)),
+        coopPlayers: this.coop.isActive() ? this.coop.getConnectedPlayers() : undefined,
+        coopRoomCode: this.coop.isActive() ? this.coop.getRoomCode() : undefined,
       });
       return;
     }

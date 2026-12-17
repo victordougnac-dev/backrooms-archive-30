@@ -2375,18 +2375,6 @@ export class GameUI {
     const net = coop.networkStatus;
     const inviteUrl = coop.active && coop.roomCode ? crazyGames.getCachedInviteUrl(coop.roomCode) : '';
 
-    const maxUnlocked = Math.max(0, Math.min(30, this.save.highestUnlocked));
-    const levelOpts = [
-      { id: 0, label: 'Level 0 — The Lobby (Direct Fall Into Backrooms)' },
-      ...LEVELS_DATA.filter((l) => l.id >= 1 && l.id <= maxUnlocked).map((l) => ({
-        id: l.id,
-        label: `${l.code} — ${l.name}`,
-      })),
-    ];
-    if (!levelOpts.some((o) => o.id === this.selectedCoopStartLevel)) {
-      this.selectedCoopStartLevel = 0;
-    }
-
     const slotRows = [0, 1, 2, 3].map((slotIdx) => {
       if (!coop.active) {
         if (slotIdx === 0) {
@@ -2530,11 +2518,6 @@ export class GameUI {
               ${
                 coop.active && coop.isHost
                   ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
-                      <select class="coop-input" id="coop-level-sel" ${resumedSlot ? 'disabled' : ''} aria-label="Starting Level">
-                        ${levelOpts
-                          .map((o) => `<option value="${o.id}" ${o.id === this.selectedCoopStartLevel ? 'selected' : ''}>${o.label}</option>`)
-                          .join('')}
-                      </select>
                       <button class="btn btn-primary" id="btn-coop-deploy" type="button" ${coop.startInProgress ? 'disabled' : ''}>
                         <span>${
                           coop.startInProgress
@@ -2678,11 +2661,6 @@ export class GameUI {
       this.showSettings();
     });
 
-    const lvlSel = this.modalHost.querySelector('#coop-level-sel') as HTMLSelectElement;
-    lvlSel?.addEventListener('change', () => {
-      this.selectedCoopStartLevel = Number(lvlSel.value);
-    });
-
     this.modalHost.querySelector('#btn-coop-deploy')?.addEventListener('click', () => {
       if (this.engine.getCoopState().startInProgress) return;
       const check = this.engine.validateCoopStart();
@@ -2739,7 +2717,7 @@ export class GameUI {
         return;
       }
 
-      const startLvl = Math.max(0, this.selectedCoopStartLevel);
+      const startLvl = 0;
       const newSlot = createNewPartySaveSlot({
         hostName: this.save.playerName ?? 'Operative',
         suitColor: this.save.suitColor ?? 'yellow',
