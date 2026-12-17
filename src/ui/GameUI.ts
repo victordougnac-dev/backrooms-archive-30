@@ -2371,14 +2371,27 @@ export class GameUI {
     }
 
     const slotRows = [0, 1, 2, 3].map((slotIdx) => {
+      if (!coop.active) {
+        if (slotIdx === 0) {
+          return `<div class="coop-slot">
+            <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="suit-dot" style="background:${mySpec.cssHex};"></span>
+              <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(myName)} (YOU)</strong>
+              <span style="opacity:0.62;font-size:10px;">SLOT 1 · HOST</span>
+            </span>
+            <span class="ready-pill is-ready">HOST ★</span>
+          </div>`;
+        }
+        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1} // FRIEND SLOT</span><span>OPEN ON CREATE (MAX 3 FRIENDS)</span></div>`;
+      }
       const member = connectedList.find((p) => p.slotIndex === slotIdx);
       if (!member) {
-        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1} // EMPTY</span><span>WAITING FOR PLAYER...</span></div>`;
+        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1} // FRIEND SLOT</span><span>WAITING FOR FRIEND...</span></div>`;
       }
       const spec = SUIT_COLOR_CATALOG[member.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
       const isMe = member.id === coop.localId;
       const isMemberReady = member.isHost || Boolean(member.ready);
-      const roleTag = member.isHost ? 'HOST' : 'JOINED';
+      const roleTag = member.isHost ? `SLOT ${slotIdx + 1} · HOST` : `SLOT ${slotIdx + 1} · FRIEND`;
       return `<div class="coop-slot">
         <span style="display:flex;align-items:center;gap:8px;min-width:0;">
           <span class="suit-dot" style="background:${spec.cssHex};"></span>
@@ -2397,16 +2410,16 @@ export class GameUI {
     const resumedDef = resumedSlot ? getLevelDefinition(Math.max(0, Math.min(30, resumedSlot.saveData.currentLevel))) : null;
     const lobbyStatusText = coop.active
       ? isFull
-        ? `PRIVATE LOBBY FULL (${connectedList.length}/4)`
-        : `PRIVATE LOBBY OPEN (${connectedList.length}/4)`
-      : 'NO ACTIVE LOBBY';
+        ? `PRIVATE LOBBY FULL (${connectedList.length}/4 TOTAL)`
+        : `PRIVATE LOBBY OPEN (${connectedList.length}/4 TOTAL)`
+      : 'NO ACTIVE LOBBY (4 MAX TOTAL)';
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
         <div class="menu-shell" style="max-width:900px;">
           <div class="menu-header-bar">
             <div>
-              <div class="menu-kicker">${this.instantLaunched ? 'CRAZYGAMES INSTANT MULTIPLAYER // PRIVATE LOBBY' : 'M.E.G. SQUAD DEPLOYMENT // MAX 4 PLAYERS'}</div>
+              <div class="menu-kicker">${this.instantLaunched ? 'CRAZYGAMES INSTANT MULTIPLAYER // PRIVATE LOBBY' : 'M.E.G. SQUAD DEPLOYMENT // MAX 4 TOTAL (HOST + 3 FRIENDS)'}</div>
               <h2 class="menu-title">${coop.active ? 'PRIVATE PARTY LOBBY' : 'MULTIPLAYER PARTY'}</h2>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
@@ -2462,7 +2475,11 @@ export class GameUI {
               </div>
 
               <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">
-                PARTY ROSTER (${connectedList.length}/4 OPERATIVES · ${readyCount}/${connectedList.length} READY)
+                ${
+                  coop.active
+                    ? `PARTY ROSTER (${connectedList.length}/4 TOTAL · HOST + MAX 3 FRIENDS · ${readyCount}/${connectedList.length} READY)`
+                    : 'PARTY SLOTS (4 TOTAL: HOST IN SLOT 1 + UP TO 3 FRIENDS)'
+                }
               </div>
 
               ${
@@ -2485,8 +2502,8 @@ export class GameUI {
                     <div class="party-success-box ${this.inviteFeedbackMsg ? '' : 'hidden'}" id="coop-invite-feedback">${this.escapeHtml(this.inviteFeedbackMsg)}</div>`
                   : `<div style="display:flex;flex-direction:column;gap:8px;">
                       <button class="btn btn-primary" id="btn-coop-create" type="button">
-                        <span>CREATE NEW PARTY LOBBY (1–4 PLAYERS)</span>
-                        <span class="btn-tag">HOST</span>
+                        <span>CREATE NEW PARTY LOBBY (HOST + UP TO 3 FRIENDS)</span>
+                        <span class="btn-tag">MAX 4</span>
                       </button>
                       ${
                         loadPartySaveSlots().length > 0
