@@ -17,6 +17,20 @@ export const MAX_COOP_PLAYERS = 4;
 export type RadioPingKind = 'follow' | 'objective' | 'danger' | 'need_help';
 export type EndingEventStage = 'bliss_enter_house' | 'epilogue_unease' | 'epilogue_reveal' | 'victory_open';
 
+export interface CoopDamageMeta {
+  dead?: boolean;
+  killedBy?: EntityKind;
+  lethalStrike?: boolean;
+  slowFactor?: number;
+  slowDuration?: number;
+  staminaDrain?: number;
+  sanityLoss?: number;
+  batteryDrain?: number;
+  knockbackForce?: number;
+  attackerX?: number;
+  attackerZ?: number;
+}
+
 export interface PendingTransitionState {
   completedLevelId: number;
   destinationLevelId: number;
@@ -79,12 +93,14 @@ export interface CoopSessionCallbacks {
   onConsolesChanged?: (consoles: CoopSyncConsoleState[], unlocked: boolean) => void;
   onEntitySnapshots?: (snaps: EntitySnapshot[]) => void;
   onPlayerRevived?: (targetId: string, byId: string) => void;
+  onPlayerRespawned?: (targetId: string, anchorX: number, anchorY: number, anchorZ: number, yaw: number, health: number) => void;
   onPlayerDamaged?: (
     targetId: string,
     health: number,
     downed: boolean,
     damageEventId?: string,
     entityKind?: EntityKind,
+    meta?: CoopDamageMeta,
   ) => void;
   onRadioPing?: (ping: CoopPingEvent) => void;
   onRemoteStepAudio?: (playerId: string, x: number, z: number, sprinting: boolean) => void;
@@ -167,10 +183,12 @@ type PacketPayload =
   | { kind: 'level_all_ready'; levelId: number }
   | { kind: 'return_to_lobby' }
   | { kind: 'exit_req' }
-  | { kind: 'downed_report'; health: number; downed: boolean }
+  | { kind: 'downed_report'; health: number; downed: boolean; meta?: CoopDamageMeta }
   | { kind: 'revive_req'; targetId: string }
   | { kind: 'revive_ok'; targetId: string; byId: string }
-  | { kind: 'damage_sync'; targetId: string; health: number; downed: boolean; damageEventId?: string; entityKind?: EntityKind }
+  | { kind: 'respawn_req' }
+  | { kind: 'respawn_ok'; targetId: string; x: number; y: number; z: number; yaw: number; health: number; maxHealth: number }
+  | { kind: 'damage_sync'; targetId: string; health: number; downed: boolean; damageEventId?: string; entityKind?: EntityKind; meta?: CoopDamageMeta }
   | { kind: 'radio_ping'; ping: CoopPingEvent }
   | { kind: 'ending_event'; stage: EndingEventStage; elapsedRunSec?: number }
   | { kind: 'host_ping' }
@@ -567,6 +585,8 @@ export class CoopSessionManager {
     for (const p of this.players.values()) {
       p.ready = true;
       p.downed = false;
+      p.dead = false;
+      p.killedBy = undefined;
       p.health = playMode === 'test' ? 5 : 3;
       p.maxHealth = playMode === 'test' ? 5 : 3;
     }
@@ -617,6 +637,8 @@ export class CoopSessionManager {
     this.resetLevelSharedObjects();
     for (const p of this.players.values()) {
       p.downed = false;
+      p.dead = false;
+      p.killedBy = undefined;
       p.ready = true;
       p.health = this.playMode === 'test' ? 5 : 3;
       p.maxHealth = this.playMode === 'test' ? 5 : 3;
@@ -773,17 +795,20 @@ export class CoopSessionManager {
     }
   }
 
-  reportHealthChange(health: number, downed: boolean): void {
+  reportHealthChange(health: number, downed: boolean, dead = false, killedBy?: EntityKind): void {
     if (!this.active) return;
     const me = this.players.get(this.localId);
     if (me) {
       me.health = health;
       me.downed = downed;
+      me.dead = dead;
+      me.killedBy = killedBy;
     }
+    const meta: CoopDamageMeta = { dead, killedBy };
     if (this.isHost()) {
-      this.send({ kind: 'damage_sync', targetId: this.localId, health, downed }, 'reliable');
+      this.send({ kind: 'damage_sync', targetId: this.localId, health, downed, meta }, 'reliable');
     } else {
-      this.send({ kind: 'downed_report', health, downed }, 'reliable');
+      this.send({ kind: 'downed_report', health, downed, meta }, 'reliable');
     }
   }
 
@@ -793,6 +818,15 @@ export class CoopSessionManager {
       this.applyHostRevive(targetId, this.localId);
     } else {
       this.send({ kind: 'revive_req', targetId }, 'reliable');
+    }
+  }
+
+  requestRespawnNearSquad(): void {
+    if (!this.active) return;
+    if (this.isHost()) {
+      this.applyHostRespawn(this.localId);
+    } else {
+      this.send({ kind: 'respawn_req' }, 'reliable');
     }
   }
 
@@ -819,19 +853,48 @@ export class CoopSessionManager {
   }
 
   /** Host applies damage to any connected player (e.g. from authoritative EntityManager AI hits). */
-  applyHostEntityDamage(targetPlayerId: string, amount = 1, damageEventId?: string, entityKind?: EntityKind): void {
+  applyHostEntityDamage(
+    targetPlayerId: string,
+    amount = 1,
+    damageEventId?: string,
+    entityKind?: EntityKind,
+    meta?: CoopDamageMeta,
+  ): void {
     if (!this.active || !this.isHost()) return;
     const p = this.players.get(targetPlayerId);
-    if (!p || !p.connected || p.downed) return;
-    p.health = Math.max(0, p.health - amount);
-    if (p.health <= 0 && this.getPlayerCount() > 1) {
-      p.downed = true;
+    if (!p || !p.connected || p.dead) return;
+    if (p.downed && !meta?.lethalStrike) return;
+
+    if (meta?.lethalStrike) {
+      p.health = 0;
+      p.downed = false;
+      p.dead = true;
+      p.killedBy = entityKind;
+    } else {
+      p.health = Math.max(0, p.health - amount);
+      if (p.health <= 0) {
+        const aliveOthers = this.getConnectedPlayers().filter((x) => x.id !== targetPlayerId && !x.downed && !x.dead).length;
+        if (aliveOthers > 0) {
+          p.downed = true;
+          p.dead = false;
+        } else {
+          p.downed = false;
+          p.dead = true;
+          p.killedBy = entityKind;
+        }
+      }
     }
+
+    const outMeta: CoopDamageMeta = {
+      ...meta,
+      dead: Boolean(p.dead),
+      killedBy: p.killedBy,
+    };
     this.send(
-      { kind: 'damage_sync', targetId: targetPlayerId, health: p.health, downed: p.downed, damageEventId, entityKind },
+      { kind: 'damage_sync', targetId: targetPlayerId, health: p.health, downed: p.downed, damageEventId, entityKind, meta: outMeta },
       'reliable',
     );
-    this.callbacks.onPlayerDamaged?.(targetPlayerId, p.health, p.downed, damageEventId, entityKind);
+    this.callbacks.onPlayerDamaged?.(targetPlayerId, p.health, p.downed, damageEventId, entityKind, outMeta);
   }
 
   /** Periodic tick: remote interpolation, teammate spatial footstep triggers, & host heartbeat timeout detection. */
@@ -1051,9 +1114,40 @@ export class CoopSessionManager {
     const target = this.players.get(targetId);
     if (!target || !target.downed) return;
     target.downed = false;
+    target.dead = false;
+    target.killedBy = undefined;
     target.health = Math.max(2, Math.floor(target.maxHealth * 0.6));
     this.send({ kind: 'revive_ok', targetId, byId }, 'reliable');
     this.callbacks.onPlayerRevived?.(targetId, byId);
+  }
+
+  private applyHostRespawn(targetId: string): void {
+    const target = this.players.get(targetId);
+    if (!target || !target.connected) return;
+    const alive = this.getConnectedPlayers().filter((x) => !x.downed && !x.dead);
+    if (alive.length === 0) return;
+    const anchor = alive.find((x) => x.id === this.hostId) ?? alive[0];
+    const maxHp = this.playMode === 'test' ? 5 : 3;
+    target.downed = false;
+    target.dead = false;
+    target.killedBy = undefined;
+    target.health = maxHp;
+    target.maxHealth = maxHp;
+    this.send(
+      {
+        kind: 'respawn_ok',
+        targetId,
+        x: anchor.x,
+        y: anchor.y,
+        z: anchor.z,
+        yaw: anchor.yaw,
+        health: target.health,
+        maxHealth: target.maxHealth,
+      },
+      'reliable',
+    );
+    this.callbacks.onPlayerRespawned?.(targetId, anchor.x, anchor.y, anchor.z, anchor.yaw, target.health);
+    this.callbacks.onRosterChanged?.();
   }
 
   private handleEnvelope(env: CoopPacketEnvelope): void {
@@ -1367,6 +1461,8 @@ export class CoopSessionManager {
         }
         for (const pl of this.players.values()) {
           pl.downed = false;
+          pl.dead = false;
+          pl.killedBy = undefined;
           pl.health = this.playMode === 'test' ? 5 : 3;
           pl.maxHealth = this.playMode === 'test' ? 5 : 3;
         }
@@ -1414,6 +1510,8 @@ export class CoopSessionManager {
         this.resetLevelSharedObjects();
         for (const pl of this.players.values()) {
           pl.downed = false;
+          pl.dead = false;
+          pl.killedBy = undefined;
           pl.ready = true;
         }
         this.callbacks.onRosterChanged?.();
@@ -1434,7 +1532,12 @@ export class CoopSessionManager {
         if (sender) {
           sender.health = p.health;
           sender.downed = p.downed;
-          this.send({ kind: 'damage_sync', targetId: sender.id, health: sender.health, downed: sender.downed }, 'reliable');
+          if (p.meta?.dead !== undefined) sender.dead = p.meta.dead;
+          if (p.meta?.killedBy !== undefined) sender.killedBy = p.meta.killedBy;
+          this.send(
+            { kind: 'damage_sync', targetId: sender.id, health: sender.health, downed: sender.downed, meta: p.meta },
+            'reliable',
+          );
           this.callbacks.onRosterChanged?.();
         }
         break;
@@ -1451,9 +1554,32 @@ export class CoopSessionManager {
         const target = this.players.get(p.targetId);
         if (target) {
           target.downed = false;
+          target.dead = false;
+          target.killedBy = undefined;
           target.health = Math.max(2, Math.floor(target.maxHealth * 0.6));
         }
         this.callbacks.onPlayerRevived?.(p.targetId, p.byId);
+        this.callbacks.onRosterChanged?.();
+        break;
+      }
+
+      case 'respawn_req': {
+        if (!this.isHost()) return;
+        this.applyHostRespawn(env.senderId);
+        break;
+      }
+
+      case 'respawn_ok': {
+        if (this.isHost()) return;
+        const target = this.players.get(p.targetId);
+        if (target) {
+          target.downed = false;
+          target.dead = false;
+          target.killedBy = undefined;
+          target.health = p.health;
+          target.maxHealth = p.maxHealth;
+        }
+        this.callbacks.onPlayerRespawned?.(p.targetId, p.x, p.y, p.z, p.yaw, p.health);
         this.callbacks.onRosterChanged?.();
         break;
       }
@@ -1463,8 +1589,10 @@ export class CoopSessionManager {
         if (target) {
           target.health = p.health;
           target.downed = p.downed;
+          if (p.meta?.dead !== undefined) target.dead = p.meta.dead;
+          if (p.meta?.killedBy !== undefined) target.killedBy = p.meta.killedBy;
         }
-        this.callbacks.onPlayerDamaged?.(p.targetId, p.health, p.downed, p.damageEventId, p.entityKind);
+        this.callbacks.onPlayerDamaged?.(p.targetId, p.health, p.downed, p.damageEventId, p.entityKind, p.meta);
         this.callbacks.onRosterChanged?.();
         break;
       }

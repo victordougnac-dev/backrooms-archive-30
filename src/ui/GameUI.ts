@@ -1,4 +1,5 @@
 import { crazyGames } from '../crazygames.ts';
+import { getEntityProfile } from '../entities/EntityProfiles.ts';
 import type { GameEngine, HudSnapshot } from '../game/GameEngine.ts';
 import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
 import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
@@ -26,6 +27,7 @@ import {
   writeSettings,
 } from '../storage.ts';
 import type {
+  EntityKind,
   GameSettings,
   KeyBindAction,
   QualityPreset,
@@ -827,10 +829,11 @@ export class GameUI {
         hud.coopPlayers
           .map((p) => {
             const spec = SUIT_COLOR_CATALOG[p.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
-            const hpStr = p.downed ? 'DOWN' : `${p.health}/${p.maxHealth}HP`;
-            return `<div class="coop-hud-member ${p.downed ? 'downed' : ''}" style="border-left-color:${spec.cssHex};">
+            const hpStr = p.dead ? 'DEAD' : p.downed ? 'DOWN' : `${p.health}/${p.maxHealth}HP`;
+            const isOut = Boolean(p.downed || p.dead);
+            return `<div class="coop-hud-member ${isOut ? 'downed' : ''}" style="border-left-color:${spec.cssHex};">
               <span>${p.name}${p.isHost ? ' ★' : ''}</span>
-              <span style="opacity:0.8;">${hpStr}</span>
+              <span style="opacity:${p.dead ? '0.92;color:#f87171' : '0.8'};">${hpStr}</span>
             </div>`;
           })
           .join('');
@@ -3408,25 +3411,39 @@ export class GameUI {
     });
   }
 
-  showDeath(levelId: number): void {
+  showDeath(levelId: number, killerKind?: EntityKind): void {
     this.setOverlayMode('dead');
     const t = getUiStrings(this.settings.language);
     const def = getLevelDefinition(levelId);
     const coop = this.engine.getCoopState();
     const canHostControl = !coop.active || coop.isHost;
+    const killerProf = killerKind ? getEntityProfile(killerKind) : null;
+    const aliveOthers = coop.active
+      ? coop.players.filter((pl) => pl.connected && pl.id !== coop.localId && !pl.downed && !pl.dead).length
+      : 0;
+    const squadStillActive = coop.active && aliveOthers > 0;
+    const causeLine = killerProf ? `${killerProf.combat.deathCauseLabel}.` : '';
+
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive" style="background:radial-gradient(circle at center, rgba(36, 6, 6, 0.72) 0%, rgba(4, 2, 2, 0.94) 100%);">
-        <div class="menu-shell" style="max-width:520px; border-color:rgba(143, 40, 40, 0.56);">
-          <div class="menu-kicker" style="color:#c44545;">${t.signalLostKicker} // ${def.code}</div>
+        <div class="menu-shell" style="max-width:540px; border-color:rgba(143, 40, 40, 0.56);">
+          <div class="menu-kicker" style="color:#c44545;">${t.signalLostKicker} // ${def.code}${killerProf ? ` · ${killerProf.name.toUpperCase()}` : ''}</div>
           <h2 class="menu-title" style="color:#e6d4ca;">${t.tapeTerminated}</h2>
-          <p class="menu-subtitle">${t.deathBody(def.code, def.name)}</p>
+          <p class="menu-subtitle">${causeLine ? `<strong>${this.escapeHtml(causeLine)}</strong> ` : ''}${t.deathBody(def.code, def.name)}</p>
           <div class="btn-stack">
-            <button class="btn btn-danger" id="btn-retry-lvl" type="button" ${canHostControl ? '' : 'disabled style="opacity:0.65;cursor:wait;"'}>
-              <span>${canHostControl ? t.retryBtn(def.code) : 'WAITING FOR HOST TO RETRY OR RETURN...'}</span>
-              <span class="btn-tag">${canHostControl ? t.respawnTag : 'CO-OP'}</span>
-            </button>
             ${
-              coop.active && coop.isHost
+              squadStillActive
+                ? `<button class="btn btn-primary" id="btn-respawn-coop" type="button">
+                    <span>REJOIN SQUAD (RESPAWN NEAR TEAM)</span>
+                    <span class="btn-tag">${aliveOthers} ALIVE</span>
+                  </button>`
+                : `<button class="btn btn-danger" id="btn-retry-lvl" type="button" ${canHostControl ? '' : 'disabled style="opacity:0.65;cursor:wait;"'}>
+                    <span>${canHostControl ? t.retryBtn(def.code) : 'WAITING FOR HOST TO RETRY OR RETURN...'}</span>
+                    <span class="btn-tag">${canHostControl ? t.respawnTag : 'CO-OP'}</span>
+                  </button>`
+            }
+            ${
+              coop.active && coop.isHost && !squadStillActive
                 ? `<button class="btn" id="btn-dead-lobby" type="button">
                     <span>RETURN TO PARTY LOBBY</span>
                     <span class="btn-tag">KEEP SQUAD</span>
@@ -3442,6 +3459,10 @@ export class GameUI {
       </div>
     `;
 
+    this.modalHost.querySelector('#btn-respawn-coop')?.addEventListener('click', () => {
+      this.setOverlayMode('hud');
+      this.engine.requestCoopRespawn();
+    });
     this.modalHost.querySelector('#btn-retry-lvl')?.addEventListener('click', () => {
       if (!canHostControl) return;
       this.setOverlayMode('hud');

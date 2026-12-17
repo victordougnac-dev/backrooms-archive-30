@@ -55,6 +55,32 @@ export type EntityKind =
   | 'architect_sentinel';
 
 export type EntityRarity = 'none' | 'rare' | 'regular' | 'extreme';
+export type ThreatTier = 'low' | 'medium' | 'high';
+
+export type JumpscareStyleId =
+  | 'cable_snap_jaw'
+  | 'quadruped_pounce'
+  | 'jackal_maul'
+  | 'weeping_neck_snap'
+  | 'gill_suffocate'
+  | 'voltage_arc_grasp'
+  | 'cryo_surge_flicker'
+  | 'foundry_crush'
+  | 'clinical_grab'
+  | 'mannequin_clip_grab'
+  | 'antler_impale'
+  | 'jester_jack_pop'
+  | 'sand_shroud_peer'
+  | 'carnival_hook_drag'
+  | 'colossus_impact_slam'
+  | 'diving_bell_slam'
+  | 'prism_shriek'
+  | 'void_pendulum_loom'
+  | 'obsidian_idol_stare'
+  | 'lab_breach_bite'
+  | 'cathedral_descent'
+  | 'architect_sovereign_claim'
+  | 'marble_shard_spiral';
 
 export type EntityBehaviorState =
   | 'idle'
@@ -65,6 +91,7 @@ export type EntityBehaviorState =
   | 'search'
   | 'return'
   | 'stunned'
+  | 'windup'
   | 'attack';
 
 export interface PlayerPresence {
@@ -100,7 +127,7 @@ export interface EntitySnapshot {
 export interface EntityAudioCue {
   entityId: number;
   kind: EntityKind;
-  cue: 'breathe' | 'footstep' | 'warning' | 'alert' | 'stun' | 'vocal';
+  cue: 'breathe' | 'footstep' | 'warning' | 'alert' | 'stun' | 'vocal' | 'telegraph' | 'attack_swing' | 'attack_whiff';
   x: number;
   y: number;
   z: number;
@@ -242,6 +269,8 @@ export interface CoopPlayerState {
   connected: boolean;
   ready?: boolean;
   downed: boolean;
+  dead?: boolean;
+  killedBy?: EntityKind;
   health: number;
   maxHealth: number;
   x: number;

@@ -9,6 +9,7 @@ import type {
   EntityKind,
   EntitySnapshot,
   PlayerPresence,
+  ThreatTier,
 } from '../types.ts';
 
 interface NoiseBeacon {
@@ -31,6 +32,17 @@ export interface EntityDamageEvent {
   targetId: string;
   entityId: number;
   entityKind: EntityKind;
+  damageAmount: number;
+  lethalStrike: boolean;
+  threatTier: ThreatTier;
+  slowFactor: number;
+  slowDuration: number;
+  staminaDrain: number;
+  sanityLoss: number;
+  batteryDrain: number;
+  knockbackForce: number;
+  attackerX: number;
+  attackerZ: number;
 }
 
 interface EntityInstance {
@@ -49,7 +61,9 @@ interface EntityInstance {
   turnDelta: number;
   state: EntityBehaviorState;
   stunTimer: number;
+  windupTimer: number;
   attackTimer: number;
+  attackHitEvaluated: boolean;
   postAttackCd: number;
   targetPlayerId: string | null;
   investigateX: number;
@@ -198,7 +212,9 @@ export class EntityManager {
         turnDelta: 0,
         state: data.definition.objective === 'escape_chase' ? 'chase' : 'patrol',
         stunTimer: 0,
+        windupTimer: 0,
         attackTimer: 0,
+        attackHitEvaluated: false,
         postAttackCd: 0,
         targetPlayerId: null,
         investigateX: safePos.x,
@@ -1332,6 +1348,8 @@ export class EntityManager {
         ent.burnAccum += dt * focusMult;
         if (ent.burnAccum >= prof.flashlightBurnSec) {
           ent.state = 'stunned';
+          ent.windupTimer = 0;
+          ent.attackTimer = 0;
           ent.stunTimer = ent.isBoss ? 2.4 : 2.6;
           ent.burnAccum = 0;
           audioCues.push({ entityId: ent.id, kind: ent.kind, cue: 'stun', x: ent.x, y: entY, z: ent.z, distance: closestDist, occluded: listenerOccluded });
@@ -1350,12 +1368,135 @@ export class EntityManager {
         ent.burnAccum = Math.max(0, ent.burnAccum - dt * 0.5);
       }
 
+      // 2. Weeping-Angel Freeze (Showroom Mannequin: frozen if ANY player observes it, cancelling windup cleanly!)
+      if (prof.gazeFreeze && !ent.isBoss) {
+        ent.frozenByGaze = anyObservingGaze;
+        if (anyObservingGaze) {
+          ent.windupTimer = 0;
+          ent.attackTimer = 0;
+          if (ent.state === 'windup' || ent.state === 'attack') ent.state = 'stalk';
+          ent.rig.root.position.set(ent.x, entY, ent.z);
+          ent.rig.root.rotation.y = ent.yaw;
+          stepEntityRigAnimation(ent.rig, ent.animPhase, ent.state, ent.elapsed, 0, 0, true);
+          continue;
+        }
+      } else {
+        ent.frozenByGaze = false;
+      }
+
+      if (ent.state === 'windup') {
+        ent.windupTimer -= dt;
+        const victim = clampedPlayers.find((p) => p.id === ent.targetPlayerId && !p.isHiding) ?? closestPlayer;
+        const aimYaw = Math.atan2(victim.x - ent.x, victim.z - ent.z);
+        const turnStep = normalizeAngle(aimYaw - ent.yaw);
+        const maxTurn = Math.min(Math.abs(turnStep), prof.turnRate * 1.85 * dt) * Math.sign(turnStep);
+        ent.yaw = normalizeAngle(ent.yaw + maxTurn);
+        ent.lookTargetYaw = normalizeAngle(aimYaw - ent.yaw);
+        ent.currentSpeed = 0;
+        ent.progressAnchorX = ent.x;
+        ent.progressAnchorZ = ent.z;
+        ent.progressTimer = 0;
+        ent.rig.root.position.set(ent.x, entY, ent.z);
+        ent.rig.root.rotation.y = ent.yaw;
+        stepEntityRigAnimation(ent.rig, ent.animPhase, 'windup', ent.elapsed, 0, 0, false, ent.lookTargetYaw);
+
+        if (ent.windupTimer <= 0) {
+          ent.state = 'attack';
+          ent.attackTimer = prof.combat.attackAnimDuration;
+          ent.attackHitEvaluated = false;
+          // Slight physical attack lunge forward bounded outside camera near plane
+          const lungeStep = 0.36;
+          const distToVictim = Math.hypot(victim.x - ent.x, victim.z - ent.z);
+          const safeMin = Math.max(0.88, prof.colliderRadius + 0.44);
+          if (distToVictim > safeMin + 0.08) {
+            const actualStep = Math.min(lungeStep, distToVictim - safeMin);
+            const lx = ent.x + Math.sin(ent.yaw) * actualStep;
+            const lz = ent.z + Math.cos(ent.yaw) * actualStep;
+            const ly = this.levelData.sampleFloorHeight(lx, lz);
+            if (Math.abs(ly - entY) <= 0.95 && !this.entityCollides(lx, lz, ly, prof.colliderRadius, prof.colliderHeight)) {
+              ent.x = lx;
+              ent.z = lz;
+              ent.y = ly;
+            }
+          }
+        }
+        continue;
+      }
+
       if (ent.state === 'attack') {
+        if (!ent.attackHitEvaluated) {
+          ent.attackHitEvaluated = true;
+          let struckAny = false;
+          if (difficulty !== 'explorer') {
+            const fx = Math.sin(ent.yaw);
+            const fz = Math.cos(ent.yaw);
+            for (const p of clampedPlayers) {
+              if (p.isHiding || this.hitCooldowns.has(p.id)) continue;
+              const pY = p.y ?? this.levelData.sampleFloorHeight(p.x, p.z);
+              const dx = p.x - ent.x;
+              const dz = p.z - ent.z;
+              const d = Math.hypot(dx, dz);
+              const dot = d > 0.05 ? (dx / d) * fx + (dz / d) * fz : 1;
+              if (
+                d <= prof.combat.strikeReach &&
+                Math.abs(pY - entY) <= 1.85 &&
+                dot >= prof.combat.strikeArcCos &&
+                this.hasLineOfSight(ent.x, ent.z, p.x, p.z)
+              ) {
+                this.hitCooldowns.set(p.id, prof.combat.playerIFrameSec);
+                hitPlayerIds.push(p.id);
+                const damageEventId = `dmg-${this.nextDamageSeq++}-${ent.id}-${p.id}`;
+                damageEvents.push({
+                  damageEventId,
+                  targetId: p.id,
+                  entityId: ent.id,
+                  entityKind: ent.kind,
+                  damageAmount: prof.combat.damage,
+                  lethalStrike: prof.combat.lethalStrike,
+                  threatTier: prof.combat.threatTier,
+                  slowFactor: prof.combat.slowFactor,
+                  slowDuration: prof.combat.slowDuration,
+                  staminaDrain: prof.combat.staminaDrain,
+                  sanityLoss: prof.combat.sanityLoss,
+                  batteryDrain: prof.combat.batteryDrain,
+                  knockbackForce: prof.combat.knockbackForce,
+                  attackerX: ent.x,
+                  attackerZ: ent.z,
+                });
+                struckAny = true;
+                ent.targetPlayerId = p.id;
+                // Maintain clean standoff outside player camera near plane
+                const safeMin = Math.max(0.88, prof.colliderRadius + 0.44);
+                if (d < safeMin) {
+                  const bx = d > 0.01 ? -dx / d : -fx;
+                  const bz = d > 0.01 ? -dz / d : -fz;
+                  const pushX = p.x + bx * safeMin;
+                  const pushZ = p.z + bz * safeMin;
+                  const pushY = this.levelData.sampleFloorHeight(pushX, pushZ);
+                  if (!this.entityCollides(pushX, pushZ, pushY, prof.colliderRadius, prof.colliderHeight)) {
+                    ent.x = pushX;
+                    ent.z = pushZ;
+                    ent.y = pushY;
+                  }
+                }
+                break;
+              }
+            }
+          }
+          if (struckAny) {
+            ent.postAttackCd = prof.combat.attackCooldown;
+            audioCues.push({ entityId: ent.id, kind: ent.kind, cue: 'attack_swing', x: ent.x, y: entY, z: ent.z, distance: closestDist, occluded: listenerOccluded });
+          } else {
+            ent.postAttackCd = Math.max(1.05, prof.combat.attackCooldown * 0.55);
+            audioCues.push({ entityId: ent.id, kind: ent.kind, cue: 'attack_whiff', x: ent.x, y: entY, z: ent.z, distance: closestDist, occluded: listenerOccluded });
+          }
+        }
+
         ent.attackTimer -= dt;
         const victim = clampedPlayers.find((p) => p.id === ent.targetPlayerId) ?? closestPlayer;
         const aimYaw = Math.atan2(victim.x - ent.x, victim.z - ent.z);
         const turnStep = normalizeAngle(aimYaw - ent.yaw);
-        const maxTurn = Math.min(Math.abs(turnStep), prof.turnRate * 1.6 * dt) * Math.sign(turnStep);
+        const maxTurn = Math.min(Math.abs(turnStep), prof.turnRate * 1.2 * dt) * Math.sign(turnStep);
         ent.yaw = normalizeAngle(ent.yaw + maxTurn);
         ent.lookTargetYaw = normalizeAngle(aimYaw - ent.yaw);
         ent.currentSpeed = 0;
@@ -1386,19 +1527,6 @@ export class EntityManager {
           ent.currentSpeed = 0;
         }
         continue;
-      }
-
-      // 2. Weeping-Angel Freeze (Showroom Mannequin: frozen if ANY player observes it!)
-      if (prof.gazeFreeze && !ent.isBoss) {
-        ent.frozenByGaze = anyObservingGaze;
-        if (anyObservingGaze) {
-          ent.rig.root.position.set(ent.x, entY, ent.z);
-          ent.rig.root.rotation.y = ent.yaw;
-          stepEntityRigAnimation(ent.rig, ent.animPhase, ent.state, ent.elapsed, 0, 0, true);
-          continue;
-        }
-      } else {
-        ent.frozenByGaze = false;
       }
 
       // 3. Path-Driven Cover/Doorway Stealth Stalking (physically routes via corridors when unobserved or player looks down — ZERO unfair warps!)
@@ -1895,53 +2023,41 @@ export class EntityManager {
         ent.lookTargetYaw,
       );
 
-      // 9. Fair Attack / Synchronized Grab Evaluation (emits unique damageEventId per valid wound)
-      if (ent.postAttackCd <= 0) {
+      // 9. Telegraphed Attack Initiation (physical contact alone never deals instant death)
+      const canInitiateAttack =
+        ent.postAttackCd <= 0 &&
+        difficulty !== 'explorer' &&
+        (ent.state === 'chase' ||
+          ent.state === 'stalk' ||
+          (prof.combat.proximityTriggered && (ent.state === 'patrol' || ent.state === 'investigate' || ent.state === 'search')));
+      if (canInitiateAttack) {
         for (const p of clampedPlayers) {
-          if (p.isHiding) continue;
+          if (p.isHiding || this.hitCooldowns.has(p.id)) continue;
           const pY = p.y ?? this.levelData.sampleFloorHeight(p.x, p.z);
           if (
-            Math.hypot(p.x - ent.x, p.z - ent.z) < hitboxes.reachRadius &&
-            Math.abs(pY - newY) < 1.85 &&
+            Math.hypot(p.x - ent.x, p.z - ent.z) <= prof.combat.triggerRange &&
+            Math.abs(pY - newY) <= 1.85 &&
             this.hasLineOfSight(ent.x, ent.z, p.x, p.z)
           ) {
-            if (!this.hitCooldowns.has(p.id) && difficulty !== 'explorer') {
-              this.hitCooldowns.set(p.id, 1.75);
-              hitPlayerIds.push(p.id);
-              const damageEventId = `dmg-${this.nextDamageSeq++}-${ent.id}-${p.id}`;
-              damageEvents.push({
-                damageEventId,
-                targetId: p.id,
-                entityId: ent.id,
-                entityKind: ent.kind,
-              });
-              ent.targetPlayerId = p.id;
-              ent.yaw = Math.atan2(p.x - ent.x, p.z - ent.z);
-              // Keep safe standoff distance outside player's camera near plane during grab
-              const dxP = ent.x - p.x;
-              const dzP = ent.z - p.z;
-              const dP = Math.hypot(dxP, dzP);
-              const safeMin = Math.max(0.88, prof.colliderRadius + 0.44);
-              if (dP < safeMin) {
-                const bx = dP > 0.01 ? dxP / dP : -Math.sin(ent.yaw);
-                const bz = dP > 0.01 ? dzP / dP : -Math.cos(ent.yaw);
-                const pushX = p.x + bx * safeMin;
-                const pushZ = p.z + bz * safeMin;
-                const pushY = this.levelData.sampleFloorHeight(pushX, pushZ);
-                if (!this.entityCollides(pushX, pushZ, pushY, prof.colliderRadius, prof.colliderHeight)) {
-                  ent.x = pushX;
-                  ent.z = pushZ;
-                  ent.y = pushY;
-                }
-              }
-              ent.state = 'attack';
-              ent.attackTimer = 0.58;
-              ent.postAttackCd = 1.45;
-              ent.rig.root.position.set(ent.x, ent.y, ent.z);
-              ent.rig.root.rotation.y = ent.yaw;
-              stepEntityRigAnimation(ent.rig, ent.animPhase, 'attack', ent.elapsed, 0.25, 0, false, 0);
-              break;
-            }
+            ent.state = 'windup';
+            ent.windupTimer = prof.combat.windupDuration;
+            ent.attackHitEvaluated = false;
+            ent.targetPlayerId = p.id;
+            ent.yaw = Math.atan2(p.x - ent.x, p.z - ent.z);
+            ent.rig.root.position.set(ent.x, ent.y, ent.z);
+            ent.rig.root.rotation.y = ent.yaw;
+            stepEntityRigAnimation(ent.rig, ent.animPhase, 'windup', ent.elapsed, 0, 0, false, 0);
+            audioCues.push({
+              entityId: ent.id,
+              kind: ent.kind,
+              cue: 'telegraph',
+              x: ent.x,
+              y: ent.y,
+              z: ent.z,
+              distance: closestDist,
+              occluded: listenerOccluded,
+            });
+            break;
           }
         }
       }

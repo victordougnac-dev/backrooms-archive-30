@@ -6,8 +6,10 @@ import type {
   DoorMaterial,
   EntityAudioCue,
   EntityKind,
+  JumpscareStyleId,
   ObjectInteractionAudio,
   SurfaceMaterial,
+  ThreatTier,
 } from '../types.ts';
 import { getLevelAcousticProfile, type LevelAcousticProfile, type ReverbPreset } from './LevelAcoustics.ts';
 
@@ -1768,6 +1770,47 @@ export class SoundEngine {
       osc2.start(now);
       osc.stop(now + 0.42);
       osc2.stop(now + 0.42);
+      return;
+    }
+
+    if (cue.cue === 'telegraph') {
+      const osc = this.ctx.createOscillator();
+      const osc2 = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = spec.alertType;
+      osc2.type = 'triangle';
+      const baseW = Math.max(70, spec.warningFreq);
+      osc.frequency.setValueAtTime(baseW * 0.72, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.min(2600, baseW * 1.48), now + 0.26);
+      osc2.frequency.setValueAtTime(baseW * 0.36, now);
+      osc2.frequency.exponentialRampToValueAtTime(baseW * 0.76, now + 0.26);
+      gain.gain.setValueAtTime(0.002, now);
+      gain.gain.linearRampToValueAtTime(0.115 * gainScale, now + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.31);
+      osc.connect(gain);
+      osc2.connect(gain);
+      gain.connect(dest);
+      osc.start(now);
+      osc2.start(now);
+      osc.stop(now + 0.33);
+      osc2.stop(now + 0.33);
+      return;
+    }
+
+    if (cue.cue === 'attack_swing' || cue.cue === 'attack_whiff') {
+      const isHit = cue.cue === 'attack_swing';
+      this.playNoiseBurstTo(dest, isHit ? 0.16 : 0.20, isHit ? 1400 : 780, (isHit ? 0.16 : 0.11) * gainScale, now);
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = isHit ? 'sawtooth' : 'sine';
+      osc.frequency.setValueAtTime(isHit ? 210 : 280, now);
+      osc.frequency.exponentialRampToValueAtTime(isHit ? 54 : 110, now + 0.18);
+      g.gain.setValueAtTime((isHit ? 0.14 : 0.07) * gainScale, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.20);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.22);
     }
   }
 
@@ -2050,55 +2093,108 @@ export class SoundEngine {
     osc.stop(now + 0.52);
   }
 
-  playDamageHit(): void {
+  playDamageHit(threatTier: ThreatTier = 'medium'): void {
     this.ensureContext();
     if (!this.ctx || !this.sfxBus) return;
     const now = this.ctx.currentTime;
-    this.playNoiseBurstTo(this.sfxBus, 0.28, 1200, 0.32);
+    const weight = threatTier === 'high' ? 1.25 : threatTier === 'low' ? 0.72 : 1.0;
+    this.playNoiseBurstTo(this.sfxBus, 0.22 * weight, threatTier === 'low' ? 1520 : 1080, Math.min(0.32, 0.24 * weight));
 
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(150, now);
-    osc.frequency.exponentialRampToValueAtTime(38, now + 0.35);
-    gain.gain.setValueAtTime(0.28, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    osc.type = threatTier === 'low' ? 'triangle' : 'sawtooth';
+    osc.frequency.setValueAtTime(threatTier === 'low' ? 195 : 145, now);
+    osc.frequency.exponentialRampToValueAtTime(threatTier === 'low' ? 68 : 34, now + 0.30);
+    gain.gain.setValueAtTime(Math.min(0.30, 0.22 * weight), now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
     osc.connect(gain);
     gain.connect(this.sfxBus);
     osc.start(now);
-    osc.stop(now + 0.4);
+    osc.stop(now + 0.36);
   }
 
-  /** High-impact, soft-limited horror sting + entity-tuned vocal shriek synced with 3D Face Jumpscare. */
+  /** High-impact, soft-limited horror sting + entity-unique synthesis synced with 3D Death Jumpscare. */
   playWoundJumpscareAudio(entityKind?: EntityKind): void {
+    this.playDeathJumpscareAudio(entityKind ?? 'filament_strider');
+  }
+
+  playDeathJumpscareAudio(entityKind: EntityKind = 'filament_strider'): void {
     this.ensureContext();
     if (!this.ctx || !this.sfxBus) return;
     const now = this.ctx.currentTime;
-    const baseHz = entityKind ? getEntityProfile(entityKind).audio.alertFreqStart : 210;
+    const profile = getEntityProfile(entityKind);
+    const style = profile.combat.jumpscareStyle;
+    const spec = profile.audio;
 
-    // Dedicated soft-clipper & peak limiter stage preventing digital distortion
+    // Dedicated peak limiter preventing clipping while preserving extreme transient punch
     const limiter = this.ctx.createDynamicsCompressor();
-    limiter.threshold.setValueAtTime(-12, now);
-    limiter.knee.setValueAtTime(10, now);
-    limiter.ratio.setValueAtTime(12, now);
-    limiter.attack.setValueAtTime(0.002, now);
-    limiter.release.setValueAtTime(0.18, now);
+    limiter.threshold.setValueAtTime(-11, now);
+    limiter.knee.setValueAtTime(8, now);
+    limiter.ratio.setValueAtTime(14, now);
+    limiter.attack.setValueAtTime(0.0015, now);
+    limiter.release.setValueAtTime(0.22, now);
     limiter.connect(this.sfxBus);
 
-    // 1. Sub-bass chest impact slam (98 Hz -> 32 Hz)
+    // Distinct acoustic profiles keyed across all 23 JumpscareStyleIds
+    const soundRecipes: Partial<
+      Record<
+        JumpscareStyleId,
+        {
+          subStart: number;
+          subEnd: number;
+          ratio: number;
+          lfoHz: number;
+          lfoDepth: number;
+          filterStart: number;
+          filterEnd: number;
+          burstFreq: number;
+          accentFreq: number;
+          accentType: OscillatorType;
+        }
+      >
+    > = {
+      cable_snap_jaw: { subStart: 96, subEnd: 29, ratio: 1.09, lfoHz: 42, lfoDepth: 52, filterStart: 1900, filterEnd: 620, burstFreq: 2150, accentFreq: 60, accentType: 'sawtooth' },
+      quadruped_pounce: { subStart: 112, subEnd: 34, ratio: 1.14, lfoHz: 29, lfoDepth: 48, filterStart: 1320, filterEnd: 420, burstFreq: 1180, accentFreq: 145, accentType: 'sawtooth' },
+      jackal_maul: { subStart: 118, subEnd: 36, ratio: 1.19, lfoHz: 46, lfoDepth: 62, filterStart: 1680, filterEnd: 510, burstFreq: 1620, accentFreq: 310, accentType: 'square' },
+      weeping_neck_snap: { subStart: 142, subEnd: 42, ratio: 1.414, lfoHz: 18, lfoDepth: 16, filterStart: 2450, filterEnd: 880, burstFreq: 3200, accentFreq: 980, accentType: 'triangle' },
+      gill_suffocate: { subStart: 88, subEnd: 28, ratio: 1.05, lfoHz: 21, lfoDepth: 74, filterStart: 960, filterEnd: 340, burstFreq: 760, accentFreq: 190, accentType: 'sawtooth' },
+      voltage_arc_grasp: { subStart: 105, subEnd: 32, ratio: 1.33, lfoHz: 58, lfoDepth: 90, filterStart: 2650, filterEnd: 740, burstFreq: 2800, accentFreq: 120, accentType: 'square' },
+      cryo_surge_flicker: { subStart: 108, subEnd: 26, ratio: 1.498, lfoHz: 62, lfoDepth: 98, filterStart: 3100, filterEnd: 940, burstFreq: 3400, accentFreq: 880, accentType: 'square' },
+      foundry_crush: { subStart: 68, subEnd: 22, ratio: 1.06, lfoHz: 16, lfoDepth: 28, filterStart: 840, filterEnd: 260, burstFreq: 690, accentFreq: 72, accentType: 'sawtooth' },
+      clinical_grab: { subStart: 94, subEnd: 34, ratio: 1.26, lfoHz: 31, lfoDepth: 24, filterStart: 2150, filterEnd: 920, burstFreq: 2450, accentFreq: 1420, accentType: 'sine' },
+      mannequin_clip_grab: { subStart: 128, subEnd: 40, ratio: 1.414, lfoHz: 14, lfoDepth: 12, filterStart: 2100, filterEnd: 780, burstFreq: 2650, accentFreq: 660, accentType: 'square' },
+      antler_impale: { subStart: 82, subEnd: 26, ratio: 1.12, lfoHz: 24, lfoDepth: 42, filterStart: 1240, filterEnd: 390, burstFreq: 1050, accentFreq: 132, accentType: 'sawtooth' },
+      jester_jack_pop: { subStart: 110, subEnd: 38, ratio: 1.414, lfoHz: 48, lfoDepth: 68, filterStart: 2350, filterEnd: 710, burstFreq: 2200, accentFreq: 587, accentType: 'square' },
+      sand_shroud_peer: { subStart: 90, subEnd: 30, ratio: 1.18, lfoHz: 26, lfoDepth: 34, filterStart: 1580, filterEnd: 490, burstFreq: 1480, accentFreq: 380, accentType: 'triangle' },
+      carnival_hook_drag: { subStart: 102, subEnd: 32, ratio: 1.334, lfoHz: 39, lfoDepth: 54, filterStart: 2050, filterEnd: 640, burstFreq: 1850, accentFreq: 523, accentType: 'sawtooth' },
+      colossus_impact_slam: { subStart: 58, subEnd: 19, ratio: 1.04, lfoHz: 14, lfoDepth: 30, filterStart: 720, filterEnd: 210, burstFreq: 520, accentFreq: 48, accentType: 'sawtooth' },
+      diving_bell_slam: { subStart: 74, subEnd: 24, ratio: 1.11, lfoHz: 19, lfoDepth: 44, filterStart: 980, filterEnd: 310, burstFreq: 860, accentFreq: 260, accentType: 'square' },
+      prism_shriek: { subStart: 115, subEnd: 36, ratio: 1.58, lfoHz: 52, lfoDepth: 72, filterStart: 3250, filterEnd: 1150, burstFreq: 3600, accentFreq: 1175, accentType: 'triangle' },
+      void_pendulum_loom: { subStart: 78, subEnd: 25, ratio: 1.414, lfoHz: 22, lfoDepth: 36, filterStart: 1420, filterEnd: 380, burstFreq: 1320, accentFreq: 73, accentType: 'sawtooth' },
+      obsidian_idol_stare: { subStart: 72, subEnd: 23, ratio: 1.25, lfoHz: 17, lfoDepth: 28, filterStart: 1160, filterEnd: 340, burstFreq: 980, accentFreq: 165, accentType: 'triangle' },
+      lab_breach_bite: { subStart: 106, subEnd: 33, ratio: 1.22, lfoHz: 54, lfoDepth: 84, filterStart: 2480, filterEnd: 740, burstFreq: 2300, accentFreq: 940, accentType: 'sawtooth' },
+      cathedral_descent: { subStart: 64, subEnd: 21, ratio: 1.414, lfoHz: 25, lfoDepth: 38, filterStart: 1520, filterEnd: 410, burstFreq: 1420, accentFreq: 110, accentType: 'sawtooth' },
+      architect_sovereign_claim: { subStart: 60, subEnd: 20, ratio: 1.498, lfoHz: 32, lfoDepth: 46, filterStart: 2180, filterEnd: 560, burstFreq: 1920, accentFreq: 146, accentType: 'sawtooth' },
+      marble_shard_spiral: { subStart: 98, subEnd: 32, ratio: 1.50, lfoHz: 44, lfoDepth: 58, filterStart: 2850, filterEnd: 890, burstFreq: 3100, accentFreq: 659, accentType: 'triangle' },
+    };
+
+    const rec = soundRecipes[style] ?? soundRecipes.cable_snap_jaw!;
+    const totalDur = Math.max(0.95, profile.combat.jumpscareDuration * 0.96);
+
+    // 1. Sub-bass chest impact slam tailored per entity weight
     const subOsc = this.ctx.createOscillator();
     const subGain = this.ctx.createGain();
     subOsc.type = 'triangle';
-    subOsc.frequency.setValueAtTime(98, now);
-    subOsc.frequency.exponentialRampToValueAtTime(32, now + 0.34);
-    subGain.gain.setValueAtTime(0.42, now);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    subOsc.frequency.setValueAtTime(rec.subStart, now);
+    subOsc.frequency.exponentialRampToValueAtTime(rec.subEnd, now + 0.42);
+    subGain.gain.setValueAtTime(0.46, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + Math.min(0.65, totalDur * 0.6));
     subOsc.connect(subGain);
     subGain.connect(limiter);
     subOsc.start(now);
-    subOsc.stop(now + 0.44);
+    subOsc.stop(now + 0.68);
 
-    // 2. Dissonant screeching formant burst tailored subtly by entity vocal register
+    // 2. Species vocal shriek (detuned formant dual-oscillator + species FM/LFO texture)
     const shriekA = this.ctx.createOscillator();
     const shriekB = this.ctx.createOscillator();
     const shFilter = this.ctx.createBiquadFilter();
@@ -2106,31 +2202,33 @@ export class SoundEngine {
     const lfo = this.ctx.createOscillator();
     const lfoGain = this.ctx.createGain();
 
-    const startHz = Math.max(220, Math.min(540, baseHz * 2.1));
-    shriekA.type = 'sawtooth';
-    shriekB.type = 'sawtooth';
+    const startHz = Math.max(115, Math.min(680, spec.alertFreqStart * 1.65));
+    shriekA.type = spec.alertType;
+    shriekB.type = spec.alertType2;
     shriekA.frequency.setValueAtTime(startHz, now);
-    shriekA.frequency.exponentialRampToValueAtTime(startHz * 1.48, now + 0.10);
-    shriekA.frequency.exponentialRampToValueAtTime(startHz * 0.62, now + 0.64);
-    shriekB.frequency.setValueAtTime(startHz * 1.07, now);
-    shriekB.frequency.exponentialRampToValueAtTime(startHz * 1.61, now + 0.12);
-    shriekB.frequency.exponentialRampToValueAtTime(startHz * 0.56, now + 0.64);
+    shriekA.frequency.exponentialRampToValueAtTime(startHz * 1.44, now + 0.11);
+    shriekA.frequency.exponentialRampToValueAtTime(Math.max(48, startHz * 0.54), now + totalDur);
+
+    shriekB.frequency.setValueAtTime(startHz * rec.ratio, now);
+    shriekB.frequency.exponentialRampToValueAtTime(startHz * rec.ratio * 1.38, now + 0.13);
+    shriekB.frequency.exponentialRampToValueAtTime(Math.max(42, startHz * 0.48), now + totalDur);
 
     lfo.type = 'sine';
-    lfo.frequency.setValueAtTime(34, now);
-    lfoGain.gain.setValueAtTime(38, now);
+    lfo.frequency.setValueAtTime(rec.lfoHz, now);
+    lfoGain.gain.setValueAtTime(rec.lfoDepth, now);
     lfo.connect(lfoGain);
     lfoGain.connect(shriekA.frequency);
     lfoGain.connect(shriekB.frequency);
 
     shFilter.type = 'bandpass';
-    shFilter.frequency.setValueAtTime(1450, now);
-    shFilter.frequency.exponentialRampToValueAtTime(680, now + 0.65);
-    shFilter.Q.setValueAtTime(2.6, now);
+    shFilter.frequency.setValueAtTime(rec.filterStart, now);
+    shFilter.frequency.exponentialRampToValueAtTime(rec.filterEnd, now + totalDur);
+    shFilter.Q.setValueAtTime(2.5, now);
 
     shGain.gain.setValueAtTime(0.001, now);
-    shGain.gain.linearRampToValueAtTime(0.26, now + 0.022);
-    shGain.gain.exponentialRampToValueAtTime(0.001, now + 0.68);
+    shGain.gain.linearRampToValueAtTime(0.28, now + 0.02);
+    shGain.gain.setValueAtTime(0.24, now + totalDur * 0.42);
+    shGain.gain.exponentialRampToValueAtTime(0.001, now + totalDur);
 
     shriekA.connect(shFilter);
     shriekB.connect(shFilter);
@@ -2140,12 +2238,26 @@ export class SoundEngine {
     shriekA.start(now);
     shriekB.start(now);
     lfo.start(now);
-    shriekA.stop(now + 0.70);
-    shriekB.stop(now + 0.70);
-    lfo.stop(now + 0.70);
+    shriekA.stop(now + totalDur + 0.04);
+    shriekB.stop(now + totalDur + 0.04);
+    lfo.stop(now + totalDur + 0.04);
 
-    // 3. Sudden close breathy air-slam transient
-    this.playNoiseBurstTo(limiter, 0.36, 1750, 0.34, now);
+    // 3. Distinctive species harmonic / discordant accent sting (bell, organ, voltage, bone crack)
+    const accOsc = this.ctx.createOscillator();
+    const accGain = this.ctx.createGain();
+    accOsc.type = rec.accentType;
+    accOsc.frequency.setValueAtTime(rec.accentFreq, now);
+    accOsc.frequency.exponentialRampToValueAtTime(Math.max(30, rec.accentFreq * 0.65), now + totalDur * 0.85);
+    accGain.gain.setValueAtTime(0.14, now + 0.01);
+    accGain.gain.exponentialRampToValueAtTime(0.001, now + totalDur * 0.9);
+    accOsc.connect(accGain);
+    accGain.connect(limiter);
+    accOsc.start(now);
+    accOsc.stop(now + totalDur);
+
+    // 4. Close-range visceral air-slam & follow-up snap transient
+    this.playNoiseBurstTo(limiter, 0.34, rec.burstFreq, 0.34, now);
+    this.playNoiseBurstTo(limiter, 0.22, Math.max(420, rec.burstFreq * 0.65), 0.18, now + 0.14);
   }
 
   playNoclipExit(): void {

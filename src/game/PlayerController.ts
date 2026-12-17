@@ -23,6 +23,10 @@ export class PlayerController {
   isSprinting = false;
   isHiding = false;
   adrenalineTimer = 0;
+  private slowTimer = 0;
+  private slowFactor = 1.0;
+  private hurtImpulseX = 0;
+  private hurtImpulseZ = 0;
 
   private keys = new Set<string>();
   private getBinds: () => KeyBindings = () => DEFAULT_KEYBINDS;
@@ -46,6 +50,52 @@ export class PlayerController {
   lastForwardInput = 0;
   lastStrafeInput = 0;
   currentBobPhase = 0;
+
+  applyEntityImpact(impact: {
+    slowFactor?: number;
+    slowDuration?: number;
+    staminaDrain?: number;
+    sanityLoss?: number;
+    batteryDrain?: number;
+    knockbackForce?: number;
+    fromX?: number;
+    fromZ?: number;
+  }): void {
+    if (impact.slowDuration && impact.slowDuration > 0 && (impact.slowFactor ?? 1) < 1) {
+      if (this.slowTimer <= 0 || (impact.slowFactor ?? 1) < this.slowFactor) {
+        this.slowFactor = Math.max(0.42, Math.min(1, impact.slowFactor ?? 0.72));
+      }
+      this.slowTimer = Math.max(this.slowTimer, impact.slowDuration);
+    }
+    if (impact.staminaDrain && impact.staminaDrain > 0) {
+      this.stamina = Math.max(0, this.stamina - impact.staminaDrain);
+      if (this.stamina <= 0.5) {
+        this.stamina = 0;
+        this.isExhausted = true;
+        this.sprintCooldown = 1.25;
+      }
+    }
+    if (impact.sanityLoss && impact.sanityLoss > 0) {
+      this.sanity = Math.max(0, this.sanity - impact.sanityLoss);
+    }
+    if (impact.batteryDrain && impact.batteryDrain > 0) {
+      this.battery = Math.max(0, this.battery - impact.batteryDrain);
+    }
+    if (impact.knockbackForce && impact.knockbackForce > 0) {
+      let kx = typeof impact.fromX === 'number' ? this.x - impact.fromX : Math.sin(this.yaw);
+      let kz = typeof impact.fromZ === 'number' ? this.z - impact.fromZ : Math.cos(this.yaw);
+      const len = Math.hypot(kx, kz);
+      if (len > 0.01) {
+        kx /= len;
+        kz /= len;
+      } else {
+        kx = Math.sin(this.yaw);
+        kz = Math.cos(this.yaw);
+      }
+      this.hurtImpulseX = kx * impact.knockbackForce;
+      this.hurtImpulseZ = kz * impact.knockbackForce;
+    }
+  }
 
   attach(canvas: HTMLCanvasElement, getSettings: () => GameSettings, isPlaying: () => boolean, onPause: () => void, onActionKey: (code: string) => void): () => void {
     this.getBinds = () => getSettings().keybinds ?? DEFAULT_KEYBINDS;
@@ -280,6 +330,10 @@ export class PlayerController {
     this.isSprinting = false;
     this.isHiding = false;
     this.adrenalineTimer = 0;
+    this.slowTimer = 0;
+    this.slowFactor = 1.0;
+    this.hurtImpulseX = 0;
+    this.hurtImpulseZ = 0;
     this.maxHealth = maxHealth;
     if (!keepStats) {
       this.health = maxHealth;
@@ -307,6 +361,8 @@ export class PlayerController {
   ): { moved: boolean; wetFloor: boolean; steppedWaterSlow: boolean; becameExhausted: boolean } {
     const binds = customBinds ?? this.getBinds();
     this.adrenalineTimer = Math.max(0, this.adrenalineTimer - dt);
+    this.slowTimer = Math.max(0, this.slowTimer - dt);
+    if (this.slowTimer <= 0) this.slowFactor = 1.0;
 
     const crouchPressed =
       this.touchCrouch ||
@@ -386,6 +442,7 @@ export class PlayerController {
     let moveSpeed = this.isCrouching ? 1.55 : this.isSprinting ? 4.35 : 2.55;
     if (this.isExhausted) moveSpeed *= 0.86;
     if (this.adrenalineTimer > 0) moveSpeed *= 1.08;
+    if (this.slowTimer > 0) moveSpeed *= this.slowFactor;
     moveSpeed *= waterSlow;
 
     const sinY = Math.sin(this.yaw);
@@ -413,6 +470,16 @@ export class PlayerController {
       this.bobPhase += dt * (this.isSprinting ? 8.6 : this.isCrouching ? 4.5 : 5.8);
     } else {
       this.bobPhase += dt * (this.isExhausted ? 2.0 : 0.75);
+    }
+    const impMag = Math.hypot(this.hurtImpulseX, this.hurtImpulseZ);
+    if (impMag > 0.05) {
+      this.moveWithCollision(this.hurtImpulseX * dt, this.hurtImpulseZ * dt, levelData);
+      const decay = Math.exp(-dt * 8.5);
+      this.hurtImpulseX *= decay;
+      this.hurtImpulseZ *= decay;
+    } else {
+      this.hurtImpulseX = 0;
+      this.hurtImpulseZ = 0;
     }
     this.currentBobPhase = this.bobPhase;
 

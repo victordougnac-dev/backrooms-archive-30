@@ -8,6 +8,7 @@ import { SoundEngine } from '../audio/SoundEngine.ts';
 import { getLevelAcousticProfile } from '../audio/LevelAcoustics.ts';
 import { crazyGames } from '../crazygames.ts';
 import { EntityManager } from '../entities/EntityManager.ts';
+import { getEntityProfile } from '../entities/EntityProfiles.ts';
 import { getLevelDefinition } from '../levels/levelsData.ts';
 import type {
   CoopPlayerState,
@@ -126,7 +127,7 @@ export interface EngineCallbacks {
   onLoreCollected: (title: string, text: string, levelId: number) => void;
   onLevelComplete: (completedId: number, levelTime: number) => void;
   onVictoryTriggered?: (elapsedRunSec: number) => void;
-  onPlayerDeath: (levelId: number) => void;
+  onPlayerDeath: (levelId: number, killerKind?: EntityKind) => void;
   onPauseRequested: () => void;
   onNotification: (msg: string) => void;
   onSaveChanged: () => void;
@@ -202,8 +203,12 @@ export class GameEngine {
   private prevZ = 0;
   private localSpeed = 0;
   private localDowned = false;
+  private localDead = false;
+  private downedBleedoutTimer = 0;
+  private downedByKind: EntityKind = 'filament_strider';
   private pendingDeathTimer = 0;
   private pendingDeathLevelId = 0;
+  private pendingDeathKillerKind: EntityKind | undefined = undefined;
   private handledDamageEvents = new Set<string>();
   private manualInteractPulse = 0;
   private rafId = 0;
@@ -533,36 +538,96 @@ export class GameEngine {
           this.entities.applySnapshots(snaps, this.lastDt);
         }
       },
-      onPlayerDamaged: (targetId, health, downed, damageEventId, entityKind) => {
-        if (targetId !== this.coop.localId) return;
-        if (this.save.playMode === 'test') return;
+      onPlayerDamaged: (targetId, health, downed, damageEventId, entityKind, meta) => {
+        const kind = entityKind ?? 'filament_strider';
+        const prof = getEntityProfile(kind);
+        if (targetId !== this.coop.localId) {
+          const mate = this.coop.getAllPlayers().find((pl) => pl.id === targetId);
+          if (meta?.dead) {
+            this.callbacks.onNotification(`${mate?.name ?? 'Teammate'} was killed by ${prof.name}!`);
+          } else if (downed) {
+            this.callbacks.onNotification(`${mate?.name ?? 'Teammate'} is down — revive with [E]!`);
+          }
+          return;
+        }
+        if (this.save.playMode === 'test' || this.localDead) return;
         const prevHp = this.player.health;
         this.player.health = health;
-        const isFreshEvent = Boolean(damageEventId && !this.handledDamageEvents.has(damageEventId));
-        if (isFreshEvent && damageEventId) {
-          this.triggerWoundJumpscare(damageEventId, entityKind ?? 'filament_strider', downed || health <= 0);
-        } else if (!damageEventId && (health < prevHp || (downed && !this.localDowned))) {
-          this.triggerWoundJumpscare(`net-${Date.now()}-${health}`, entityKind ?? 'filament_strider', downed || health <= 0);
+        const evtId = damageEventId ?? `net-${Date.now()}-${health}`;
+        const isFreshEvent = Boolean(!damageEventId || !this.handledDamageEvents.has(evtId));
+
+        if (isFreshEvent && meta) {
+          this.player.applyEntityImpact({
+            slowFactor: meta.slowFactor,
+            slowDuration: meta.slowDuration,
+            staminaDrain: meta.staminaDrain,
+            sanityLoss: meta.sanityLoss,
+            batteryDrain: meta.batteryDrain,
+            knockbackForce: meta.knockbackForce,
+            fromX: meta.attackerX,
+            fromZ: meta.attackerZ,
+          });
         }
-        if (downed && !this.localDowned) {
+
+        const isDead = Boolean(meta?.dead) || (health <= 0 && !downed);
+        if (isDead) {
+          if (this.pendingDeathTimer <= 0) {
+            this.localDead = true;
+            this.localDowned = false;
+            this.downedBleedoutTimer = 0;
+            this.pendingDeathTimer = prof.combat.jumpscareDuration;
+            this.pendingDeathLevelId = this.built?.data.definition.id ?? this.save.currentLevel;
+            this.pendingDeathKillerKind = kind;
+            this.triggerDeathJumpscare(evtId, kind);
+          }
+        } else if (downed && !this.localDowned) {
+          this.handledDamageEvents.add(evtId);
           this.localDowned = true;
-          this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you!');
-        } else if (health <= 0 && !downed && this.pendingDeathTimer <= 0) {
-          this.localDowned = true;
-          this.pendingDeathTimer = 0.62;
-          this.pendingDeathLevelId = this.built?.data.definition.id ?? this.save.currentLevel;
-        } else if (health < prevHp && !downed) {
-          this.callbacks.onNotification('You are wounded.');
+          this.downedBleedoutTimer = 18.0;
+          this.downedByKind = kind;
+          this.damageFlash = 0.92;
+          this.glitchBurst = 0.72;
+          this.sound.playDamageHit(prof.combat.threatTier);
+          this.sound.playStaticGlitch(0.55);
+          this.callbacks.onNotification(`CRITICAL (${prof.name}) — Wait for a teammate to revive [E]!`);
+        } else if (health < prevHp && !downed && isFreshEvent) {
+          this.handledDamageEvents.add(evtId);
+          this.player.adrenalineTimer = 1.65;
+          this.damageFlash = 0.85;
+          this.glitchBurst = 0.58;
+          this.sound.playDamageHit(prof.combat.threatTier);
+          this.sound.playStaticGlitch(0.42);
+          this.callbacks.onNotification(`${prof.name} struck you! (${this.player.health}/${this.player.maxHealth} HP)`);
         }
       },
       onPlayerRevived: (targetId, byId) => {
         const healer = this.coop.getAllPlayers().find((p) => p.id === byId);
         if (targetId === this.coop.localId) {
           this.localDowned = false;
+          this.localDead = false;
+          this.downedBleedoutTimer = 0;
           this.player.health = Math.max(2, Math.floor(this.player.maxHealth * 0.6));
           this.sound.playObjectInteraction('revive_stabilize');
           this.callbacks.onNotification(`${healer?.name ?? 'Teammate'} stabilized you!`);
         }
+      },
+      onPlayerRespawned: (targetId, ax, ay, az, yaw, health) => {
+        if (targetId !== this.coop.localId || !this.built) return;
+        const slotIdx = this.coop.getLocalState()?.slotIndex ?? 0;
+        const safe = this.findSafeSpawnNearGroup(ax, ay, az, this.built.data, slotIdx);
+        this.localDead = false;
+        this.localDowned = false;
+        this.downedBleedoutTimer = 0;
+        this.pendingDeathTimer = 0;
+        this.pendingDeathKillerKind = undefined;
+        this.faceJumpscare.clear();
+        this.player.resetForLevel(safe.x, safe.z, yaw, this.player.maxHealth, false, safe.y);
+        this.player.health = health;
+        this.prevX = safe.x;
+        this.prevZ = safe.z;
+        this.setMode('playing');
+        this.callbacks.onCoopStateChanged?.();
+        this.callbacks.onNotification('Redeployed near your squad!');
       },
       onRadioPing: (ping) => {
         if (crazyGames.isChatDisabled()) return;
@@ -902,20 +967,22 @@ export class GameEngine {
     return this.built?.data.definition.id ?? this.save.currentLevel;
   }
 
-  private triggerWoundJumpscare(damageEventId: string, entityKind: EntityKind, severe = false): void {
+  requestCoopRespawn(): void {
+    this.coop.requestRespawnNearSquad();
+  }
+
+  private triggerDeathJumpscare(damageEventId: string, entityKind: EntityKind): void {
     if (this.handledDamageEvents.has(damageEventId)) return;
     this.handledDamageEvents.add(damageEventId);
     if (this.handledDamageEvents.size > 160) {
       const oldest = this.handledDamageEvents.values().next().value;
       if (oldest) this.handledDamageEvents.delete(oldest);
     }
-    this.player.adrenalineTimer = 1.65;
-    this.damageFlash = severe ? 1.0 : 0.92;
-    this.glitchBurst = 1.0;
+    this.damageFlash = 0.72;
+    this.glitchBurst = 0.20;
+    this.viewModel.root.visible = false;
     this.faceJumpscare.trigger(damageEventId, entityKind);
-    this.sound.playDamageHit();
-    this.sound.playWoundJumpscareAudio(entityKind);
-    this.sound.playStaticGlitch(0.95);
+    this.sound.playDeathJumpscareAudio(entityKind);
   }
 
   setMode(mode: GameModeState): void {
@@ -1017,6 +1084,10 @@ export class GameEngine {
     this.scene8LandingActive = false;
     this.pendingPostCutsceneLevel = null;
     this.localDowned = false;
+    this.localDead = false;
+    this.downedBleedoutTimer = 0;
+    this.pendingDeathTimer = 0;
+    this.pendingDeathKillerKind = undefined;
     this.stuckHintShown = false;
     this.totalMovedOnLevel = 0;
     this.autoSaveAccum = 0;
@@ -1975,7 +2046,7 @@ export class GameEngine {
       return;
     }
 
-    if (this.mode === 'paused' && this.coop.isActive()) {
+    if ((this.mode === 'paused' || this.mode === 'dead') && this.coop.isActive()) {
       const lookDir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation);
       this.coop.pushLocalTransform({
         x: this.player.x,
@@ -1986,15 +2057,15 @@ export class GameEngine {
         lookDirX: lookDir.x,
         lookDirY: lookDir.y,
         lookDirZ: lookDir.z,
-        anim: this.localDowned ? 'downed' : this.player.isCrouching ? 'crouch' : 'idle',
+        anim: this.localDowned || this.localDead ? 'downed' : this.player.isCrouching ? 'crouch' : 'idle',
         speed: 0,
         velX: 0,
         velZ: 0,
         animSeed: computePlayerAnimSeed(this.coop.localId),
-        flashlightOn: this.player.flashlightOn,
+        flashlightOn: this.localDead ? false : this.player.flashlightOn,
         isCrouching: this.player.isCrouching,
         isSprinting: false,
-        isHiding: this.player.isHiding,
+        isHiding: this.player.isHiding || this.localDead,
         health: this.player.health,
         maxHealth: this.player.maxHealth,
         downed: this.localDowned,
@@ -2010,10 +2081,10 @@ export class GameEngine {
             lookDirX: lookDir.x,
             lookDirY: lookDir.y,
             lookDirZ: lookDir.z,
-            flashlightOn: this.player.flashlightOn,
+            flashlightOn: this.localDead ? false : this.player.flashlightOn,
             isCrouching: this.player.isCrouching,
             isSprinting: false,
-            isHiding: this.player.isHiding || this.localDowned,
+            isHiding: this.player.isHiding || this.localDowned || this.localDead,
             lowHealth: this.player.health <= 1,
           },
         ];
@@ -2030,7 +2101,7 @@ export class GameEngine {
             flashlightOn: rs.flashlightOn,
             isCrouching: rs.isCrouching,
             isSprinting: rs.isSprinting,
-            isHiding: rs.isHiding || rs.downed,
+            isHiding: rs.isHiding || rs.downed || Boolean(rs.dead),
             lowHealth: rs.health <= 1,
           });
         }
@@ -2038,7 +2109,17 @@ export class GameEngine {
         this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
         for (const ev of entRes.damageEvents) {
           if (ev.targetId !== this.coop.localId) {
-            this.coop.applyHostEntityDamage(ev.targetId, 1, ev.damageEventId, ev.entityKind);
+            this.coop.applyHostEntityDamage(ev.targetId, ev.damageAmount, ev.damageEventId, ev.entityKind, {
+              lethalStrike: ev.lethalStrike,
+              slowFactor: ev.slowFactor,
+              slowDuration: ev.slowDuration,
+              staminaDrain: ev.staminaDrain,
+              sanityLoss: ev.sanityLoss,
+              batteryDrain: ev.batteryDrain,
+              knockbackForce: ev.knockbackForce,
+              attackerX: ev.attackerX,
+              attackerZ: ev.attackerZ,
+            });
           }
         }
       } else {
@@ -2052,20 +2133,81 @@ export class GameEngine {
 
     if (this.pendingDeathTimer > 0) {
       this.pendingDeathTimer -= dt;
-      this.damageFlash = Math.max(0.45, this.damageFlash - dt * 0.5);
+      this.damageFlash = Math.max(0.42, this.damageFlash - dt * 0.45);
+      this.viewModel.root.visible = false;
       const j = this.faceJumpscare.update(dt);
       const basePitch = this.player.pitch;
       const baseYaw = this.player.yaw;
       this.camera.rotation.set(basePitch + j.camPitchOffset, baseYaw + j.camYawOffset, j.camRollOffset, 'YXZ');
       this.camera.fov = this.settings.fov + j.fovOffset;
       this.camera.updateProjectionMatrix();
+
+      if (this.coop.isActive()) {
+        if (this.coop.isHost()) {
+          const effectiveDifficulty = this.save.playMode === 'test' ? 'explorer' : this.save.difficulty;
+          const remPresences: PlayerPresence[] = [
+            {
+              id: this.coop.localId,
+              x: this.player.x,
+              y: this.player.currentFloorY,
+              z: this.player.z,
+              lookDirX: 0,
+              lookDirY: 0,
+              lookDirZ: -1,
+              flashlightOn: false,
+              isCrouching: true,
+              isSprinting: false,
+              isHiding: true,
+              lowHealth: true,
+            },
+          ];
+          for (const r of this.coop.getRemoteRenderStates()) {
+            const rs = r.state;
+            remPresences.push({
+              id: rs.id,
+              x: r.renderX,
+              y: r.renderY,
+              z: r.renderZ,
+              lookDirX: rs.lookDirX,
+              lookDirY: rs.lookDirY,
+              lookDirZ: rs.lookDirZ,
+              flashlightOn: rs.flashlightOn,
+              isCrouching: rs.isCrouching,
+              isSprinting: rs.isSprinting,
+              isHiding: rs.isHiding || rs.downed || Boolean(rs.dead),
+              lowHealth: rs.health <= 1,
+            });
+          }
+          const rRes = this.entities.updateMultiPlayer(dt, remPresences, effectiveDifficulty);
+          this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
+          for (const ev of rRes.damageEvents) {
+            if (ev.targetId !== this.coop.localId) {
+              this.coop.applyHostEntityDamage(ev.targetId, ev.damageAmount, ev.damageEventId, ev.entityKind, {
+                lethalStrike: ev.lethalStrike,
+                slowFactor: ev.slowFactor,
+                slowDuration: ev.slowDuration,
+                staminaDrain: ev.staminaDrain,
+                sanityLoss: ev.sanityLoss,
+                batteryDrain: ev.batteryDrain,
+                knockbackForce: ev.knockbackForce,
+                attackerX: ev.attackerX,
+                attackerZ: ev.attackerZ,
+              });
+            }
+          }
+        } else {
+          const snaps = this.entities.getSnapshots();
+          if (snaps.length > 0) this.entities.applySnapshots(snaps, dt);
+        }
+      }
+
       if (this.pendingDeathTimer <= 0) {
         this.pendingDeathTimer = 0;
         this.faceJumpscare.clear();
         this.save.totalDeaths += 1;
         this.callbacks.onSaveChanged();
         this.setMode('dead');
-        this.callbacks.onPlayerDeath(this.pendingDeathLevelId);
+        this.callbacks.onPlayerDeath(this.pendingDeathLevelId, this.pendingDeathKillerKind);
       }
       return;
     }
@@ -2795,7 +2937,7 @@ export class GameEngine {
           flashlightOn: this.player.flashlightOn,
           isCrouching: this.player.isCrouching,
           isSprinting: this.player.isSprinting,
-          isHiding: this.player.isHiding || this.localDowned,
+          isHiding: this.player.isHiding || this.localDowned || this.localDead,
           lowHealth: this.player.health <= 1,
         },
       ];
@@ -2813,7 +2955,7 @@ export class GameEngine {
             flashlightOn: rs.flashlightOn,
             isCrouching: rs.isCrouching,
             isSprinting: rs.isSprinting,
-            isHiding: rs.isHiding || rs.downed,
+            isHiding: rs.isHiding || rs.downed || Boolean(rs.dead),
             lowHealth: rs.health <= 1,
           });
         }
@@ -2823,7 +2965,17 @@ export class GameEngine {
         this.coop.broadcastWorldSnapshot(this.entities.getSnapshots());
         for (const ev of entRes.damageEvents) {
           if (ev.targetId !== this.coop.localId) {
-            this.coop.applyHostEntityDamage(ev.targetId, 1, ev.damageEventId, ev.entityKind);
+            this.coop.applyHostEntityDamage(ev.targetId, ev.damageAmount, ev.damageEventId, ev.entityKind, {
+              lethalStrike: ev.lethalStrike,
+              slowFactor: ev.slowFactor,
+              slowDuration: ev.slowDuration,
+              staminaDrain: ev.staminaDrain,
+              sanityLoss: ev.sanityLoss,
+              batteryDrain: ev.batteryDrain,
+              knockbackForce: ev.knockbackForce,
+              attackerX: ev.attackerX,
+              attackerZ: ev.attackerZ,
+            });
           }
         }
       }
@@ -2979,35 +3131,86 @@ export class GameEngine {
       this.sound.playStaticGlitch(0.45);
     }
 
+    // Downed co-op bleedout check (triggers entity death jumpscare cleanly if unrevived)
+    if (this.localDowned && !this.localDead && this.pendingDeathTimer <= 0 && this.downedBleedoutTimer > 0) {
+      this.downedBleedoutTimer -= dt;
+      if (this.downedBleedoutTimer <= 0) {
+        const downProf = getEntityProfile(this.downedByKind);
+        const bleedEvId = `bleedout-${Math.round(this.levelElapsed * 1000)}`;
+        this.localDead = true;
+        this.localDowned = false;
+        this.downedBleedoutTimer = 0;
+        this.pendingDeathTimer = downProf.combat.jumpscareDuration;
+        this.pendingDeathLevelId = this.built.data.definition.id;
+        this.pendingDeathKillerKind = this.downedByKind;
+        this.coop.reportHealthChange(0, false, true, this.downedByKind);
+        this.triggerDeathJumpscare(bleedEvId, this.downedByKind);
+      }
+    }
+
     const localKey = this.coop.isActive() ? this.coop.localId : 'local';
     const localWoundEv = entRes.damageEvents.find((ev) => ev.targetId === localKey);
     const localHit =
       this.save.playMode !== 'test' &&
       !this.localDowned &&
+      !this.localDead &&
       (Boolean(localWoundEv) || (this.coop.isActive() ? entRes.hitPlayerIds.includes(this.coop.localId) : entRes.hitPlayer));
 
     if (localHit) {
-      this.player.health = Math.max(0, this.player.health - 1);
-      const evtId = localWoundEv?.damageEventId ?? `local-dmg-${Math.round(this.levelElapsed * 1000)}-${this.player.health}`;
       const evtKind = localWoundEv?.entityKind ?? 'filament_strider';
-      this.triggerWoundJumpscare(evtId, evtKind, this.player.health <= 0);
-      if (this.player.health <= 0) {
-        const aliveTeammates = this.coop.isActive()
-          ? this.coop.getConnectedPlayers().filter((pl) => pl.id !== this.coop.localId && !pl.downed).length
-          : 0;
-        if (aliveTeammates > 0) {
-          this.localDowned = true;
-          this.coop.reportHealthChange(0, true);
-          this.callbacks.onNotification('CRITICAL — Wait for a teammate to stabilize you [E] or press [T] for Help!');
+      const prof = getEntityProfile(evtKind);
+      const evtId = localWoundEv?.damageEventId ?? `local-dmg-${Math.round(this.levelElapsed * 1000)}-${this.player.health}`;
+      if (!this.handledDamageEvents.has(evtId)) {
+        const dmgAmt = localWoundEv?.damageAmount ?? prof.combat.damage;
+        const lethal = Boolean(localWoundEv?.lethalStrike ?? prof.combat.lethalStrike);
+
+        this.player.applyEntityImpact({
+          slowFactor: localWoundEv?.slowFactor ?? prof.combat.slowFactor,
+          slowDuration: localWoundEv?.slowDuration ?? prof.combat.slowDuration,
+          staminaDrain: localWoundEv?.staminaDrain ?? prof.combat.staminaDrain,
+          sanityLoss: localWoundEv?.sanityLoss ?? prof.combat.sanityLoss,
+          batteryDrain: localWoundEv?.batteryDrain ?? prof.combat.batteryDrain,
+          knockbackForce: localWoundEv?.knockbackForce ?? prof.combat.knockbackForce,
+          fromX: localWoundEv?.attackerX,
+          fromZ: localWoundEv?.attackerZ,
+        });
+
+        this.player.health = lethal ? 0 : Math.max(0, this.player.health - dmgAmt);
+        if (this.player.health <= 0) {
+          const aliveTeammates = this.coop.isActive()
+            ? this.coop.getConnectedPlayers().filter((pl) => pl.id !== this.coop.localId && !pl.downed && !pl.dead).length
+            : 0;
+          if (!lethal && aliveTeammates > 0) {
+            this.handledDamageEvents.add(evtId);
+            this.localDowned = true;
+            this.downedBleedoutTimer = 18.0;
+            this.downedByKind = evtKind;
+            this.damageFlash = 0.92;
+            this.glitchBurst = 0.72;
+            this.sound.playDamageHit(prof.combat.threatTier);
+            this.sound.playStaticGlitch(0.55);
+            this.coop.reportHealthChange(0, true, false, evtKind);
+            this.callbacks.onNotification(`CRITICAL (${prof.name}) — Wait for a teammate to stabilize you [E] or press [T] for Help!`);
+          } else {
+            this.localDead = true;
+            this.localDowned = false;
+            this.downedBleedoutTimer = 0;
+            this.pendingDeathTimer = prof.combat.jumpscareDuration;
+            this.pendingDeathLevelId = this.built.data.definition.id;
+            this.pendingDeathKillerKind = evtKind;
+            this.coop.reportHealthChange(0, false, true, evtKind);
+            this.triggerDeathJumpscare(evtId, evtKind);
+          }
         } else {
-          this.localDowned = true;
-          this.coop.reportHealthChange(0, false);
-          this.pendingDeathTimer = 0.62;
-          this.pendingDeathLevelId = this.built.data.definition.id;
+          this.handledDamageEvents.add(evtId);
+          this.player.adrenalineTimer = 1.65;
+          this.damageFlash = 0.85;
+          this.glitchBurst = 0.58;
+          this.sound.playDamageHit(prof.combat.threatTier);
+          this.sound.playStaticGlitch(0.42);
+          this.coop.reportHealthChange(this.player.health, false);
+          this.callbacks.onNotification(`${prof.name} struck you! (${this.player.health}/${this.player.maxHealth} HP)`);
         }
-      } else {
-        this.coop.reportHealthChange(this.player.health, false);
-        this.callbacks.onNotification('You are wounded.');
       }
     }
 

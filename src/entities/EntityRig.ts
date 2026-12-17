@@ -160,6 +160,7 @@ export function animateEntityRig(
   const isInvestigate = state === 'investigate';
   const isSearch = state === 'search';
   const isStunned = state === 'stunned';
+  const isWindup = state === 'windup';
   const isAttack = state === 'attack';
   const isIdle = state === 'idle';
   const isActive = isChase || isStalk;
@@ -170,23 +171,100 @@ export function animateEntityRig(
   rig.headYawSmoothed = (rig.headYawSmoothed ?? 0) + (clampedLook - (rig.headYawSmoothed ?? 0)) * 0.16;
   const targetLook = rig.headYawSmoothed;
 
+  if (isWindup) {
+    const quiver = Math.sin(elapsed * 32) * 0.04;
+    if (profile.gait === 'quadruped') {
+      rig.pelvis.position.y = rig.basePelvisY - 0.16;
+      rig.spine.rotation.set(-0.18, 0, quiver * 0.6);
+      rig.head.rotation.set(-0.28, targetLook * 0.7, quiver * 1.2);
+      rig.jaw.rotation.x = 0.68 + Math.abs(quiver) * 2.5;
+      rig.armL.rotation.set(-0.48, 0, 0.25);
+      rig.armR.rotation.set(-0.48, 0, -0.25);
+      rig.legL.rotation.x = -0.36;
+      rig.legR.rotation.x = -0.36;
+      rig.shinL.rotation.x = 0.62;
+      rig.shinR.rotation.x = 0.62;
+    } else if (profile.gait === 'heavy_biped') {
+      rig.pelvis.position.y = rig.basePelvisY + 0.04;
+      rig.spine.rotation.set(-0.26, quiver * 0.5, 0);
+      rig.head.rotation.set(0.14, targetLook * 0.6, quiver);
+      rig.jaw.rotation.x = 0.45;
+      rig.armL.rotation.set(-2.38, -0.18, 0.22);
+      rig.armR.rotation.set(-2.38, 0.18, -0.22);
+      rig.forearmL.rotation.x = -0.45;
+      rig.forearmR.rotation.x = -0.45;
+    } else if (profile.gait === 'hover_pendulum' || profile.gait === 'architect_sovereign') {
+      rig.pelvis.position.y = rig.basePelvisY + 0.18 + Math.sin(elapsed * 8) * 0.04;
+      rig.spine.rotation.set(-0.20, 0, quiver * 0.5);
+      rig.head.rotation.set(-0.08, targetLook * 0.75, 0.12 + quiver);
+      rig.jaw.rotation.x = 0.42;
+      rig.armL.rotation.set(-1.12, -0.45, 0.85);
+      rig.armR.rotation.set(-1.12, 0.45, -0.85);
+      rig.forearmL.rotation.x = -0.65;
+      rig.forearmR.rotation.x = -0.65;
+    } else {
+      rig.pelvis.position.y = rig.basePelvisY - 0.10;
+      rig.spine.rotation.set(-0.22, quiver * 0.8, 0);
+      rig.head.rotation.set(-0.18, targetLook * 0.7, (profile.gait === 'mannequin' ? 0.36 : 0.14) + quiver);
+      rig.jaw.rotation.x = 0.52;
+      rig.armL.rotation.set(-1.72, -0.35, 0.42);
+      rig.armR.rotation.set(-1.72, 0.35, -0.42);
+      rig.forearmL.rotation.x = -0.82;
+      rig.forearmR.rotation.x = -0.82;
+    }
+    return;
+  }
+
   if (isAttack) {
     const lungePulse = Math.sin(elapsed * 22);
     const snap = Math.max(0, Math.sin(elapsed * 11));
-    rig.pelvis.position.y = rig.basePelvisY - 0.05;
-    rig.spine.rotation.set(0.32 + snap * 0.14, lungePulse * 0.08, 0);
-    rig.head.rotation.set(-0.16, targetLook * 0.45, lungePulse * 0.08);
-    rig.jaw.rotation.x = 0.56 + Math.abs(lungePulse) * 0.22;
-    rig.armL.rotation.set(-1.38 - snap * 0.18, -0.18, 0.14);
-    rig.armR.rotation.set(-1.38 - snap * 0.18, 0.18, -0.14);
-    rig.forearmL.rotation.x = -0.36;
-    rig.forearmR.rotation.x = -0.36;
-    rig.handL.rotation.set(0.24 + lungePulse * 0.18, 0, -0.12);
-    rig.handR.rotation.set(0.24 - lungePulse * 0.18, 0, 0.12);
-    rig.legL.rotation.x = -0.22;
-    rig.legR.rotation.x = 0.26;
-    rig.shinL.rotation.x = 0.28;
-    rig.shinR.rotation.x = 0.18;
+    if (profile.gait === 'quadruped') {
+      rig.pelvis.position.y = rig.basePelvisY + 0.08;
+      rig.spine.rotation.set(0.38, lungePulse * 0.09, 0);
+      rig.head.rotation.set(-0.22, targetLook * 0.35, lungePulse * 0.08);
+      rig.jaw.rotation.x = 0.78 + Math.abs(lungePulse) * 0.24;
+      rig.armL.rotation.set(-1.55 - snap * 0.22, -0.14, 0.18);
+      rig.armR.rotation.set(-1.55 - snap * 0.22, 0.14, -0.18);
+      rig.forearmL.rotation.x = -0.25;
+      rig.forearmR.rotation.x = -0.25;
+      rig.legL.rotation.x = 0.42;
+      rig.legR.rotation.x = 0.42;
+    } else if (profile.gait === 'heavy_biped') {
+      rig.pelvis.position.y = rig.basePelvisY - 0.14;
+      rig.spine.rotation.set(0.56 + snap * 0.12, lungePulse * 0.06, 0);
+      rig.head.rotation.set(-0.24, targetLook * 0.3, lungePulse * 0.06);
+      rig.jaw.rotation.x = 0.65;
+      rig.armL.rotation.set(-0.82 + snap * 0.25, -0.12, 0.12);
+      rig.armR.rotation.set(-0.82 + snap * 0.25, 0.12, -0.12);
+      rig.forearmL.rotation.x = -0.24;
+      rig.forearmR.rotation.x = -0.24;
+      rig.legL.rotation.x = -0.28;
+      rig.legR.rotation.x = 0.32;
+    } else if (profile.gait === 'hover_pendulum' || profile.gait === 'architect_sovereign') {
+      rig.pelvis.position.y = rig.basePelvisY - 0.06 + Math.sin(elapsed * 16) * 0.05;
+      rig.spine.rotation.set(0.36, lungePulse * 0.06, 0);
+      rig.head.rotation.set(-0.14, targetLook * 0.4, 0);
+      rig.jaw.rotation.x = 0.68 + Math.abs(lungePulse) * 0.18;
+      rig.armL.rotation.set(-1.42, 0.15, 0.12);
+      rig.armR.rotation.set(-1.42, -0.15, -0.12);
+      rig.forearmL.rotation.x = -0.20;
+      rig.forearmR.rotation.x = -0.20;
+    } else {
+      rig.pelvis.position.y = rig.basePelvisY - 0.05;
+      rig.spine.rotation.set(0.34 + snap * 0.14, lungePulse * 0.08, 0);
+      rig.head.rotation.set(-0.16, targetLook * 0.45, lungePulse * 0.08);
+      rig.jaw.rotation.x = 0.58 + Math.abs(lungePulse) * 0.22;
+      rig.armL.rotation.set(-1.42 - snap * 0.18, -0.18, 0.14);
+      rig.armR.rotation.set(-1.42 - snap * 0.18, 0.18, -0.14);
+      rig.forearmL.rotation.x = -0.34;
+      rig.forearmR.rotation.x = -0.34;
+      rig.handL.rotation.set(0.24 + lungePulse * 0.18, 0, -0.12);
+      rig.handR.rotation.set(0.24 - lungePulse * 0.18, 0, 0.12);
+      rig.legL.rotation.x = -0.22;
+      rig.legR.rotation.x = 0.26;
+      rig.shinL.rotation.x = 0.28;
+      rig.shinR.rotation.x = 0.18;
+    }
     return;
   }
 

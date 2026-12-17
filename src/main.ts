@@ -18,7 +18,7 @@ function bootstrap(): void {
     onLoreCollected: (title, text) => ui?.showLorePopup(title, text),
     onLevelComplete: (completedId, elapsed) => ui?.showLevelComplete(completedId, elapsed),
     onVictoryTriggered: (elapsedRunSec) => ui?.showVictory('cinematic', elapsedRunSec),
-    onPlayerDeath: (levelId) => ui?.showDeath(levelId),
+    onPlayerDeath: (levelId, killerKind) => ui?.showDeath(levelId, killerKind),
     onPauseRequested: () => ui?.showPause(),
     onNotification: (msg) => ui?.showNotification(msg),
     onSaveChanged: () => {
