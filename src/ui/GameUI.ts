@@ -87,6 +87,7 @@ export class GameUI {
   private cleanupKeybindCapture: (() => void) | null = null;
   private hazmatShowcase = new HazmatShowcaseController();
   private lastQuestSig = '';
+  private lastSquadSig = '';
 
   // Persistent DOM elements for high-FPS HUD updates
   private vhsLayer!: HTMLDivElement;
@@ -976,25 +977,33 @@ export class GameUI {
     if (hud.battery < 18 && hud.flashlightOn) warnings.push(t.lowCell);
     this.camConditionEl.textContent = warnings.join(' • ');
 
-    // Squad Co-Op HUD Roster
+    // Squad Co-Op HUD Roster (only mutate DOM when squad state changes)
     const hasSquad = Boolean(hud.coopPlayers && hud.coopPlayers.length > 0 && hud.coopRoomCode);
     this.squadHudEl.classList.toggle('hidden', !hasSquad);
     if (hasSquad && hud.coopPlayers) {
       const chatAllowed = !crazyGames.isChatDisabled();
       const pingHint = chatAllowed ? (this.touchEnabled ? ' · TAP PING' : ' · [T] PING') : '';
-      this.squadHudEl.innerHTML =
-        `<div style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-bottom:2px;">SQUAD ${hud.coopRoomCode} (${hud.coopPlayers.length}/4)${pingHint}</div>` +
-        hud.coopPlayers
-          .map((p) => {
-            const spec = SUIT_COLOR_CATALOG[p.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
-            const hpStr = p.dead ? 'DEAD' : p.downed ? 'DOWN' : `${p.health}/${p.maxHealth}HP`;
-            const isOut = Boolean(p.downed || p.dead);
-            return `<div class="coop-hud-member ${isOut ? 'downed' : ''}" style="border-left-color:${spec.cssHex};">
-              <span>${p.name}${p.isHost ? ' ★' : ''}</span>
-              <span style="opacity:${p.dead ? '0.92;color:#f87171' : '0.8'};">${hpStr}</span>
-            </div>`;
-          })
-          .join('');
+      const squadSig = `${hud.coopRoomCode}|${pingHint}|${hud.coopPlayers
+        .map((p) => `${p.id}:${p.name}:${p.suitColor}:${p.health}/${p.maxHealth}:${Boolean(p.downed)}:${Boolean(p.dead)}:${Boolean(p.isHost)}`)
+        .join(',')}`;
+      if (squadSig !== this.lastSquadSig) {
+        this.lastSquadSig = squadSig;
+        this.squadHudEl.innerHTML =
+          `<div style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-bottom:2px;">SQUAD ${hud.coopRoomCode} (${hud.coopPlayers.length}/4)${pingHint}</div>` +
+          hud.coopPlayers
+            .map((p) => {
+              const spec = SUIT_COLOR_CATALOG[p.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
+              const hpStr = p.dead ? 'DEAD' : p.downed ? 'DOWN' : `${p.health}/${p.maxHealth}HP`;
+              const isOut = Boolean(p.downed || p.dead);
+              return `<div class="coop-hud-member ${isOut ? 'downed' : ''}" style="border-left-color:${spec.cssHex};">
+                <span>${this.escapeHtml(p.name)}${p.isHost ? ' ★' : ''}</span>
+                <span style="opacity:${p.dead ? '0.92;color:#f87171' : '0.8'};">${hpStr}</span>
+              </div>`;
+            })
+            .join('');
+      }
+    } else if (this.lastSquadSig) {
+      this.lastSquadSig = '';
     }
 
     const passiveCutscene =
@@ -1124,6 +1133,15 @@ export class GameUI {
       const gameCanvas = document.getElementById('game-canvas') as HTMLElement | null;
       if (gameCanvas) gameCanvas.style.filter = '';
     }
+    const pauseBgRender =
+      next === 'coop' ||
+      next === 'join_party' ||
+      next === 'play' ||
+      next === 'resume' ||
+      next === 'atlas' ||
+      next === 'settings' ||
+      next === 'controls';
+    this.engine.setBackgroundRenderPaused(pauseBgRender);
     this.syncAutoTouchMode();
     if (isHud) {
       this.modalHost.innerHTML = '';
@@ -2354,7 +2372,6 @@ export class GameUI {
     const localPlayer = coop.players.find((p) => p.id === coop.localId);
     const connectedList = coop.players.filter((p) => p.connected);
     const readyCount = connectedList.filter((p) => p.isHost || Boolean(p.ready)).length;
-    const isFull = connectedList.length >= 4;
     const net = coop.networkStatus;
     const inviteUrl = coop.active && coop.roomCode ? crazyGames.getCachedInviteUrl(coop.roomCode) : '';
 
@@ -2373,33 +2390,30 @@ export class GameUI {
     const slotRows = [0, 1, 2, 3].map((slotIdx) => {
       if (!coop.active) {
         if (slotIdx === 0) {
-          return `<div class="coop-slot">
+          return `<div class="coop-slot" id="coop-preview-slot-0">
             <span style="display:flex;align-items:center;gap:8px;min-width:0;">
-              <span class="suit-dot" style="background:${mySpec.cssHex};"></span>
-              <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(myName)} (YOU)</strong>
-              <span style="opacity:0.62;font-size:10px;">SLOT 1 · HOST</span>
+              <span class="suit-dot" id="coop-preview-dot-0" style="background:${mySpec.cssHex};"></span>
+              <strong id="coop-preview-name-0" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(myName)} (YOU)</strong>
             </span>
-            <span class="ready-pill is-ready">HOST ★</span>
+            <span class="ready-pill is-ready">YOU</span>
           </div>`;
         }
-        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1} // FRIEND SLOT</span><span>OPEN ON CREATE (MAX 3 FRIENDS)</span></div>`;
+        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1}</span><span>OPEN</span></div>`;
       }
       const member = connectedList.find((p) => p.slotIndex === slotIdx);
       if (!member) {
-        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1} // FRIEND SLOT</span><span>WAITING FOR FRIEND...</span></div>`;
+        return `<div class="coop-slot empty"><span>SLOT ${slotIdx + 1}</span><span>OPEN</span></div>`;
       }
       const spec = SUIT_COLOR_CATALOG[member.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
       const isMe = member.id === coop.localId;
       const isMemberReady = member.isHost || Boolean(member.ready);
-      const roleTag = member.isHost ? `SLOT ${slotIdx + 1} · HOST` : `SLOT ${slotIdx + 1} · FRIEND`;
       return `<div class="coop-slot">
         <span style="display:flex;align-items:center;gap:8px;min-width:0;">
           <span class="suit-dot" style="background:${spec.cssHex};"></span>
           <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(member.name)}${isMe ? ' (YOU)' : ''}</strong>
-          <span style="opacity:0.62;font-size:10px;">${roleTag}</span>
         </span>
         <span class="ready-pill ${isMemberReady ? 'is-ready' : 'not-ready'}">${
-          member.isHost ? 'HOST ★' : isMemberReady ? 'READY ✓' : 'NOT READY'
+          member.isHost ? 'HOST ★' : isMemberReady ? 'READY' : 'WAITING'
         }</span>
       </div>`;
     });
@@ -2408,19 +2422,15 @@ export class GameUI {
     this.save.difficulty = 'survival';
     const resumedSlot = this.pendingSaveHostSlot;
     const resumedDef = resumedSlot ? getLevelDefinition(Math.max(0, Math.min(30, resumedSlot.saveData.currentLevel))) : null;
-    const lobbyStatusText = coop.active
-      ? isFull
-        ? `PRIVATE LOBBY FULL (${connectedList.length}/4 TOTAL)`
-        : `PRIVATE LOBBY OPEN (${connectedList.length}/4 TOTAL)`
-      : 'NO ACTIVE LOBBY (4 MAX TOTAL)';
+    const displayCount = coop.active ? connectedList.length : 1;
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
-        <div class="menu-shell" style="max-width:900px;">
+        <div class="menu-shell" style="max-width:860px;">
           <div class="menu-header-bar">
             <div>
-              <div class="menu-kicker">${this.instantLaunched ? 'CRAZYGAMES INSTANT MULTIPLAYER // PRIVATE LOBBY' : 'M.E.G. SQUAD DEPLOYMENT // MAX 4 TOTAL (HOST + 3 FRIENDS)'}</div>
-              <h2 class="menu-title">${coop.active ? 'PRIVATE PARTY LOBBY' : 'MULTIPLAYER PARTY'}</h2>
+              <div class="menu-kicker">${this.instantLaunched ? 'INSTANT MULTIPLAYER' : 'CO-OP // MAX 4 PLAYERS'}</div>
+              <h2 class="menu-title">PARTY${coop.active && coop.roomCode ? ` // ${coop.roomCode}` : ''}</h2>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <button class="btn btn-sm" id="btn-coop-settings" type="button">SETTINGS</button>
@@ -2432,30 +2442,25 @@ export class GameUI {
             resumedSlot && resumedDef
               ? `<div class="resume-party-banner" style="margin-bottom:12px;">
                   <span>
-                    <strong>RESUMING SAVED SESSION:</strong> ${this.escapeHtml(resumedSlot.slotName)} // ${resumedDef.code}: ${this.escapeHtml(resumedDef.name)}
-                    ${resumedSlot.checkpoint ? `(${resumedSlot.checkpoint.fusesCollected}/${resumedDef.requiredFuses} objectives preserved)` : ''}
+                    <strong>SAVED PARTY:</strong> ${this.escapeHtml(resumedSlot.slotName)} (${resumedDef.code})
                   </span>
-                  <button class="btn btn-sm" id="btn-coop-clear-resume" type="button">START NEW SECTOR INSTEAD</button>
+                  <button class="btn btn-sm" id="btn-coop-clear-resume" type="button">NEW RUN</button>
                 </div>`
               : ''
           }
 
           <div class="coop-grid">
             <div class="coop-card">
-              <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">OPERATIVE PROFILE & HAZMAT PPE</div>
-              <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;" for="coop-name-inp">CALLSIGN</label>
-              <input class="coop-input" id="coop-name-inp" type="text" maxlength="18" value="${this.escapeHtml(myName)}" />
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">YOUR CHARACTER</div>
+              <input class="coop-input" id="coop-name-inp" type="text" maxlength="18" value="${this.escapeHtml(myName)}" aria-label="Callsign" />
 
               <div class="hazmat-showcase-wrap">
-                <div class="hazmat-showcase-stage" id="hazmat-showcase-stage" aria-label="Automatic 360-Degree 3D Hazmat Suit Showcase"></div>
-                <div class="hazmat-showcase-badge">360° AUTO-ROTATION // LIVE IN-GAME MODEL</div>
+                <div class="hazmat-showcase-stage" id="hazmat-showcase-stage" aria-label="3D Hazmat Suit"></div>
                 <div class="hazmat-showcase-meta">
                   <div id="coop-suit-title" style="color:${mySpec.cssHex};font-weight:700;">${mySpec.label.toUpperCase()}</div>
-                  <div style="opacity:0.74;font-size:10px;">Sealed PPE Hood • Polycarbonate Visor • Dual P100 Respirator • PAPR Pack</div>
                 </div>
               </div>
 
-              <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;">SUIT COLOR (PRESERVES MASK & VISOR)</label>
               <div class="suit-swatch-row">
                 ${swatches
                   .map(
@@ -2470,29 +2475,25 @@ export class GameUI {
 
             <div class="coop-card">
               <div class="lobby-status-strip">
-                <span id="coop-lobby-status">${lobbyStatusText}</span>
-                <span style="color:${net.wsConnected ? '#6ee7b7' : '#e5c678'};"><span class="net-dot ${net.wsConnected ? 'online' : 'fallback'}"></span>${net.label}</span>
+                <span id="coop-lobby-status">PLAYERS (${displayCount}/4)</span>
+                <span style="color:${net.wsConnected ? '#6ee7b7' : '#e5c678'};"><span class="net-dot ${net.wsConnected ? 'online' : 'fallback'}"></span>${net.wsConnected ? 'ONLINE' : 'LOCAL / P2P'}</span>
               </div>
 
-              <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);">
-                ${
-                  coop.active
-                    ? `PARTY ROSTER (${connectedList.length}/4 TOTAL · HOST + MAX 3 FRIENDS · ${readyCount}/${connectedList.length} READY)`
-                    : 'PARTY SLOTS (4 TOTAL: HOST IN SLOT 1 + UP TO 3 FRIENDS)'
-                }
+              <div class="coop-roster">
+                ${slotRows.join('')}
               </div>
 
               ${
                 coop.active
                   ? `<div class="coop-room-badge">
                       <div>
-                        <div style="font-size:9px;opacity:0.7;letter-spacing:0.14em;">PARTY CODE</div>
+                        <div style="font-size:9px;opacity:0.7;letter-spacing:0.14em;">CODE</div>
                         <div class="party-code-display" id="coop-room-code-txt">${coop.roomCode}</div>
                       </div>
                       <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                        <button class="btn btn-sm" id="btn-coop-copy-code" type="button">COPY PARTY CODE</button>
                         <button class="btn btn-sm btn-primary" id="btn-coop-copy" type="button">INVITE FRIENDS</button>
-                        <button class="btn btn-sm btn-danger" id="btn-coop-leave" type="button">LEAVE PARTY</button>
+                        <button class="btn btn-sm" id="btn-coop-copy-code" type="button">COPY CODE</button>
+                        <button class="btn btn-sm btn-danger" id="btn-coop-leave" type="button">LEAVE</button>
                       </div>
                     </div>
                     <div class="invite-link-row">
@@ -2502,20 +2503,20 @@ export class GameUI {
                     <div class="party-success-box ${this.inviteFeedbackMsg ? '' : 'hidden'}" id="coop-invite-feedback">${this.escapeHtml(this.inviteFeedbackMsg)}</div>`
                   : `<div style="display:flex;flex-direction:column;gap:8px;">
                       <button class="btn btn-primary" id="btn-coop-create" type="button">
-                        <span>CREATE NEW PARTY LOBBY (HOST + UP TO 3 FRIENDS)</span>
-                        <span class="btn-tag">MAX 4</span>
+                        <span>CREATE PARTY</span>
+                        <span class="btn-tag">1–4</span>
                       </button>
                       ${
                         loadPartySaveSlots().length > 0
                           ? `<button class="btn" id="btn-coop-open-party-saves" type="button">
-                              <span>RESUME PARTY SAVE (${loadPartySaveSlots().length})</span>
-                              <span class="btn-tag">PARTY GAMES</span>
+                              <span>SAVED PARTIES (${loadPartySaveSlots().length})</span>
+                              <span class="btn-tag">LOAD</span>
                             </button>`
                           : ''
                       }
                       <button class="btn" id="btn-coop-open-join" type="button">
-                        <span>JOIN PARTY WITH CODE</span>
-                        <span class="btn-tag">ENTER CODE</span>
+                        <span>JOIN WITH CODE</span>
+                        <span class="btn-tag">JOIN</span>
                       </button>
                     </div>`
               }
@@ -2526,15 +2527,10 @@ export class GameUI {
                   : '<div class="party-error-box hidden" id="coop-err-banner"></div>'
               }
 
-              <div class="coop-roster">
-                ${slotRows.join('')}
-              </div>
-
               ${
                 coop.active && coop.isHost
                   ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
-                      <label style="font-family:var(--font-mono);font-size:10px;opacity:0.75;" for="coop-level-sel">STARTING SECTOR</label>
-                      <select class="coop-input" id="coop-level-sel" ${resumedSlot ? 'disabled' : ''}>
+                      <select class="coop-input" id="coop-level-sel" ${resumedSlot ? 'disabled' : ''} aria-label="Starting Level">
                         ${levelOpts
                           .map((o) => `<option value="${o.id}" ${o.id === this.selectedCoopStartLevel ? 'selected' : ''}>${o.label}</option>`)
                           .join('')}
@@ -2542,41 +2538,33 @@ export class GameUI {
                       <button class="btn btn-primary" id="btn-coop-deploy" type="button" ${coop.startInProgress ? 'disabled' : ''}>
                         <span>${
                           coop.startInProgress
-                            ? 'INITIALIZING SESSION...'
+                            ? 'STARTING...'
                             : resumedSlot
-                              ? `CONTINUE SAVE (${connectedList.length}/4 READY)`
-                              : coop.allReady
-                                ? `START GAME (${connectedList.length}/4 READY)`
-                                : `START GAME (${readyCount}/${connectedList.length} READY)`
+                              ? `CONTINUE (${connectedList.length}/4)`
+                              : `START GAME (${readyCount}/${connectedList.length})`
                         }</span>
-                        <span class="btn-tag">${resumedSlot ? 'RESUME' : 'LAUNCH'}</span>
+                        <span class="btn-tag">PLAY</span>
                       </button>
                     </div>`
                   : coop.active
                     ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
                         <button class="btn ${localPlayer?.ready ? '' : 'btn-primary'}" id="btn-coop-ready" type="button">
-                          <span>${localPlayer?.ready ? 'READY ✓ (CLICK TO UNREADY)' : 'MARK AS READY'}</span>
-                          <span class="btn-tag">${localPlayer?.ready ? 'READY' : 'WAITING'}</span>
+                          <span>${localPlayer?.ready ? 'READY ✓' : 'READY'}</span>
+                          <span class="btn-tag">${localPlayer?.ready ? 'READY' : 'WAIT'}</span>
                         </button>
-                        <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-emerald);">
-                          Connected to ${coop.roomCode} — Waiting for Host to click START GAME...
-                        </div>
                       </div>`
                     : ''
               }
 
-              <details style="font-family:var(--font-mono);font-size:10px;opacity:0.82;margin-top:4px;">
-                <summary style="cursor:pointer;">Connection Guide & Manual WebRTC P2P Fallback</summary>
-                <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
-                  <div style="opacity:0.8;line-height:1.45;">
-                    Invite links sync automatically when online WebSocket relay is active or across tabs on the same browser. If no relay is reachable, link two devices directly with WebRTC P2P tokens:
-                  </div>
+              <details style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-top:2px;">
+                <summary style="cursor:pointer;">Connection Help (WebRTC P2P)</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
                   <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                    <button class="btn btn-sm" id="btn-rtc-offer" type="button">1. CREATE OFFER</button>
-                    <button class="btn btn-sm" id="btn-rtc-accept" type="button">2. ACCEPT OFFER → ANSWER</button>
-                    <button class="btn btn-sm" id="btn-rtc-complete" type="button">3. APPLY ANSWER</button>
+                    <button class="btn btn-sm" id="btn-rtc-offer" type="button">1. OFFER</button>
+                    <button class="btn btn-sm" id="btn-rtc-accept" type="button">2. ANSWER</button>
+                    <button class="btn btn-sm" id="btn-rtc-complete" type="button">3. LINK</button>
                   </div>
-                  <textarea class="coop-input" id="rtc-token-box" rows="2" placeholder="Paste or copy WebRTC P2P Offer / Answer token here..."></textarea>
+                  <textarea class="coop-input" id="rtc-token-box" rows="2" placeholder="WebRTC token..."></textarea>
                 </div>
               </details>
             </div>
@@ -2592,7 +2580,10 @@ export class GameUI {
 
     const nameInp = this.modalHost.querySelector('#coop-name-inp') as HTMLInputElement;
     nameInp?.addEventListener('change', () => {
-      this.engine.setCoopProfile(nameInp.value, this.save.suitColor ?? 'yellow');
+      const nextName = nameInp.value.trim().slice(0, 18) || 'Operative';
+      const slot0Name = this.modalHost.querySelector('#coop-preview-name-0');
+      if (slot0Name) slot0Name.textContent = `${nextName} (YOU)`;
+      this.engine.setCoopProfile(nextName, this.save.suitColor ?? 'yellow');
     });
 
     this.modalHost.querySelector('#btn-coop-clear-resume')?.addEventListener('click', () => {
@@ -2612,13 +2603,14 @@ export class GameUI {
           titleEl.textContent = nextSpec.label.toUpperCase();
           titleEl.style.color = nextSpec.cssHex;
         }
+        const slot0Dot = this.modalHost.querySelector('#coop-preview-dot-0') as HTMLElement | null;
+        if (slot0Dot && nextSpec) {
+          slot0Dot.style.background = nextSpec.cssHex;
+        }
         this.modalHost.querySelectorAll<HTMLButtonElement>('[data-suit]').forEach((b) => {
           b.classList.toggle('active', b.dataset.suit === nextColor);
         });
         this.engine.setCoopProfile(nameInp?.value ?? myName, nextColor);
-        if (!this.engine.getCoopState().active) {
-          this.showCoopLobby();
-        }
       });
     });
 

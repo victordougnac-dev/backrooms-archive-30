@@ -729,10 +729,11 @@ export class CoopSessionManager {
     }
   }
 
-  /** Host broadcasts world + entity snapshot at ~15 Hz. */
+  /** Host broadcasts world + entity snapshot at ~15 Hz when teammates are connected. */
   broadcastWorldSnapshot(entities: EntitySnapshot[], nowMs = Date.now()): void {
     if (!this.active || !this.isHost() || this.inLobby) return;
     this.lastEntities = entities;
+    if (this.getPlayerCount() <= 1) return;
     if (nowMs - this.lastSnapshotSendMs < 66) return;
     this.lastSnapshotSendMs = nowMs;
     this.lastHostHeartbeatMs = nowMs;

@@ -218,7 +218,10 @@ export class GameEngine {
   private dustSpeedY = 0.04;
   private dustDriftX = 0.05;
   private isSoftwareGpu = false;
+  private backgroundPaused = false;
+  private adaptiveShadowTrimmed = false;
   private slowRenderStreak = 0;
+  private fastRenderStreak = 0;
   private lastSoftRenderTime = 0;
 
   constructor(
@@ -923,6 +926,17 @@ export class GameEngine {
     await this.webrtcBridge.completeHostWithAnswerToken(slotHint, answerToken);
   }
 
+  setBackgroundRenderPaused(paused: boolean): void {
+    this.backgroundPaused = paused;
+  }
+
+  private getTargetPixelRatio(quality: GameSettings['quality'] = this.settings.quality): number {
+    if (this.isSoftwareGpu) return 0.65;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const cap = quality === 'high' ? 2.0 : quality === 'medium' ? 1.5 : 1.0;
+    return Math.min(dpr, cap);
+  }
+
   updateSettings(next: GameSettings): void {
     this.settings = next;
     this.sound.setVolume(next.volume);
@@ -934,16 +948,20 @@ export class GameEngine {
     }
     this.camera.fov = next.fov;
     this.camera.updateProjectionMatrix();
-    const pr = this.isSoftwareGpu
-      ? 0.65
-      : this.composer
-        ? Math.min(window.devicePixelRatio || 1, next.quality === 'high' ? 2.0 : next.quality === 'medium' ? 1.5 : 1.0)
-        : 1.0;
+    this.adaptiveShadowTrimmed = false;
+    this.slowRenderStreak = 0;
+    this.fastRenderStreak = 0;
+    const pr = this.getTargetPixelRatio(next.quality);
     this.renderer.setPixelRatio(pr);
     this.composer?.setPixelRatio(pr);
     this.composer?.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.shadowMap.enabled = Boolean(this.composer) && next.quality === 'high';
-    this.flashlight.castShadow = Boolean(this.composer) && next.quality === 'high';
+    this.bloomPass?.setSize(window.innerWidth, window.innerHeight);
+    if (this.gradePass?.uniforms?.uTexel) {
+      this.gradePass.uniforms.uTexel.value.set(1 / Math.max(1, window.innerWidth), 1 / Math.max(1, window.innerHeight));
+    }
+    const enableShadows = !this.isSoftwareGpu && Boolean(this.composer) && next.quality === 'high';
+    this.renderer.shadowMap.enabled = enableShadows;
+    this.flashlight.castShadow = enableShadows;
   }
 
   updateSaveRef(save: SaveData): void {
@@ -1824,7 +1842,10 @@ export class GameEngine {
   private onResize = (): void => {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
+    const pr = this.getTargetPixelRatio();
+    this.renderer.setPixelRatio(pr);
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.composer?.setPixelRatio(pr);
     this.composer?.setSize(window.innerWidth, window.innerHeight);
     this.bloomPass?.setSize(window.innerWidth, window.innerHeight);
     if (this.gradePass?.uniforms?.uTexel) {
@@ -1835,6 +1856,15 @@ export class GameEngine {
   private startLoop(): void {
     const tick = (now: number) => {
       if (typeof document !== 'undefined' && document.hidden) {
+        this.lastTime = now;
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+      if (this.backgroundPaused && this.mode === 'menu' && !this.menuEnterActive) {
+        if (this.coop.isActive() && now - this.lastSoftRenderTime >= 66) {
+          this.coop.tick(0.066);
+          this.lastSoftRenderTime = now;
+        }
         this.lastTime = now;
         this.rafId = requestAnimationFrame(tick);
         return;
@@ -1861,18 +1891,29 @@ export class GameEngine {
         this.renderer.render(this.scene, this.camera);
       }
       const rMs = performance.now() - rStart;
-      if (!this.isSoftwareGpu) {
-        if (rMs > 55) {
+      // Only adapt shadows on real sustained GPU bottlenecks during active gameplay (never permanently ruin DPR to 0.65 / 18 FPS)
+      if (!this.isSoftwareGpu && this.mode === 'playing' && this.levelElapsed > 1.5) {
+        if (rMs > 52) {
           this.slowRenderStreak += 1;
-          if (this.slowRenderStreak >= 3) {
-            this.isSoftwareGpu = true;
-            this.renderer.setPixelRatio(0.65);
+          this.fastRenderStreak = 0;
+          if (this.slowRenderStreak >= 24 && !this.adaptiveShadowTrimmed) {
+            this.adaptiveShadowTrimmed = true;
             this.renderer.shadowMap.enabled = false;
             this.flashlight.castShadow = false;
           }
         } else {
           this.slowRenderStreak = 0;
+          if (this.adaptiveShadowTrimmed && rMs < 20) {
+            this.fastRenderStreak += 1;
+            if (this.fastRenderStreak >= 90 && this.settings.quality === 'high') {
+              this.adaptiveShadowTrimmed = false;
+              this.renderer.shadowMap.enabled = Boolean(this.composer);
+              this.flashlight.castShadow = Boolean(this.composer);
+            }
+          }
         }
+      } else {
+        this.slowRenderStreak = 0;
       }
       this.lastSoftRenderTime = performance.now();
       this.rafId = requestAnimationFrame(tick);
