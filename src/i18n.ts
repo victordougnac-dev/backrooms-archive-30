@@ -142,7 +142,7 @@ export interface UiStrings {
 const STRINGS: Record<LanguageCode, UiStrings> = {
   en: {
     kickerEdition: 'M.E.G. ARCHIVE TERMINAL // FOUND FOOTAGE EDITION',
-    gameTitle: 'BACKROOMS: ARCHIVE 30',
+    gameTitle: 'THE BACKROOMS',
     heroDesc:
       'Explore photorealistic Backrooms complexes across <strong>Level 0 – Level 30</strong>. Begin in <strong>Story Mode</strong> inside your rainy Los Angeles apartment, or roam freely as an immortal explorer with unlocked exits in <strong>Test Mode</strong>.',
     storyStartBtn: 'STORY MODE — NEW JOURNEY (RAINY L.A. PROLOGUE)',
@@ -289,7 +289,7 @@ const STRINGS: Record<LanguageCode, UiStrings> = {
   },
   sv: {
     kickerEdition: 'M.E.G. ARKIVTERMINAL // UPPHITTAD VIDEO',
-    gameTitle: 'BACKROOMS: ARKIV 30',
+    gameTitle: 'THE BACKROOMS',
     heroDesc:
       'Utforska enorma, verklighetstrogna Backrooms-komplex genom <strong>Nivå 0 – Nivå 30</strong>. Börja i <strong>Story Mode</strong> i din regniga studentlägenhet i Los Angeles eller hoppa fritt mellan alla nivåer som odödlig i <strong>Test Mode</strong>.',
     storyStartBtn: 'STORY MODE — NYTT SPEL (REGNIGA L.A. PROLOG)',

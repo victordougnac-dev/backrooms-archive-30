@@ -1325,7 +1325,7 @@ export class GameUI {
 
         <div class="title-stage">
           <div class="title-serial">M.E.G. ARCHIVE // RECOVERED TAPE</div>
-          <h1 class="scary-title">BACKROOMS</h1>
+          <h1 class="scary-title">THE BACKROOMS</h1>
           <div class="title-rule"></div>
           <p class="horror-subtitle">600 million square miles of randomly segmented empty rooms.</p>
 
@@ -2344,7 +2344,7 @@ export class GameUI {
     if (typeof navShare === 'function') {
       const shared = await withTimeout(
         navShare({
-          title: 'Backrooms: Archive 30 — Join My Private Lobby',
+          title: 'The Backrooms — Join My Private Lobby',
           text: `Enter Party Code ${roomCode} to explore the Backrooms together.`,
           url,
         }).then(() => true),
@@ -3798,7 +3798,7 @@ export class GameUI {
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
         <div class="menu-shell" style="max-width:640px; border-color:rgba(232, 185, 84, 0.55);">
-          <div class="menu-kicker">BACKROOMS: ARCHIVE 30 // CREDITS</div>
+          <div class="menu-kicker">THE BACKROOMS // CREDITS</div>
           <h2 class="menu-title" style="font-size:32px;">${t.creditsTitle}</h2>
           <div class="side-dossier" style="margin:14px 0; font-family:var(--font-mono); font-size:12px; line-height:1.7;">
             <div><strong>CAMPAIGN:</strong> Levels 0–30 (The Lobby → Poolrooms → Red Factory → Underwater Lab → White Infinity → Black Cathedral → The Last Room)</div>
