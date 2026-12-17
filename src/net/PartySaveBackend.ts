@@ -15,31 +15,17 @@ export interface AuthoritativePartySaveRecord {
 
 export function resolvePartySaveApiUrl(): string | null {
   const wsUrl = resolveDefaultCoopRelayUrl();
-  if (wsUrl) {
-    try {
-      const httpUrl = wsUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
-      const parsed = new URL(httpUrl);
-      parsed.pathname = '/api/party-save';
-      parsed.search = '';
-      parsed.hash = '';
-      return parsed.toString();
-    } catch {
-      // fall through
-    }
+  if (!wsUrl) return null;
+  try {
+    const httpUrl = wsUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+    const parsed = new URL(httpUrl);
+    parsed.pathname = '/api/party-save';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
   }
-  if (typeof window !== 'undefined' && window.location) {
-    const { protocol, host, hostname } = window.location;
-    if ((protocol === 'http:' || protocol === 'https:') && host) {
-      const isStaticPortal =
-        /(?:^|\.)crazygames\.(?:com|io|dev)$/i.test(hostname) ||
-        /(?:^|\.)crazygamescdn\.com$/i.test(hostname) ||
-        /(?:^|\.)1001juegos\.com$/i.test(hostname);
-      if (!isStaticPortal) {
-        return `${protocol}//${host}/api/party-save`;
-      }
-    }
-  }
-  return null;
 }
 
 export function buildPartyRecordFromSlot(slot: SaveSlotRecord): AuthoritativePartySaveRecord {

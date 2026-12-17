@@ -60,6 +60,7 @@ import {
   type CoopNetworkStatus,
   type CoopTransport,
 } from '../net/CoopTransport.ts';
+import { AutoCrossplayTransport } from '../net/AutoCrossplayTransport.ts';
 import { PlayerController } from './PlayerController.ts';
 import { PlayerViewModel } from './PlayerViewModel.ts';
 import { NoclipCutscene, type CutsceneStateSnapshot } from './NoclipCutscene.ts';
@@ -160,6 +161,7 @@ export class GameEngine {
   private coop: CoopSessionManager;
   private coopTransport: CompositeCoopTransport | null = null;
   private webrtcBridge: WebRTCPeerBridge | null = null;
+  private autoCrossplay: AutoCrossplayTransport | null = null;
   private remoteAvatars = new Map<string, HazmatAvatarRig>();
   private cleanupPlatformListener: (() => void) | null = null;
 
@@ -722,12 +724,23 @@ export class GameEngine {
     const bc = new BroadcastCoopTransport();
     const relayUrl = resolveDefaultCoopRelayUrl();
     const wsTr = relayUrl && typeof WebSocket !== 'undefined' ? new WebSocketCoopTransport(relayUrl) : null;
+    if (typeof WebSocket !== 'undefined') {
+      this.autoCrossplay = new AutoCrossplayTransport();
+    }
     if (typeof RTCPeerConnection !== 'undefined') {
       this.webrtcBridge = new WebRTCPeerBridge();
     }
     const transports: CoopTransport[] = [bc];
     if (wsTr) transports.push(wsTr);
+    if (this.autoCrossplay) transports.push(this.autoCrossplay);
     if (this.webrtcBridge) transports.push(this.webrtcBridge);
+    if (wsTr && this.autoCrossplay) {
+      const autoRef = this.autoCrossplay;
+      autoRef.setSuppressed(wsTr.getNetworkStatus().wsConnected);
+      wsTr.onStatusChange((st) => {
+        autoRef.setSuppressed(st.wsConnected);
+      });
+    }
     this.coopTransport = new CompositeCoopTransport(...transports);
     this.coop.attachTransport(this.coopTransport);
     this.coopTransport.onStatusChange(() => {
@@ -3981,6 +3994,7 @@ export class GameEngine {
     this.cleanupPlatformListener?.();
     this.cleanupInput?.();
     this.coop.leaveRoom(true);
+    this.coopTransport?.close();
     this.disposeCurrentLevel();
     clearBiomeMaterialCache();
     this.sound.stopAmbience();

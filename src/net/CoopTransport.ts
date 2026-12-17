@@ -41,10 +41,12 @@ export interface CoopTransport {
  */
 export function resolveDefaultCoopRelayUrl(): string | null {
   if (typeof window === 'undefined') return null;
+  let hasExplicitMqtt = false;
   try {
     const qs = new URLSearchParams(window.location.search);
     const param = qs.get('ws')?.trim();
     if (param && /^wss?:\/\//i.test(param)) return param;
+    hasExplicitMqtt = Boolean(qs.get('mqtt')?.trim());
   } catch {
     // ignore
   }
@@ -63,13 +65,17 @@ export function resolveDefaultCoopRelayUrl(): string | null {
   } catch {
     // ignore
   }
+  if (hasExplicitMqtt) return null;
   try {
     const { protocol, host, hostname } = window.location;
     if ((protocol === 'http:' || protocol === 'https:') && host) {
       const isStaticPortal =
         /(?:^|\.)crazygames\.(?:com|io|dev)$/i.test(hostname) ||
         /(?:^|\.)crazygamescdn\.com$/i.test(hostname) ||
-        /(?:^|\.)1001juegos\.com$/i.test(hostname);
+        /(?:^|\.)1001juegos\.com$/i.test(hostname) ||
+        /(?:^|\.)github\.io$/i.test(hostname) ||
+        /(?:^|\.)itch\.zone$/i.test(hostname) ||
+        /(?:^|\.)itch\.io$/i.test(hostname);
       if (!isStaticPortal) {
         const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
         return `${wsProto}//${host}/coop-ws`;
@@ -639,18 +645,41 @@ export class CompositeCoopTransport implements CoopTransport {
 
   getNetworkStatus(): CoopNetworkStatus {
     let wsStatus: CoopNetworkStatus | null = null;
+    let autoStatus: CoopNetworkStatus | null = null;
     let webrtcPeers = 0;
     for (const tr of this.transports) {
-      if (tr instanceof WebRTCPeerBridge) {
-        webrtcPeers += tr.getConnectedPeerCount();
-      } else if (tr.kind === 'websocket' && tr.getNetworkStatus) {
+      const maybePeerCounter = tr as CoopTransport & { getConnectedPeerCount?: () => number };
+      if (typeof maybePeerCounter.getConnectedPeerCount === 'function') {
+        webrtcPeers += maybePeerCounter.getConnectedPeerCount();
+      }
+      if (tr.kind === 'websocket' && tr.getNetworkStatus) {
         wsStatus = tr.getNetworkStatus();
+      } else if (tr.kind === 'webrtc' && !(tr instanceof WebRTCPeerBridge) && tr.getNetworkStatus) {
+        autoStatus = tr.getNetworkStatus();
       }
     }
-    if (wsStatus) {
+    if (wsStatus && wsStatus.wsConnected) {
       return {
         ...wsStatus,
         webrtcPeers,
+      };
+    }
+    if (autoStatus && (autoStatus.wsConnected || webrtcPeers > 0 || autoStatus.mode === 'connecting_ws')) {
+      return {
+        ...autoStatus,
+        webrtcPeers: Math.max(webrtcPeers, autoStatus.webrtcPeers),
+      };
+    }
+    if (wsStatus && wsStatus.wsUrl) {
+      return {
+        ...wsStatus,
+        webrtcPeers,
+      };
+    }
+    if (autoStatus) {
+      return {
+        ...autoStatus,
+        webrtcPeers: Math.max(webrtcPeers, autoStatus.webrtcPeers),
       };
     }
     return {

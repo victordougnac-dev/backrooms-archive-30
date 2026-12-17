@@ -2190,7 +2190,7 @@ export class GameUI {
             </div>
 
             <details style="font-family:var(--font-mono);font-size:10px;opacity:0.84;margin-top:4px;">
-              <summary style="cursor:pointer;">Cross-Device Join via WebRTC Offer Token (Optional Remote Relay)</summary>
+              <summary style="cursor:pointer;">Manual WebRTC Fallback Token (Only if auto-crossplay is blocked)</summary>
               <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
                 <textarea class="coop-input" id="join-rtc-token-box" rows="2" placeholder="Paste Host Offer token here..."></textarea>
                 <button class="btn btn-sm" id="btn-join-rtc-accept" type="button">ACCEPT OFFER → GENERATE ANSWER TOKEN</button>
@@ -2487,7 +2487,7 @@ export class GameUI {
             <div class="coop-card">
               <div class="lobby-status-strip">
                 <span id="coop-lobby-status">PLAYERS (${displayCount}/4)</span>
-                <span style="color:${net.wsConnected ? '#6ee7b7' : '#e5c678'};"><span class="net-dot ${net.wsConnected ? 'online' : 'fallback'}"></span>${net.wsConnected ? 'ONLINE' : 'LOCAL / P2P'}</span>
+                <span title="${net.label}" style="color:${net.wsConnected || net.webrtcPeers > 0 ? '#6ee7b7' : net.mode === 'connecting_ws' ? '#fbbf24' : '#e5c678'};"><span class="net-dot ${net.wsConnected || net.webrtcPeers > 0 ? 'online' : 'fallback'}"></span>${net.wsConnected || net.webrtcPeers > 0 ? 'CROSSPLAY ONLINE' : net.mode === 'connecting_ws' ? 'CONNECTING...' : 'LOCAL / P2P'}</span>
               </div>
 
               <div class="coop-roster">

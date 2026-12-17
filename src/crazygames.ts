@@ -316,9 +316,15 @@ class CrazyGamesBridge {
     return this.cachedUsername;
   }
 
+  private canReadSdkSync(): boolean {
+    if (this.sdkReady) return true;
+    const sdk = typeof window !== 'undefined' ? window.CrazyGames?.SDK : undefined;
+    return Boolean(sdk && typeof sdk.init !== 'function');
+  }
+
   isMobileOrTablet(): boolean {
     try {
-      const sdkType = window.CrazyGames?.SDK?.user?.systemInfo?.device?.type;
+      const sdkType = this.canReadSdkSync() ? window.CrazyGames?.SDK?.user?.systemInfo?.device?.type : undefined;
       if (sdkType === 'mobile' || sdkType === 'tablet') return true;
       if (sdkType === 'desktop') return false;
       const ua = navigator.userAgent ?? '';
@@ -391,22 +397,24 @@ class CrazyGamesBridge {
     } catch {
       // ignore
     }
-    try {
-      const sdkParams = window.CrazyGames?.SDK?.game?.inviteParams;
-      if (sdkParams && typeof sdkParams === 'object') {
-        for (const [k, v] of Object.entries(sdkParams)) {
-          if (v !== undefined && v !== null) merged[k] = String(v);
+    if (this.canReadSdkSync()) {
+      try {
+        const sdkParams = window.CrazyGames?.SDK?.game?.inviteParams;
+        if (sdkParams && typeof sdkParams === 'object') {
+          for (const [k, v] of Object.entries(sdkParams)) {
+            if (v !== undefined && v !== null) merged[k] = String(v);
+          }
         }
-      }
-      const getParam = window.CrazyGames?.SDK?.game?.getInviteParam;
-      if (typeof getParam === 'function') {
-        for (const key of ['room', 'roomId', 'roomName']) {
-          const val = getParam(key);
-          if (val) merged[key] = String(val);
+        const getParam = window.CrazyGames?.SDK?.game?.getInviteParam;
+        if (typeof getParam === 'function') {
+          for (const key of ['room', 'roomId', 'roomName']) {
+            const val = getParam(key);
+            if (val) merged[key] = String(val);
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     return merged;
   }
@@ -421,7 +429,7 @@ class CrazyGamesBridge {
   /** Strictly reads the official CrazyGames SDK v3 `game.isInstantMultiplayer` flag. */
   isInstantMultiplayer(): boolean {
     try {
-      return Boolean(window.CrazyGames?.SDK?.game?.isInstantMultiplayer);
+      return Boolean(this.canReadSdkSync() && window.CrazyGames?.SDK?.game?.isInstantMultiplayer);
     } catch {
       return false;
     }
