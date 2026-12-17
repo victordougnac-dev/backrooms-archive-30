@@ -159,7 +159,6 @@ export class GameUI {
   private touchMapBtn!: HTMLButtonElement;
   private touchPingBtn!: HTMLButtonElement;
   private touchSkipBtn!: HTMLButtonElement;
-  private touchFsBtn!: HTMLButtonElement;
   private portraitGateEl!: HTMLDivElement;
 
   private pendingNextLevelId = 1;
@@ -406,7 +405,6 @@ export class GameUI {
     this.touchLayer.innerHTML = `
       <div class="touch-top-bar">
         <button class="touch-btn touch-btn-menu" id="t-pause" type="button">${t.touchMenu}</button>
-        <button class="touch-btn touch-btn-menu touch-btn-fs" id="t-fullscreen" type="button" aria-label="Toggle Fullscreen">⛶ FULL</button>
       </div>
       <div class="touch-cutscene-bar hidden" id="touch-cutscene-bar">
         <button class="touch-btn touch-btn-primary touch-btn-skip" id="t-skip-cutscene" type="button">SKIP INTRO >></button>
@@ -439,8 +437,8 @@ export class GameUI {
           Turn your phone sideways to play. Mobile Backrooms playback requires horizontal landscape orientation.
         </p>
         <button class="btn btn-primary portrait-gate-btn" id="btn-mobile-landscape-fs" type="button">
-          <span>ENTER LANDSCAPE FULLSCREEN</span>
-          <span class="btn-tag">⛶</span>
+          <span>LOCK LANDSCAPE ORIENTATION</span>
+          <span class="btn-tag">↻</span>
         </button>
       </div>
     `;
@@ -564,7 +562,6 @@ export class GameUI {
     this.touchMapBtn = this.touchLayer.querySelector('#t-map')!;
     this.touchPingBtn = this.touchLayer.querySelector('#t-ping')!;
     this.touchSkipBtn = this.touchLayer.querySelector('#t-skip-cutscene')!;
-    this.touchFsBtn = this.touchLayer.querySelector('#t-fullscreen')!;
 
     this.setupTouchEvents();
   }
@@ -603,9 +600,6 @@ export class GameUI {
     }
 
     this.touchLayer.classList.toggle('hidden', !this.touchEnabled || needsLandscape || this.overlay !== 'hud');
-    if (this.touchFsBtn) {
-      this.touchFsBtn.textContent = document.fullscreenElement ? '⛶ EXIT' : '⛶ FULL';
-    }
   }
 
   refreshPlatformDeviceState(): void {
@@ -783,14 +777,6 @@ export class GameUI {
     });
     bindMobileTap(this.touchSkipBtn, () => {
       this.engine.skipCutscene();
-    });
-    bindMobileTap(this.touchFsBtn, () => {
-      if (document.fullscreenElement) {
-        void document.exitFullscreen?.().catch(() => {});
-      } else {
-        void crazyGames.tryLockLandscapeFullscreen();
-      }
-      window.setTimeout(() => this.syncAutoTouchMode(), 150);
     });
     bindMobileTap(this.touchLayer.querySelector('#t-pause'), () => {
       this.engine.setMode('paused');
@@ -1334,6 +1320,9 @@ export class GameUI {
               <span class="horror-btn-label">PARTY</span>
             </button>
           </nav>
+          <div style="margin-top:14px;display:flex;gap:14px;flex-wrap:wrap;">
+            <button class="quiet-link" id="btn-main-hub" type="button">SAVED GAMES & SETTINGS</button>
+          </div>
         </div>
 
         <div class="title-corner-stamp">ARCHIVE EDITION</div>
@@ -1352,13 +1341,21 @@ export class GameUI {
         if (this.engine.getCoopState().active) {
           this.engine.leaveCoopRoom();
         }
-        const hasContinue =
-          loadSoloSaveSlots().length > 0 ||
-          loadPartySaveSlots().length > 0 ||
-          this.save.highestUnlocked > 1 ||
-          this.save.currentLevel > 1;
-        if (hasContinue) {
-          this.showPlayScreen();
+        const soloSlots = loadSoloSaveSlots();
+        const latestSolo =
+          soloSlots.find((s) => s.slotId === this.save.activeSlotId) ?? soloSlots[0] ?? null;
+        if (latestSolo) {
+          this.applySaveSlotToActive(latestSolo);
+          this.save.playMode = latestSolo.saveData.playMode;
+          this.save.difficulty = latestSolo.saveData.difficulty;
+          this.engine.resetRunTimer();
+          this.setOverlayMode('hud');
+          const targetLvl = Math.max(0, Math.min(30, latestSolo.saveData.currentLevel));
+          const cp =
+            latestSolo.checkpoint && latestSolo.checkpoint.levelId === targetLvl
+              ? latestSolo.checkpoint
+              : null;
+          this.engine.startLevel(targetLvl, false, false, cp?.levelSeed, cp);
           return;
         }
         this.save.playMode = 'story';
@@ -1384,6 +1381,13 @@ export class GameUI {
       this.pendingSaveHostSlot = null;
       this.selectedCoopStartLevel = 0;
       this.showCoopLobby();
+    });
+
+    this.modalHost.querySelector('#btn-main-hub')?.addEventListener('click', () => {
+      if (navigating) return;
+      navigating = true;
+      this.returnToAfterModal = 'title';
+      this.showPlayScreen();
     });
   }
 

@@ -72,6 +72,7 @@ class CrazyGamesBridge {
   private initialized = false;
   private sdkReady = false;
   private activeGameplay = false;
+  private hasEverStartedGameplay = false;
   private desiredGameplay: 'start' | 'stop' | null = null;
   private muteAudio = false;
   private disableChat = false;
@@ -248,7 +249,7 @@ class CrazyGamesBridge {
     if (this.desiredGameplay === 'start') {
       this.activeGameplay = false;
       this.gameplayStart();
-    } else if (this.desiredGameplay === 'stop') {
+    } else if (this.desiredGameplay === 'stop' && this.hasEverStartedGameplay) {
       this.activeGameplay = true;
       this.gameplayStop();
     }
@@ -345,19 +346,21 @@ class CrazyGamesBridge {
 
   async tryLockLandscapeFullscreen(): Promise<void> {
     if (typeof document === 'undefined') return;
-    try {
-      const el = document.documentElement as HTMLElement & {
-        webkitRequestFullscreen?: () => Promise<void> | void;
-      };
-      if (!document.fullscreenElement) {
-        if (typeof el.requestFullscreen === 'function') {
-          await el.requestFullscreen().catch(() => {});
-        } else if (typeof el.webkitRequestFullscreen === 'function') {
-          el.webkitRequestFullscreen();
+    if (!this.isOnCrazyGamesHost() && !this.sdkReady) {
+      try {
+        const el = document.documentElement as HTMLElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        };
+        if (!document.fullscreenElement) {
+          if (typeof el.requestFullscreen === 'function') {
+            await el.requestFullscreen().catch(() => {});
+          } else if (typeof el.webkitRequestFullscreen === 'function') {
+            el.webkitRequestFullscreen();
+          }
         }
+      } catch {
+        // Ignore fullscreen denial
       }
-    } catch {
-      // Ignore fullscreen denial
     }
     try {
       const orientation = window.screen?.orientation as
@@ -633,6 +636,7 @@ class CrazyGamesBridge {
     this.activeGameplay = true;
     if (!this.sdkReady) return;
     try {
+      this.hasEverStartedGameplay = true;
       window.CrazyGames?.SDK?.game?.gameplayStart?.();
     } catch {
       // ignore
@@ -643,7 +647,7 @@ class CrazyGamesBridge {
     this.desiredGameplay = 'stop';
     if (!this.activeGameplay) return;
     this.activeGameplay = false;
-    if (!this.sdkReady) return;
+    if (!this.sdkReady || !this.hasEverStartedGameplay) return;
     try {
       window.CrazyGames?.SDK?.game?.gameplayStop?.();
     } catch {
