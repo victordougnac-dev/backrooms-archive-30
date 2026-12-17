@@ -17,6 +17,12 @@ export const MAX_COOP_PLAYERS = 4;
 export type RadioPingKind = 'follow' | 'objective' | 'danger' | 'need_help';
 export type EndingEventStage = 'bliss_enter_house' | 'epilogue_unease' | 'epilogue_reveal' | 'victory_open';
 
+export interface PendingTransitionState {
+  completedLevelId: number;
+  destinationLevelId: number;
+  elapsed: number;
+}
+
 export interface CoopPingEvent {
   fromId: string;
   fromName: string;
@@ -65,6 +71,7 @@ export interface CoopSessionCallbacks {
     playMode: GamePlayMode,
     options?: { playFallCutscene?: boolean; savedCheckpoint?: LevelCheckpointState | null },
   ) => void;
+  onPendingTransition?: (state: PendingTransitionState | null) => void;
   onAllPlayersLevelLoaded?: (levelId: number) => void;
   onPickupCollected?: (pickupId: string, collectorId: string, kind: PickupEntity['kind'], sharedFusesTotal: number) => void;
   onDoorChanged?: (door: CoopSharedDoorState) => void;
@@ -132,7 +139,7 @@ export function generateRoomCode(): string {
 type PacketPayload =
   | { kind: 'join_req'; player: CoopPlayerState }
   | { kind: 'join_ack'; accepted: true; snapshot: FullRoomSnapshot }
-  | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' | 'ROOM_CLOSED' | 'GAME_IN_PROGRESS' | 'TRANSPORT_UNAVAILABLE' }
+  | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' | 'ROOM_CLOSED' | 'TRANSPORT_UNAVAILABLE' }
   | { kind: 'profile_update'; id: string; name: string; suitColor: SuitColorId }
   | { kind: 'ready_toggle'; id: string; ready: boolean }
   | { kind: 'roster_sync'; rosterVersion: number; players: CoopPlayerState[]; hostId: string; inLobby: boolean }
@@ -155,6 +162,7 @@ type PacketPayload =
       playFallCutscene?: boolean;
       savedCheckpoint?: LevelCheckpointState | null;
     }
+  | { kind: 'level_complete_sync'; transition: PendingTransitionState | null }
   | { kind: 'level_loaded'; levelId: number }
   | { kind: 'level_all_ready'; levelId: number }
   | { kind: 'return_to_lobby' }
@@ -187,6 +195,7 @@ interface FullRoomSnapshot {
   consolesUnlocked: boolean;
   entities: EntitySnapshot[];
   savedCheckpoint?: LevelCheckpointState | null;
+  pendingTransition?: PendingTransitionState | null;
 }
 
 export class CoopSessionManager {
@@ -215,6 +224,7 @@ export class CoopSessionManager {
   private consolesUnlocked = false;
   private lastEntities: EntitySnapshot[] = [];
   private savedCheckpoint: LevelCheckpointState | null = null;
+  private pendingTransition: PendingTransitionState | null = null;
   private readyLevelLoadedIds = new Set<string>();
 
   private nextSeq = 1;
@@ -541,6 +551,7 @@ export class CoopSessionManager {
       opts?.playFallCutscene ?? (safeLevelId <= 0 && !preserveCp);
 
     this.inLobby = false;
+    this.pendingTransition = null;
     this.levelId = safeLevelId;
     this.playMode = playMode;
     this.levelSeed = levelSeed ?? ((Date.now() & 0xffff) || 42);
@@ -583,6 +594,16 @@ export class CoopSessionManager {
     }
   }
 
+  getPendingTransition(): PendingTransitionState | null {
+    return this.pendingTransition ? { ...this.pendingTransition } : null;
+  }
+
+  setPendingTransition(state: PendingTransitionState | null): void {
+    if (!this.active || !this.isHost()) return;
+    this.pendingTransition = state ? { ...state } : null;
+    this.send({ kind: 'level_complete_sync', transition: this.pendingTransition }, 'reliable');
+  }
+
   /**
    * Returns all connected squad members back into the shared Private Party Lobby
    * without closing or recreating the room (preserves CrazyGames room & party membership).
@@ -590,6 +611,7 @@ export class CoopSessionManager {
   returnToLobby(): boolean {
     if (!this.active || !this.isHost()) return false;
     this.inLobby = true;
+    this.pendingTransition = null;
     this.savedCheckpoint = null;
     this.readyLevelLoadedIds.clear();
     this.resetLevelSharedObjects();
@@ -825,22 +847,33 @@ export class CoopSessionManager {
     const clientTimeoutMs = this.inLobby ? 80000 : 16000;
     if (!this.isHost()) {
       if (this.pendingJoinResolve === null && nowMs - this.lastHostHeartbeatMs > hostTimeoutMs && this.getConnectedPlayers().length > 1) {
-        const oldHost = this.players.get(this.hostId);
-        if (oldHost) oldHost.connected = false;
+        this.players.delete(this.hostId);
+        this.remotes.delete(this.hostId);
+        this.readyLevelLoadedIds.delete(this.hostId);
+        this.lastSeenPeerMs.delete(this.hostId);
         this.electDeterministicHost();
       }
     } else {
-      // Host detects unresponsive client
-      let anyDropped = false;
+      // Host detects unresponsive client and frees its slot immediately (zero reservation)
+      const timedOutIds: string[] = [];
       for (const p of this.players.values()) {
         if (p.id === this.localId || !p.connected) continue;
         const seen = this.lastSeenPeerMs.get(p.id) ?? nowMs;
         if (nowMs - seen > clientTimeoutMs) {
-          p.connected = false;
-          anyDropped = true;
+          timedOutIds.push(p.id);
         }
       }
-      if (anyDropped) {
+      if (timedOutIds.length > 0) {
+        for (const id of timedOutIds) {
+          const dropped = this.players.get(id);
+          this.players.delete(id);
+          this.remotes.delete(id);
+          this.readyLevelLoadedIds.delete(id);
+          this.lastSeenPeerMs.delete(id);
+          if (dropped) {
+            this.callbacks.onStatusMessage?.(`${dropped.name} timed out — slot opened`);
+          }
+        }
         this.rosterVersion += 1;
         this.broadcastRoster();
         this.callbacks.onRosterChanged?.();
@@ -1051,10 +1084,8 @@ export class CoopSessionManager {
       case 'join_req': {
         if (!this.isHost()) return;
         const existing = this.players.get(p.player.id);
-        if (existing) {
-          // Graceful reconnect reclaiming slot & current session state
-          const wasConnected = existing.connected;
-          existing.connected = true;
+        if (existing && existing.connected) {
+          // Idempotent duplicate join handshake from an already connected member
           existing.name = p.player.name;
           existing.suitColor = p.player.suitColor;
           this.lastSeenPeerMs.set(existing.id, Date.now());
@@ -1066,17 +1097,16 @@ export class CoopSessionManager {
           );
           this.broadcastRoster();
           this.callbacks.onRosterChanged?.();
-          if (!wasConnected) {
-            this.callbacks.onStatusMessage?.(`${existing.name} reconnected`);
-          }
           return;
+        }
+        if (existing && !existing.connected) {
+          // Returning disconnected players receive no reservation and follow open-slot capacity rules
+          this.players.delete(existing.id);
+          this.remotes.delete(existing.id);
+          this.readyLevelLoadedIds.delete(existing.id);
         }
 
         const connectedCount = this.getPlayerCount();
-        if (!this.inLobby) {
-          this.send({ kind: 'join_reject', reason: 'GAME_IN_PROGRESS' }, 'reliable', p.player.id);
-          return;
-        }
         if (connectedCount >= MAX_COOP_PLAYERS) {
           this.send({ kind: 'join_reject', reason: 'ROOM_FULL' }, 'reliable', p.player.id);
           return;
@@ -1092,19 +1122,24 @@ export class CoopSessionManager {
           this.send({ kind: 'join_reject', reason: 'ROOM_FULL' }, 'reliable', p.player.id);
           return;
         }
-        // Evict stale disconnected placeholder previously holding this recycled slot
+        // Evict any disconnected placeholder previously holding this recycled slot
         for (const [oldId, oldPlayer] of this.players.entries()) {
-          if (!oldPlayer.connected && oldPlayer.slotIndex === slot) {
+          if (!oldPlayer.connected) {
             this.players.delete(oldId);
             this.remotes.delete(oldId);
           }
         }
 
+        const maxHp = this.playMode === 'test' ? 5 : 3;
         const joined: CoopPlayerState = {
           ...p.player,
           slotIndex: slot,
           isHost: false,
           connected: true,
+          ready: !this.inLobby,
+          downed: false,
+          health: maxHp,
+          maxHealth: maxHp,
         };
         this.players.set(joined.id, joined);
         this.lastSeenPeerMs.set(joined.id, Date.now());
@@ -1118,7 +1153,9 @@ export class CoopSessionManager {
         );
         this.broadcastRoster();
         this.callbacks.onRosterChanged?.();
-        this.callbacks.onStatusMessage?.(`${joined.name} joined the squad`);
+        this.callbacks.onStatusMessage?.(
+          this.inLobby ? `${joined.name} joined the squad` : `${joined.name} deployed mid-run`,
+        );
         break;
       }
 
@@ -1132,6 +1169,9 @@ export class CoopSessionManager {
             playFallCutscene: false,
             savedCheckpoint: p.snapshot.savedCheckpoint ?? null,
           });
+          if (p.snapshot.pendingTransition) {
+            this.callbacks.onPendingTransition?.({ ...p.snapshot.pendingTransition });
+          }
         }
         const resolve = this.pendingJoinResolve;
         this.pendingJoinResolve = null;
@@ -1312,6 +1352,7 @@ export class CoopSessionManager {
       case 'level_transition': {
         if (this.isHost()) return;
         this.inLobby = false;
+        this.pendingTransition = null;
         this.levelId = p.levelId;
         this.levelSeed = p.levelSeed;
         this.playMode = p.playMode;
@@ -1334,6 +1375,13 @@ export class CoopSessionManager {
           playFallCutscene: p.playFallCutscene,
           savedCheckpoint: p.savedCheckpoint ?? null,
         });
+        break;
+      }
+
+      case 'level_complete_sync': {
+        if (this.isHost()) return;
+        this.pendingTransition = p.transition ? { ...p.transition } : null;
+        this.callbacks.onPendingTransition?.(this.pendingTransition);
         break;
       }
 
@@ -1360,6 +1408,7 @@ export class CoopSessionManager {
       case 'return_to_lobby': {
         if (this.isHost()) return;
         this.inLobby = true;
+        this.pendingTransition = null;
         this.savedCheckpoint = null;
         this.readyLevelLoadedIds.clear();
         this.resetLevelSharedObjects();
@@ -1447,8 +1496,11 @@ export class CoopSessionManager {
       case 'peer_leave': {
         const left = this.players.get(env.senderId);
         if (left) {
-          left.connected = false;
-          this.callbacks.onStatusMessage?.(`${left.name} disconnected`);
+          this.players.delete(env.senderId);
+          this.remotes.delete(env.senderId);
+          this.readyLevelLoadedIds.delete(env.senderId);
+          this.lastSeenPeerMs.delete(env.senderId);
+          this.callbacks.onStatusMessage?.(`${left.name} left — slot opened`);
         }
         if (env.senderId === this.hostId) {
           this.electDeterministicHost();
@@ -1528,21 +1580,27 @@ export class CoopSessionManager {
   }
 
   private makeFullSnapshot(): FullRoomSnapshot {
-    const me = this.players.get(this.hostId) ?? this.players.get(this.localId);
+    const alive = this.getConnectedPlayers();
+    const anchor =
+      alive.find((p) => p.id === this.hostId && !p.downed) ??
+      alive.find((p) => !p.downed) ??
+      this.players.get(this.hostId) ??
+      this.players.get(this.localId);
+    const defaultMaxHp = this.playMode === 'test' ? 5 : 3;
     let cp: LevelCheckpointState | null = this.savedCheckpoint ? { ...this.savedCheckpoint } : null;
     if (!this.inLobby) {
       cp = {
         levelId: this.levelId,
         levelSeed: this.levelSeed,
-        playerX: cp?.playerX ?? me?.x ?? 0,
-        playerY: cp?.playerY ?? me?.y ?? 0,
-        playerZ: cp?.playerZ ?? me?.z ?? 0,
-        playerYaw: cp?.playerYaw ?? me?.yaw ?? 0,
-        health: cp?.health ?? me?.health ?? (this.playMode === 'test' ? 5 : 3),
-        stamina: cp?.stamina ?? 100,
-        sanity: cp?.sanity ?? 100,
-        battery: cp?.battery ?? 100,
-        flashlightOn: cp?.flashlightOn ?? me?.flashlightOn ?? true,
+        playerX: anchor?.x ?? cp?.playerX ?? 0,
+        playerY: anchor?.y ?? cp?.playerY ?? 0,
+        playerZ: anchor?.z ?? cp?.playerZ ?? 0,
+        playerYaw: anchor?.yaw ?? cp?.playerYaw ?? 0,
+        health: defaultMaxHp,
+        stamina: 100,
+        sanity: 100,
+        battery: 100,
+        flashlightOn: true,
         collectedIds: Array.from(this.collectedIds),
         fusesCollected: this.fusesCollected,
         valveActivated: this.valveActivated,
@@ -1569,6 +1627,7 @@ export class CoopSessionManager {
       consolesUnlocked: this.consolesUnlocked,
       entities: this.lastEntities,
       savedCheckpoint: cp,
+      pendingTransition: this.pendingTransition ? { ...this.pendingTransition } : null,
     };
   }
 
@@ -1593,6 +1652,7 @@ export class CoopSessionManager {
     this.levelSeed = snap.levelSeed;
     this.playMode = snap.playMode;
     this.savedCheckpoint = snap.savedCheckpoint ? { ...snap.savedCheckpoint } : null;
+    this.pendingTransition = snap.pendingTransition ? { ...snap.pendingTransition } : null;
     if (snap.rosterVersion >= this.lastAppliedRosterVersion) {
       this.hostId = snap.hostId;
       this.inLobby = snap.inLobby;
@@ -1637,6 +1697,7 @@ export class CoopSessionManager {
     this.rosterVersion = 0;
     this.lastAppliedRosterVersion = -1;
     this.savedCheckpoint = null;
+    this.pendingTransition = null;
     this.readyLevelLoadedIds.clear();
     this.players.clear();
     this.remotes.clear();

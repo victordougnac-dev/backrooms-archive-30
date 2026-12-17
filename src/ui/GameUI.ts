@@ -3,7 +3,7 @@ import type { GameEngine, HudSnapshot } from '../game/GameEngine.ts';
 import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
 import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
 import { LEVELS_DATA, getLevelDefinition } from '../levels/levelsData.ts';
-import { isValidPartyCode, normalizePartyCode } from '../net/CoopSessionManager.ts';
+import { isValidPartyCode, normalizePartyCode, type PendingTransitionState } from '../net/CoopSessionManager.ts';
 import { loadAuthoritativePartyState, saveAuthoritativePartyState } from '../net/PartySaveBackend.ts';
 import {
   createDefaultSave,
@@ -1671,9 +1671,17 @@ export class GameUI {
 
   refreshCoopState(): void {
     const coop = this.engine.getCoopState();
-    if (coop.active && !coop.inLobby && (this.overlay === 'coop' || this.overlay === 'transition' || this.overlay === 'connecting_party')) {
-      this.setOverlayMode('hud');
-      return;
+    const pendingTransition = this.engine.getCoopPendingTransition();
+    if (coop.active && !coop.inLobby) {
+      if (pendingTransition) {
+        if (this.overlay === 'connecting_party' || this.overlay === 'coop' || this.overlay === 'join_party') {
+          this.handleCoopTransitionSync(pendingTransition);
+          return;
+        }
+      } else if (this.overlay === 'coop' || this.overlay === 'transition' || this.overlay === 'connecting_party') {
+        this.setOverlayMode('hud');
+        return;
+      }
     }
     if (this.overlay === 'coop') {
       const focusedId = document.activeElement instanceof HTMLElement ? document.activeElement.id : '';
@@ -1684,15 +1692,24 @@ export class GameUI {
     }
   }
 
+  handleCoopTransitionSync(state: PendingTransitionState | null): void {
+    if (!state) {
+      if (this.overlay === 'transition' || this.overlay === 'connecting_party') {
+        this.setOverlayMode('hud');
+      }
+      return;
+    }
+    this.engine.setMode('transition');
+    this.pendingNextLevelId = state.destinationLevelId;
+    this.showLevelComplete(state.completedLevelId, state.elapsed, state.destinationLevelId);
+  }
+
   private formatJoinFailure(reason: string | undefined, code: string): string {
     if (reason === 'INVALID_CODE') {
       return 'Invalid Party Code or Invite Link — expected a 4 to 8 character room code.';
     }
     if (reason === 'ROOM_FULL') {
       return `Private lobby "${code}" is FULL (maximum 4/4 players reached).`;
-    }
-    if (reason === 'GAME_IN_PROGRESS') {
-      return `Private lobby "${code}" has already entered the Backrooms and is closed to new players.`;
     }
     if (reason === 'ROOM_CLOSED') {
       return `Private lobby "${code}" has closed or ended.`;
@@ -1830,9 +1847,14 @@ export class GameUI {
     if (res.ok) {
       this.joinErrorMsg = '';
       this.coopLobbyError = '';
-      this.showNotification(`Joined private lobby ${clean}`);
+      this.showNotification(`Joined party ${clean}`);
       if (!this.engine.getCoopState().inLobby) {
-        this.setOverlayMode('hud');
+        const pending = this.engine.getCoopPendingTransition();
+        if (pending) {
+          this.handleCoopTransitionSync(pending);
+        } else {
+          this.setOverlayMode('hud');
+        }
       } else {
         this.showCoopLobby();
       }
@@ -1973,13 +1995,18 @@ export class GameUI {
         this.save.suitColor ?? 'yellow',
       );
       this.joinPending = false;
-      if (this.overlay !== 'join_party') return;
+      if (this.overlay !== 'join_party' && this.overlay !== 'transition') return;
 
       if (res.ok) {
         this.joinErrorMsg = '';
         this.showNotification(`Connected to Party ${normalized}`);
         if (!this.engine.getCoopState().inLobby) {
-          this.setOverlayMode('hud');
+          const pending = this.engine.getCoopPendingTransition();
+          if (pending) {
+            this.handleCoopTransitionSync(pending);
+          } else {
+            this.setOverlayMode('hud');
+          }
         } else {
           this.showCoopLobby();
         }
@@ -3192,6 +3219,14 @@ export class GameUI {
               <span class="btn-tag">PLAY ►</span>
             </button>
             ${
+              coop.active && coop.players.filter((p) => p.connected).length < 4
+                ? `<button class="btn" id="btn-pause-invite" type="button">
+                    <span>INVITE FRIENDS</span>
+                    <span class="btn-tag">OPEN SLOT (${coop.players.filter((p) => p.connected).length}/4)</span>
+                  </button>`
+                : ''
+            }
+            ${
               coop.active && coop.isHost
                 ? `<button class="btn" id="btn-pause-lobby" type="button">
                     <span>RETURN TO PARTY LOBBY</span>
@@ -3208,6 +3243,7 @@ export class GameUI {
               <span class="btn-tag">EJECT</span>
             </button>
           </div>
+          <div id="coop-invite-feedback" class="lobby-feedback hidden" style="margin-top:10px;"></div>
 
           <div class="pause-secondary-links">
             ${canHostReset ? `<button class="quiet-link" id="btn-restart-lvl" type="button">${t.restartBtn}</button>` : ''}
@@ -3219,6 +3255,9 @@ export class GameUI {
     this.modalHost.querySelector('#btn-resume')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
       this.engine.setMode('playing');
+    });
+    this.modalHost.querySelector('#btn-pause-invite')?.addEventListener('click', () => {
+      void this.shareOrCopyInviteLink(coop.roomCode);
     });
     this.modalHost.querySelector('#btn-pause-lobby')?.addEventListener('click', () => {
       this.persistActiveSave();
@@ -3245,7 +3284,7 @@ export class GameUI {
     });
   }
 
-  showLevelComplete(completedId: number, elapsed: number): void {
+  showLevelComplete(completedId: number, elapsed: number, destinationLevelIdOverride?: number): void {
     this.lastClearedTime = elapsed;
     const t = getUiStrings(this.settings.language);
 
@@ -3296,7 +3335,10 @@ export class GameUI {
       this.save.completedLevels.push(completedId);
     }
 
-    if (completedId >= 30) {
+    const coop = this.engine.getCoopState();
+    const isClientWaiting = coop.active && !coop.isHost;
+
+    if (completedId >= 30 && !isClientWaiting) {
       this.save.totalEscapes += 1;
       const runTotal = this.engine.getRunElapsed();
       if (this.save.bestRunSeconds === null || runTotal < this.save.bestRunSeconds) {
@@ -3309,15 +3351,15 @@ export class GameUI {
       return;
     }
 
-    this.pendingNextLevelId = completedId + 1;
-    this.save.highestUnlocked = Math.max(this.save.highestUnlocked, this.pendingNextLevelId);
-    this.save.currentLevel = this.pendingNextLevelId;
+    this.pendingNextLevelId = destinationLevelIdOverride ?? (completedId >= 30 ? -4 : completedId + 1);
+    if (this.pendingNextLevelId >= 0) {
+      this.save.highestUnlocked = Math.max(this.save.highestUnlocked, this.pendingNextLevelId);
+      this.save.currentLevel = this.pendingNextLevelId;
+    }
     this.persistActiveSave();
 
     const clearedDef = getLevelDefinition(completedId);
     const nextDef = getLevelDefinition(this.pendingNextLevelId);
-    const coop = this.engine.getCoopState();
-    const isClientWaiting = coop.active && !coop.isHost;
 
     this.setOverlayMode('transition');
     this.modalHost.innerHTML = `

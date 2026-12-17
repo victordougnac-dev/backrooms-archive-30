@@ -47,6 +47,7 @@ import {
   CoopSessionManager,
   MAX_COOP_PLAYERS,
   computePlayerAnimSeed,
+  type PendingTransitionState,
   type RadioPingKind,
 } from '../net/CoopSessionManager.ts';
 import {
@@ -130,6 +131,7 @@ export interface EngineCallbacks {
   onNotification: (msg: string) => void;
   onSaveChanged: () => void;
   onCoopStateChanged?: () => void;
+  onCoopTransitionSync?: (state: PendingTransitionState | null) => void;
   onReturnToLobbyRequested?: () => void;
 }
 
@@ -414,7 +416,11 @@ export class GameEngine {
         const shouldFall = Boolean(options?.playFallCutscene) && !cp;
         this.startLevel(lvlId, lvlId > 0 && !cp, shouldFall, levelSeed, cp);
         this.coop.markLocalLevelReady(lvlId);
+        this.callbacks.onCoopTransitionSync?.(null);
         this.callbacks.onCoopStateChanged?.();
+      },
+      onPendingTransition: (state) => {
+        this.callbacks.onCoopTransitionSync?.(state);
       },
       onPickupCollected: (pickupId, collectorId, kind, sharedFuses) => {
         if (!this.built) return;
@@ -668,7 +674,7 @@ export class GameEngine {
       return;
     }
     const count = this.coop.getConnectedPlayers().length;
-    const isJoinable = this.coop.isInLobby() && count < MAX_COOP_PLAYERS;
+    const isJoinable = count < MAX_COOP_PLAYERS;
     crazyGames.updateRoomState({
       roomId: code,
       isJoinable,
@@ -812,6 +818,10 @@ export class GameEngine {
       webrtcPeerCount: this.webrtcBridge?.getConnectedPeerCount() ?? 0,
       networkStatus: this.getCoopNetworkStatus(),
     };
+  }
+
+  getCoopPendingTransition(): PendingTransitionState | null {
+    return this.coop.getPendingTransition();
   }
 
   sendCoopRadioPing(kind: RadioPingKind): void {
@@ -1231,24 +1241,13 @@ export class GameEngine {
       this.unlockLevelExitVisuals();
     }
 
-    // Restore pose safely (with slot spacing in co-op) if valid & non-colliding
+    // Restore pose safely near active group anchor (multi-ring obstacle/wall/elevation check)
     const slotIdx = this.coop.isActive() ? (this.coop.getLocalState()?.slotIndex ?? 0) : 0;
-    const offsetAngle = slotIdx * 1.4;
-    const offsetDist = slotIdx === 0 ? 0 : 0.78;
-    const tx = cp.playerX + Math.cos(offsetAngle) * offsetDist;
-    const tz = cp.playerZ + Math.sin(offsetAngle) * offsetDist;
-    const safeSingle = !this.player.isBlocked(cp.playerX, cp.playerZ, this.built.data, 0.36);
-    if (slotIdx > 0 && !this.player.isBlocked(tx, tz, this.built.data, 0.36)) {
-      this.player.x = tx;
-      this.player.z = tz;
-      this.player.yaw = cp.playerYaw;
-      this.player.snapGroundHeight(this.built.data.sampleFloorHeight(tx, tz));
-    } else if (safeSingle) {
-      this.player.x = cp.playerX;
-      this.player.z = cp.playerZ;
-      this.player.yaw = cp.playerYaw;
-      this.player.snapGroundHeight(cp.playerY);
-    }
+    const safeSpawn = this.findSafeSpawnNearGroup(cp.playerX, cp.playerY, cp.playerZ, this.built.data, slotIdx);
+    this.player.x = safeSpawn.x;
+    this.player.z = safeSpawn.z;
+    this.player.yaw = cp.playerYaw;
+    this.player.snapGroundHeight(safeSpawn.y);
 
     if (!this.coop.isActive()) {
       this.player.health = Math.max(1, Math.min(this.player.maxHealth, cp.health));
@@ -1259,6 +1258,32 @@ export class GameEngine {
     }
     this.prevX = this.player.x;
     this.prevZ = this.player.z;
+  }
+
+  private findSafeSpawnNearGroup(
+    anchorX: number,
+    anchorY: number,
+    anchorZ: number,
+    data: BuiltSceneResult['data'],
+    slotIdx: number,
+  ): { x: number; y: number; z: number } {
+    const radii = slotIdx === 0 ? [0, 0.85, 1.5, 2.2] : [0.85, 1.5, 2.2, 0];
+    const angleBase = slotIdx * 1.45;
+    for (const r of radii) {
+      const steps = r === 0 ? 1 : 8;
+      for (let i = 0; i < steps; i++) {
+        const ang = angleBase + (i * Math.PI * 2) / steps;
+        const cx = anchorX + Math.cos(ang) * r;
+        const cz = anchorZ + Math.sin(ang) * r;
+        if (this.player.isBlocked(cx, cz, data, 0.36)) continue;
+        if (r > 0.1 && this.player.isBlocked((anchorX + cx) * 0.5, (anchorZ + cz) * 0.5, data, 0.24)) continue;
+        const floorY = data.sampleFloorHeight(cx, cz);
+        if (Math.abs(floorY - anchorY) > 1.2) continue;
+        return { x: cx, y: floorY, z: cz };
+      }
+    }
+    const sp = data.spawnPos;
+    return { x: sp.x, y: data.sampleFloorHeight(sp.x, sp.z), z: sp.z };
   }
 
   private getSurfaceMaterialAt(x: number, z: number, floorY: number): SurfaceMaterial {
@@ -3468,6 +3493,14 @@ export class GameEngine {
         }
         this.sound.playNoclipExit();
         this.setMode('transition');
+        if (this.coop.isActive() && this.coop.isHost() && def.id >= 0) {
+          const destId = def.id >= 30 ? -4 : def.id + 1;
+          this.coop.setPendingTransition({
+            completedLevelId: def.id,
+            destinationLevelId: destId,
+            elapsed: this.levelElapsed,
+          });
+        }
         this.callbacks.onLevelComplete(def.id, this.levelElapsed);
         return null;
       }

@@ -38,6 +38,7 @@ function bootstrap(): void {
       crazyGames.reportGameCompletedPercentage(Math.round((cleared / 31) * 100));
     },
     onCoopStateChanged: () => ui?.refreshCoopState(),
+    onCoopTransitionSync: (state) => ui?.handleCoopTransitionSync(state),
     onReturnToLobbyRequested: () => ui?.handleReturnToLobby(),
   });
 
