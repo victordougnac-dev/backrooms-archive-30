@@ -1459,7 +1459,7 @@ body {
   margin: 12px 0 20px;
 }
 
-/* Mobile Touch Controls */
+/* Mobile Touch Controls (Landscape-Only Mobile Layout) */
 .touch-controls {
   position: fixed;
   inset: 0;
@@ -1474,85 +1474,163 @@ body {
 
 .touch-top-bar {
   position: fixed;
-  top: max(12px, env(safe-area-inset-top));
+  top: max(10px, env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
   pointer-events: auto;
   z-index: 10;
+}
+
+.touch-cutscene-bar {
+  position: fixed;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(18px, env(safe-area-inset-bottom));
+  pointer-events: auto;
+  z-index: 12;
+}
+
+.touch-btn-skip {
+  min-width: 112px;
+  min-height: 40px;
+  padding: 8px 16px;
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  background: rgba(14, 12, 8, 0.88);
+  border-color: rgba(212, 182, 102, 0.72);
+  color: #f3e8c6;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.65);
 }
 
 .touch-pad-left {
   position: fixed;
   left: max(18px, env(safe-area-inset-left));
-  bottom: max(68px, calc(56px + env(safe-area-inset-bottom)));
-  width: 110px;
-  height: 110px;
+  bottom: max(22px, env(safe-area-inset-bottom));
+  width: 122px;
+  height: 122px;
   border-radius: 50%;
-  border: 1px solid rgba(179, 155, 86, 0.34);
-  background: rgba(8, 8, 6, 0.52);
+  border: 1px solid rgba(179, 155, 86, 0.36);
+  background: radial-gradient(circle at center, rgba(16, 14, 10, 0.64) 0%, rgba(8, 8, 6, 0.44) 72%);
+  box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.55);
   pointer-events: auto;
   touch-action: none;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.touch-pad-left.is-engaged {
+  border-color: rgba(226, 200, 122, 0.78);
+  background: radial-gradient(circle at center, rgba(28, 23, 14, 0.72) 0%, rgba(10, 9, 7, 0.52) 76%);
+}
+
+.touch-pad-ring {
+  position: absolute;
+  inset: 16%;
+  border-radius: 50%;
+  border: 1px dashed rgba(196, 174, 114, 0.2);
+  pointer-events: none;
 }
 
 .touch-stick {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 42px;
-  height: 42px;
-  margin-left: -21px;
-  margin-top: -21px;
+  width: 46px;
+  height: 46px;
+  margin-left: -23px;
+  margin-top: -23px;
   border-radius: 50%;
-  border: 1px solid rgba(226, 206, 152, 0.5);
-  background: rgba(200, 186, 146, 0.45);
+  border: 1px solid rgba(232, 212, 154, 0.68);
+  background: radial-gradient(circle at 38% 34%, rgba(228, 210, 160, 0.68), rgba(140, 124, 82, 0.5));
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
 }
 
 .touch-actions {
   position: fixed;
   right: max(16px, env(safe-area-inset-right));
-  bottom: max(68px, calc(56px + env(safe-area-inset-bottom)));
+  bottom: max(18px, env(safe-area-inset-bottom));
   display: grid;
-  grid-template-columns: repeat(2, minmax(60px, auto));
-  gap: 7px;
+  grid-template-columns: repeat(3, minmax(56px, auto));
+  grid-auto-flow: dense;
+  align-items: end;
+  gap: 6px;
   pointer-events: auto;
 }
 
 .touch-btn {
-  min-width: 60px;
-  min-height: 42px;
-  padding: 8px 10px;
-  border: 1px solid rgba(179, 155, 86, 0.3);
-  background: rgba(10, 9, 7, 0.78);
+  min-width: 56px;
+  min-height: 38px;
+  padding: 6px 9px;
+  border: 1px solid rgba(179, 155, 86, 0.34);
+  background: rgba(10, 9, 7, 0.8);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.08em;
   border-radius: 2px;
   cursor: pointer;
   touch-action: manipulation;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}
+
+.touch-btn:active {
+  transform: scale(0.95);
 }
 
 .touch-btn-menu {
-  min-height: 34px;
-  padding: 6px 14px;
-  font-size: 10px;
+  min-width: 64px;
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 9px;
+  background: rgba(10, 9, 7, 0.82);
 }
 
 .touch-btn-primary {
-  border-color: rgba(179, 155, 86, 0.58);
+  border-color: rgba(179, 155, 86, 0.62);
+}
+
+.touch-btn-use {
+  grid-column: 3;
+  grid-row: span 2;
+  min-width: 72px;
+  min-height: 76px;
+  border-radius: 50%;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  background: radial-gradient(circle at 50% 42%, rgba(44, 35, 20, 0.92), rgba(14, 12, 9, 0.92));
+  border-color: rgba(206, 178, 102, 0.72);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.58);
 }
 
 .touch-btn.is-active {
-  background: rgba(179, 155, 86, 0.36);
+  background: rgba(179, 155, 86, 0.38);
   border-color: rgba(232, 185, 84, 0.92);
   color: #f6ecd0;
 }
 
 .touch-btn.is-prompt-ready {
-  background: rgba(52, 211, 153, 0.32);
-  border-color: rgba(52, 211, 153, 0.94);
+  background: radial-gradient(circle at 50% 42%, rgba(36, 134, 96, 0.88), rgba(14, 58, 42, 0.92));
+  border-color: rgba(82, 232, 172, 0.96);
   color: #ecfdf5;
+}
+
+.touch-btn.is-alert {
+  background: rgba(143, 40, 40, 0.78);
+  border-color: rgba(248, 113, 113, 0.95);
+  color: #fee2e2;
+  animation: mobilePulseAlert 1s ease-in-out infinite;
+}
+
+@keyframes mobilePulseAlert {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 12px 2px rgba(220, 38, 38, 0.85);
+  }
 }
 
 .is-mobile-device .controls-strip {
@@ -1563,18 +1641,158 @@ body {
   display: none;
 }
 
+.is-mobile-device .hud-layer {
+  padding: max(10px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+}
+
+.is-mobile-device .hud-level-title {
+  font-size: 11px;
+}
+
+.is-mobile-device .quest-corner {
+  max-width: 196px;
+  padding: 5px 8px;
+}
+
+.is-mobile-device .quest-text {
+  font-size: 10px;
+}
+
+.is-mobile-device .quest-step-item {
+  font-size: 9px;
+}
+
+.is-mobile-device .emf-panel {
+  width: 130px;
+  padding: 5px 8px;
+}
+
+.is-mobile-device #minimap-canvas {
+  width: 82px;
+  height: 82px;
+}
+
+.is-mobile-device .hud-center-prompt {
+  bottom: 28%;
+  font-size: 10px;
+  padding: 4px 10px;
+}
+
+.is-mobile-device .nostalgic-monologue {
+  bottom: 66px;
+  padding: 10px 14px;
+}
+
 .is-mobile-device .inventory-panel {
   position: fixed;
   left: 50%;
-  bottom: max(10px, env(safe-area-inset-bottom));
+  bottom: max(12px, env(safe-area-inset-bottom));
   transform: translateX(-50%);
   z-index: 9;
 }
 
+.is-mobile-device .item-slots {
+  gap: 8px;
+}
+
+.is-mobile-device .item-slot {
+  padding: 6px 10px;
+  min-height: 32px;
+  font-size: 10px;
+  background: rgba(10, 9, 7, 0.84);
+  border-color: rgba(179, 155, 86, 0.34);
+}
+
+.is-mobile-device .item-slot.is-needed {
+  border-color: rgba(232, 185, 84, 0.92);
+  background: rgba(68, 52, 20, 0.86);
+  color: #f6ecd0;
+}
+
 .is-mobile-device .vitals-panel {
   position: fixed;
-  left: max(14px, env(safe-area-inset-left));
-  bottom: max(188px, calc(176px + env(safe-area-inset-bottom)));
+  left: max(16px, env(safe-area-inset-left));
+  bottom: max(152px, calc(146px + env(safe-area-inset-bottom)));
+}
+
+/* Landscape-Only Portrait Blocker for Mobile Devices */
+.mobile-portrait-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 42%, rgba(18, 15, 10, 0.96) 0%, rgba(4, 4, 3, 0.99) 100%);
+  backdrop-filter: blur(8px);
+}
+
+.portrait-gate-card {
+  width: min(360px, 100%);
+  padding: 26px 22px;
+  border: 1px solid rgba(196, 174, 108, 0.45);
+  border-left: 3px solid var(--accent-amber);
+  background: rgba(10, 9, 7, 0.94);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85);
+}
+
+.rotate-phone-glyph {
+  width: 34px;
+  height: 58px;
+  border: 2px solid #d4be7c;
+  border-radius: 6px;
+  padding: 5px 3px;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: mobileRotatePhone 2.4s ease-in-out infinite;
+}
+
+.rotate-phone-screen {
+  width: 100%;
+  height: 100%;
+  border: 1px solid rgba(179, 155, 86, 0.45);
+  background: rgba(179, 155, 86, 0.14);
+}
+
+@keyframes mobileRotatePhone {
+  0%, 22% {
+    transform: rotate(0deg);
+  }
+  52%, 78% {
+    transform: rotate(-90deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.portrait-gate-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 20px;
+  letter-spacing: 0.14em;
+  color: #e6dec5;
+}
+
+.portrait-gate-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.portrait-gate-btn {
+  width: 100%;
+  margin-top: 6px;
+  justify-content: center;
 }
 
 /* CrazyGames Mobile/Tablet Touch-Selection & Overscroll Protection */
@@ -1970,23 +2188,42 @@ body,
 
 @media (max-height: 500px) {
   .touch-pad-left {
-    width: 92px;
-    height: 92px;
-    bottom: max(50px, calc(42px + env(safe-area-inset-bottom)));
+    width: 108px;
+    height: 108px;
+    bottom: max(16px, env(safe-area-inset-bottom));
+  }
+  .touch-stick {
+    width: 40px;
+    height: 40px;
+    margin-left: -20px;
+    margin-top: -20px;
   }
   .touch-actions {
-    bottom: max(50px, calc(42px + env(safe-area-inset-bottom)));
-    grid-template-columns: repeat(3, minmax(54px, auto));
+    bottom: max(14px, env(safe-area-inset-bottom));
+    grid-template-columns: repeat(3, minmax(50px, auto));
     gap: 5px;
   }
   .touch-btn {
-    min-width: 52px;
-    min-height: 36px;
+    min-width: 50px;
+    min-height: 34px;
     padding: 5px 7px;
     font-size: 9px;
   }
+  .touch-btn-use {
+    min-width: 64px;
+    min-height: 66px;
+    font-size: 10px;
+  }
   .is-mobile-device .vitals-panel {
-    bottom: max(150px, calc(142px + env(safe-area-inset-bottom)));
+    bottom: max(134px, calc(128px + env(safe-area-inset-bottom)));
+  }
+  .is-mobile-device .inventory-panel {
+    bottom: max(8px, env(safe-area-inset-bottom));
+  }
+  .is-mobile-device .item-slot {
+    padding: 4px 8px;
+    min-height: 28px;
+    font-size: 9px;
   }
 }
 

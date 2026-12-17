@@ -1025,6 +1025,10 @@ export class GameEngine {
     }
   }
 
+  getMode(): GameModeState {
+    return this.mode;
+  }
+
   loadLevelPreview(_levelId: number): void {
     this.menuEnterActive = false;
     this.menuEnterTimer = 0;

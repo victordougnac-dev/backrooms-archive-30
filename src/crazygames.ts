@@ -331,6 +331,46 @@ class CrazyGamesBridge {
     }
   }
 
+  isLandscapeRequiredPortrait(): boolean {
+    if (!this.isMobileOrTablet() || typeof window === 'undefined') return false;
+    try {
+      if (window.innerWidth > 0 && window.innerHeight > 0) {
+        return window.innerHeight > window.innerWidth + 12;
+      }
+      return window.matchMedia?.('(orientation: portrait)').matches ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  async tryLockLandscapeFullscreen(): Promise<void> {
+    if (typeof document === 'undefined') return;
+    try {
+      const el = document.documentElement as HTMLElement & {
+        webkitRequestFullscreen?: () => Promise<void> | void;
+      };
+      if (!document.fullscreenElement) {
+        if (typeof el.requestFullscreen === 'function') {
+          await el.requestFullscreen().catch(() => {});
+        } else if (typeof el.webkitRequestFullscreen === 'function') {
+          el.webkitRequestFullscreen();
+        }
+      }
+    } catch {
+      // Ignore fullscreen denial
+    }
+    try {
+      const orientation = window.screen?.orientation as
+        | (ScreenOrientation & { lock?: (mode: string) => Promise<void> })
+        | undefined;
+      if (orientation && typeof orientation.lock === 'function') {
+        await orientation.lock('landscape').catch(() => {});
+      }
+    } catch {
+      // Ignore orientation lock denial (iOS Safari / desktop)
+    }
+  }
+
   getInviteParams(): Record<string, string> {
     const merged: Record<string, string> = {};
     try {

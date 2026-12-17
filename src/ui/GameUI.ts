@@ -75,6 +75,8 @@ export class GameUI {
   private inviteFeedbackTimer = 0;
   private instantLaunched = false;
   private touchEnabled = crazyGames.isMobileOrTablet();
+  private autoPausedByPortrait = false;
+  private portraitBlocked = false;
 
   private pendingSaveHostSlot: SaveSlotRecord | null = null;
   private resumeCategoryTab: 'solo' | 'party' = 'solo';
@@ -132,6 +134,9 @@ export class GameUI {
   private almondLabelEl!: HTMLSpanElement;
   private medkitLabelEl!: HTMLSpanElement;
   private batteryLabelEl!: HTMLSpanElement;
+  private slotAlmondBtn!: HTMLButtonElement;
+  private slotMedkitBtn!: HTMLButtonElement;
+  private slotBatteryBtn!: HTMLButtonElement;
   private breathMeterEl!: HTMLDivElement;
   private breathLblEl!: HTMLSpanElement;
   private breathValEl!: HTMLSpanElement;
@@ -145,10 +150,17 @@ export class GameUI {
   private laBodyEl!: HTMLDivElement;
   private laSkipEl!: HTMLDivElement;
   private touchLayer!: HTMLDivElement;
+  private touchPadEl!: HTMLDivElement;
   private touchSprintBtn!: HTMLButtonElement;
   private touchCrouchBtn!: HTMLButtonElement;
   private touchLightBtn!: HTMLButtonElement;
   private touchUseBtn!: HTMLButtonElement;
+  private touchEmfBtn!: HTMLButtonElement;
+  private touchMapBtn!: HTMLButtonElement;
+  private touchPingBtn!: HTMLButtonElement;
+  private touchSkipBtn!: HTMLButtonElement;
+  private touchFsBtn!: HTMLButtonElement;
+  private portraitGateEl!: HTMLDivElement;
 
   private pendingNextLevelId = 1;
   private lastClearedTime = 0;
@@ -186,8 +198,20 @@ export class GameUI {
       this.showTitle();
     }
 
-    window.addEventListener('resize', () => this.syncAutoTouchMode());
-    window.addEventListener('touchstart', () => this.syncAutoTouchMode(), { passive: true });
+    const onViewportChange = () => this.syncAutoTouchMode();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('orientationchange', () => {
+      this.syncAutoTouchMode();
+      window.setTimeout(() => this.syncAutoTouchMode(), 140);
+    });
+    window.addEventListener(
+      'touchstart',
+      () => {
+        this.engine.getSoundEngine().ensureContext();
+        this.syncAutoTouchMode();
+      },
+      { passive: true },
+    );
     window.setTimeout(() => this.syncAutoTouchMode(), 1500);
 
     window.addEventListener('keydown', (e) => {
@@ -382,15 +406,42 @@ export class GameUI {
     this.touchLayer.innerHTML = `
       <div class="touch-top-bar">
         <button class="touch-btn touch-btn-menu" id="t-pause" type="button">${t.touchMenu}</button>
+        <button class="touch-btn touch-btn-menu touch-btn-fs" id="t-fullscreen" type="button" aria-label="Toggle Fullscreen">⛶ FULL</button>
       </div>
-      <div class="touch-pad-left" id="touch-pad-left"><div class="touch-stick" id="touch-stick"></div></div>
+      <div class="touch-cutscene-bar hidden" id="touch-cutscene-bar">
+        <button class="touch-btn touch-btn-primary touch-btn-skip" id="t-skip-cutscene" type="button">SKIP INTRO >></button>
+      </div>
+      <div class="touch-pad-left" id="touch-pad-left">
+        <div class="touch-pad-ring"></div>
+        <div class="touch-stick" id="touch-stick"></div>
+      </div>
       <div class="touch-actions">
-        <button class="touch-btn touch-btn-primary" id="t-use" type="button">${t.touchUse}</button>
-        <button class="touch-btn" id="t-sprint" type="button">RUN</button>
-        <button class="touch-btn" id="t-crouch" type="button">CROUCH</button>
-        <button class="touch-btn" id="t-light" type="button">${t.touchLight}</button>
-        <button class="touch-btn" id="t-emf" type="button">EMF</button>
-        <button class="touch-btn" id="t-map" type="button">MAP</button>
+        <button class="touch-btn touch-btn-secondary" id="t-ping" type="button">PING</button>
+        <button class="touch-btn touch-btn-secondary" id="t-emf" type="button">EMF</button>
+        <button class="touch-btn touch-btn-secondary" id="t-map" type="button">MAP</button>
+        <button class="touch-btn touch-btn-secondary" id="t-crouch" type="button">CROUCH</button>
+        <button class="touch-btn touch-btn-secondary" id="t-sprint" type="button">RUN</button>
+        <button class="touch-btn touch-btn-secondary" id="t-light" type="button">${t.touchLight}</button>
+        <button class="touch-btn touch-btn-primary touch-btn-use" id="t-use" type="button">${t.touchUse}</button>
+      </div>
+    `;
+
+    this.portraitGateEl = document.createElement('div');
+    this.portraitGateEl.className = 'mobile-portrait-gate hidden interactive';
+    this.portraitGateEl.innerHTML = `
+      <div class="portrait-gate-card">
+        <div class="rotate-phone-glyph" aria-hidden="true">
+          <div class="rotate-phone-screen"></div>
+        </div>
+        <div class="menu-kicker">M.E.G. FIELD DEVICE // ORIENTATION LOCK</div>
+        <h2 class="portrait-gate-title">ROTATE TO LANDSCAPE</h2>
+        <p class="portrait-gate-sub">
+          Turn your phone sideways to play. Mobile Backrooms playback requires horizontal landscape orientation.
+        </p>
+        <button class="btn btn-primary portrait-gate-btn" id="btn-mobile-landscape-fs" type="button">
+          <span>ENTER LANDSCAPE FULLSCREEN</span>
+          <span class="btn-tag">⛶</span>
+        </button>
       </div>
     `;
 
@@ -416,6 +467,9 @@ export class GameUI {
         const snd = this.engine.getSoundEngine();
         const isPrimary = btn.classList.contains('btn-primary') || btn.classList.contains('horror-btn');
         snd.playUiClick(isPrimary);
+        if (this.touchEnabled) {
+          void crazyGames.tryLockLandscapeFullscreen();
+        }
         if (
           this.overlay === 'title' ||
           this.overlay === 'resume' ||
@@ -446,6 +500,7 @@ export class GameUI {
       this.toastEl,
       this.modalHost,
       this.loreHost,
+      this.portraitGateEl,
     );
 
     // Bind refs
@@ -481,6 +536,9 @@ export class GameUI {
     this.almondLabelEl = this.hudLayer.querySelector('#hud-almond-lbl')!;
     this.medkitLabelEl = this.hudLayer.querySelector('#hud-medkit-lbl')!;
     this.batteryLabelEl = this.hudLayer.querySelector('#hud-battery-lbl')!;
+    this.slotAlmondBtn = this.hudLayer.querySelector('#slot-almond')!;
+    this.slotMedkitBtn = this.hudLayer.querySelector('#slot-medkit')!;
+    this.slotBatteryBtn = this.hudLayer.querySelector('#slot-battery')!;
     this.breathMeterEl = this.hudLayer.querySelector('#hud-breath-meter')!;
     this.breathLblEl = this.hudLayer.querySelector('#hud-breath-lbl')!;
     this.breathValEl = this.hudLayer.querySelector('#hud-breath-val')!;
@@ -497,14 +555,16 @@ export class GameUI {
 
     this.syncHudKeyLabels();
 
-    this.hudLayer.querySelector('#slot-almond')?.addEventListener('click', () => this.engine.useAlmondWater());
-    this.hudLayer.querySelector('#slot-medkit')?.addEventListener('click', () => this.engine.useMedkit());
-    this.hudLayer.querySelector('#slot-battery')?.addEventListener('click', () => this.engine.useBatteryItem());
-
+    this.touchPadEl = this.touchLayer.querySelector('#touch-pad-left')!;
     this.touchSprintBtn = this.touchLayer.querySelector('#t-sprint')!;
     this.touchCrouchBtn = this.touchLayer.querySelector('#t-crouch')!;
     this.touchLightBtn = this.touchLayer.querySelector('#t-light')!;
     this.touchUseBtn = this.touchLayer.querySelector('#t-use')!;
+    this.touchEmfBtn = this.touchLayer.querySelector('#t-emf')!;
+    this.touchMapBtn = this.touchLayer.querySelector('#t-map')!;
+    this.touchPingBtn = this.touchLayer.querySelector('#t-ping')!;
+    this.touchSkipBtn = this.touchLayer.querySelector('#t-skip-cutscene')!;
+    this.touchFsBtn = this.touchLayer.querySelector('#t-fullscreen')!;
 
     this.setupTouchEvents();
   }
@@ -520,8 +580,32 @@ export class GameUI {
         ctrl.setTouchCrouch(false);
       }
     }
+
+    const needsLandscape = this.touchEnabled && crazyGames.isLandscapeRequiredPortrait();
+    this.portraitBlocked = needsLandscape;
     this.root.classList.toggle('is-mobile-device', this.touchEnabled);
-    this.touchLayer.classList.toggle('hidden', !this.touchEnabled || this.overlay !== 'hud');
+    this.root.classList.toggle('is-mobile-portrait-blocked', needsLandscape);
+    this.portraitGateEl.classList.toggle('hidden', !needsLandscape);
+
+    if (needsLandscape) {
+      const ctrl = this.engine.getPlayerController();
+      ctrl.setTouchMove(0, 0);
+      ctrl.setTouchSprint(false);
+      if (this.engine.getMode() === 'playing') {
+        this.autoPausedByPortrait = true;
+        this.engine.setMode('paused');
+      }
+    } else if (this.autoPausedByPortrait) {
+      this.autoPausedByPortrait = false;
+      if (this.overlay === 'hud' && this.loreHost.innerHTML === '') {
+        this.engine.setMode('playing');
+      }
+    }
+
+    this.touchLayer.classList.toggle('hidden', !this.touchEnabled || needsLandscape || this.overlay !== 'hud');
+    if (this.touchFsBtn) {
+      this.touchFsBtn.textContent = document.fullscreenElement ? '⛶ EXIT' : '⛶ FULL';
+    }
   }
 
   refreshPlatformDeviceState(): void {
@@ -541,7 +625,7 @@ export class GameUI {
   }
 
   private setupTouchEvents(): void {
-    const pad = this.touchLayer.querySelector('#touch-pad-left') as HTMLDivElement;
+    const pad = this.touchPadEl;
     const stick = this.touchLayer.querySelector('#touch-stick') as HTMLDivElement;
     let activeId: number | null = null;
 
@@ -550,7 +634,7 @@ export class GameUI {
       if (rect.width <= 0) return;
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
-      const maxR = rect.width * 0.4;
+      const maxR = rect.width * 0.42;
       let dx = clientX - cx;
       let dy = clientY - cy;
       const d = Math.hypot(dx, dy);
@@ -559,59 +643,84 @@ export class GameUI {
         dy = (dy / d) * maxR;
       }
       stick.style.transform = `translate(${dx}px, ${dy}px)`;
-      this.engine.getPlayerController().setTouchMove(dx / maxR, -dy / maxR);
+      const rawNorm = Math.min(1, d / maxR);
+      const deadzone = 0.12;
+      if (rawNorm <= deadzone || d <= 0.001) {
+        this.engine.getPlayerController().setTouchMove(0, 0);
+      } else {
+        const mag = (rawNorm - deadzone) / (1 - deadzone);
+        this.engine.getPlayerController().setTouchMove((dx / d) * mag, -(dy / d) * mag);
+      }
     };
 
     pad.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.engine.getSoundEngine().ensureContext();
       activeId = e.pointerId;
+      pad.classList.add('is-engaged');
       pad.setPointerCapture?.(e.pointerId);
       updateStickFromClient(e.clientX, e.clientY);
     });
 
     pad.addEventListener('pointermove', (e) => {
       if (activeId !== e.pointerId) return;
+      e.preventDefault();
       updateStickFromClient(e.clientX, e.clientY);
     });
 
-    const resetStick = () => {
+    const resetStick = (e: PointerEvent) => {
+      if (activeId !== e.pointerId) return;
       activeId = null;
+      pad.classList.remove('is-engaged');
       stick.style.transform = 'translate(0px, 0px)';
       this.engine.getPlayerController().setTouchMove(0, 0);
     };
     pad.addEventListener('pointerup', resetStick);
     pad.addEventListener('pointercancel', resetStick);
+    pad.addEventListener('lostpointercapture', resetStick);
 
-    // Right/center-area touch-drag look on game canvas for mobile & tablet players
+    // Open-area touch-drag camera look on game canvas (works simultaneously with left stick)
     const gameCanvas = document.getElementById('game-canvas');
     let lookTouchId: number | null = null;
     let lastLookX = 0;
     let lastLookY = 0;
-    gameCanvas?.addEventListener('touchstart', (e) => {
-      this.syncAutoTouchMode();
-      if (!this.touchEnabled || this.overlay !== 'hud' || lookTouchId !== null) return;
-      for (const t of Array.from(e.changedTouches)) {
-        if (t.clientX >= window.innerWidth * 0.25) {
-          lookTouchId = t.identifier;
-          lastLookX = t.clientX;
-          lastLookY = t.clientY;
-          break;
+    gameCanvas?.addEventListener(
+      'touchstart',
+      (e) => {
+        this.engine.getSoundEngine().ensureContext();
+        this.syncAutoTouchMode();
+        if (!this.touchEnabled || this.portraitBlocked || this.overlay !== 'hud' || lookTouchId !== null) return;
+        const leftDeadMargin = Math.min(132, window.innerWidth * 0.22);
+        for (const t of Array.from(e.changedTouches)) {
+          if (t.clientX >= leftDeadMargin) {
+            lookTouchId = t.identifier;
+            lastLookX = t.clientX;
+            lastLookY = t.clientY;
+            break;
+          }
         }
-      }
-    }, { passive: true });
-    gameCanvas?.addEventListener('touchmove', (e) => {
-      if (!this.touchEnabled || this.overlay !== 'hud' || lookTouchId === null) return;
-      const touch = Array.from(e.changedTouches).find((t) => t.identifier === lookTouchId);
-      if (!touch) return;
-      const dx = touch.clientX - lastLookX;
-      const dy = touch.clientY - lastLookY;
-      lastLookX = touch.clientX;
-      lastLookY = touch.clientY;
-      this.engine.getPlayerController().applyLookDelta(
-        dx * 1.35,
-        dy * 1.25 * (this.settings.invertY ? -1 : 1),
-        this.settings.sensitivity,
-      );
-    }, { passive: true });
+      },
+      { passive: true },
+    );
+    gameCanvas?.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!this.touchEnabled || this.portraitBlocked || this.overlay !== 'hud' || lookTouchId === null) return;
+        const touch = Array.from(e.changedTouches).find((t) => t.identifier === lookTouchId);
+        if (!touch) return;
+        const dx = touch.clientX - lastLookX;
+        const dy = touch.clientY - lastLookY;
+        lastLookX = touch.clientX;
+        lastLookY = touch.clientY;
+        this.engine.getPlayerController().applyLookDelta(
+          dx * 1.55,
+          dy * 1.3 * (this.settings.invertY ? -1 : 1),
+          this.settings.sensitivity,
+        );
+      },
+      { passive: true },
+    );
     const resetLookTouch = (e: TouchEvent) => {
       if (Array.from(e.changedTouches).some((t) => t.identifier === lookTouchId)) {
         lookTouchId = null;
@@ -620,33 +729,79 @@ export class GameUI {
     gameCanvas?.addEventListener('touchend', resetLookTouch, { passive: true });
     gameCanvas?.addEventListener('touchcancel', resetLookTouch, { passive: true });
 
-    this.touchUseBtn.addEventListener('click', () => {
+    // Responsive instant-tap binding (zero 300ms click lag on mobile, no double trigger)
+    const bindMobileTap = (el: HTMLElement | null, fn: () => void) => {
+      if (!el) return;
+      let lastTouchTs = 0;
+      el.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+          e.preventDefault();
+          e.stopPropagation();
+          lastTouchTs = performance.now();
+          this.engine.getSoundEngine().ensureContext();
+          fn();
+        }
+      });
+      el.addEventListener('click', (e) => {
+        if (performance.now() - lastTouchTs < 450) {
+          e.preventDefault();
+          return;
+        }
+        e.stopPropagation();
+        this.engine.getSoundEngine().ensureContext();
+        fn();
+      });
+    };
+
+    bindMobileTap(this.touchUseBtn, () => {
       const binds = normalizeKeyBindings(this.settings.keybinds);
       this.engine.handleActionKey(binds.interact);
     });
-    this.touchSprintBtn.addEventListener('click', () => {
+    bindMobileTap(this.touchSprintBtn, () => {
       const ctrl = this.engine.getPlayerController();
       ctrl.setTouchSprint(!ctrl.getTouchStates().sprint);
     });
-    this.touchCrouchBtn.addEventListener('click', () => {
+    bindMobileTap(this.touchCrouchBtn, () => {
       const ctrl = this.engine.getPlayerController();
       ctrl.setTouchCrouch(!ctrl.getTouchStates().crouch);
     });
-    this.touchLightBtn.addEventListener('click', () => {
+    bindMobileTap(this.touchLightBtn, () => {
       const binds = normalizeKeyBindings(this.settings.keybinds);
       this.engine.handleActionKey(binds.flashlight);
     });
-    this.touchLayer.querySelector('#t-emf')?.addEventListener('click', () => {
+    bindMobileTap(this.touchEmfBtn, () => {
       const binds = normalizeKeyBindings(this.settings.keybinds);
       this.engine.handleActionKey(binds.emf);
     });
-    this.touchLayer.querySelector('#t-map')?.addEventListener('click', () => {
+    bindMobileTap(this.touchMapBtn, () => {
       const binds = normalizeKeyBindings(this.settings.keybinds);
       this.engine.handleActionKey(binds.minimap);
     });
-    this.touchLayer.querySelector('#t-pause')?.addEventListener('click', () => {
+    bindMobileTap(this.touchPingBtn, () => {
+      const binds = normalizeKeyBindings(this.settings.keybinds);
+      this.engine.handleActionKey(binds.ping);
+    });
+    bindMobileTap(this.touchSkipBtn, () => {
+      this.engine.skipCutscene();
+    });
+    bindMobileTap(this.touchFsBtn, () => {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      } else {
+        void crazyGames.tryLockLandscapeFullscreen();
+      }
+      window.setTimeout(() => this.syncAutoTouchMode(), 150);
+    });
+    bindMobileTap(this.touchLayer.querySelector('#t-pause'), () => {
       this.engine.setMode('paused');
       this.showPause();
+    });
+    bindMobileTap(this.slotAlmondBtn, () => this.engine.useAlmondWater());
+    bindMobileTap(this.slotMedkitBtn, () => this.engine.useMedkit());
+    bindMobileTap(this.slotBatteryBtn, () => this.engine.useBatteryItem());
+    bindMobileTap(this.portraitGateEl.querySelector('#btn-mobile-landscape-fs'), () => {
+      void crazyGames.tryLockLandscapeFullscreen();
+      window.setTimeout(() => this.syncAutoTouchMode(), 180);
     });
   }
 
@@ -681,6 +836,22 @@ export class GameUI {
     // Always-visible corner Quest / Objective indicator + connected task checklist (hidden if user clicked Skip during intro)
     const hideSkippedIntroText =
       (hud.prologueStage === 'intro' || hud.prologueStage === 'level0_landing') && Boolean(hud.introSkipped);
+    const adaptMobileText = (raw: string): string => {
+      if (!this.touchEnabled) return raw;
+      return raw
+        .replace(/Press \[E\] to /gi, 'Tap USE to ')
+        .replace(/Press \[E\]/gi, 'Tap USE')
+        .replace(/\[E\]/g, '[USE]')
+        .replace(/\[F\]/g, '[LIGHT]')
+        .replace(/\[T\]/g, '[PING]')
+        .replace(/\[G\]/g, '[EMF]')
+        .replace(/\[M\]/g, '[MAP]')
+        .replace(/\[Q\]/g, '[ALMOND]')
+        .replace(/\[2\]/g, '[MEDKIT]')
+        .replace(/\[3\]/g, '[CELL]')
+        .replace(/\[SPACE \/ CLICK\]/gi, 'TAP');
+    };
+
     const q = formatQuestText(hud, this.settings.language);
     const checklist = formatQuestSteps(hud, this.settings.language);
     const questSig = `${q.label}|${checklist.steps.map((s) => `${s.label}:${s.done}`).join(',')}`;
@@ -688,7 +859,7 @@ export class GameUI {
     this.lastQuestSig = questSig;
 
     this.questKickerEl.textContent = t.questCornerTitle;
-    this.questTextEl.textContent = q.label;
+    this.questTextEl.textContent = adaptMobileText(q.label);
     this.questBoxEl.className =
       'quest-corner' +
       (checklist.tone === 'ready' ? ' ready' : checklist.tone === 'boss' ? ' boss' : '') +
@@ -697,7 +868,7 @@ export class GameUI {
     if (checklist.steps.length > 0 && !hideSkippedIntroText) {
       this.questStepsEl.classList.remove('hidden');
       this.questStepsEl.innerHTML = checklist.steps
-        .map((st) => `<div class="quest-step-item ${st.done ? 'done' : ''}">${st.done ? '✓' : '○'} ${st.label}</div>`)
+        .map((st) => `<div class="quest-step-item ${st.done ? 'done' : ''}">${st.done ? '✓' : '○'} ${adaptMobileText(st.label)}</div>`)
         .join('');
     } else {
       this.questStepsEl.classList.add('hidden');
@@ -734,7 +905,7 @@ export class GameUI {
 
     // Prompt
     if (hud.promptText) {
-      this.promptEl.textContent = hud.promptText;
+      this.promptEl.textContent = adaptMobileText(hud.promptText);
       this.promptEl.classList.remove('hidden');
     } else {
       this.promptEl.classList.add('hidden');
@@ -793,7 +964,7 @@ export class GameUI {
       const canSkipToCorridor = hud.prologueStage === 'intro' && hud.elapsedSeconds < 122.0;
       const req = hud.introSkipRequired ?? 1;
       const votes = hud.introSkipVotes ?? 0;
-      this.laSkipEl.classList.toggle('hidden', !canSkipToCorridor);
+      this.laSkipEl.classList.toggle('hidden', !canSkipToCorridor || this.touchEnabled);
       this.laSkipEl.textContent =
         req > 1 ? `[SPACE / CLICK] SKIP (${votes}/${req})` : t.laSkipHint;
     }
@@ -811,7 +982,7 @@ export class GameUI {
     if ((hud.coopConsolesTotal ?? 0) > 0 && !hud.coopConsolesUnlocked) {
       warnings.push(`SYNC CONSOLES (${hud.coopConsolesActive ?? 0}/${hud.coopConsolesTotal})`);
     }
-    if (hud.localDowned) warnings.push('DOWNED — NEED REVIVE [E]');
+    if (hud.localDowned) warnings.push(this.touchEnabled ? 'DOWNED — NEED REVIVE [PING]' : 'DOWNED — NEED REVIVE [E]');
     if (hud.health < hud.maxHealth) warnings.push(hud.health <= 1 ? t.criticalTrauma : t.injured);
     if (hud.staminaExhausted) warnings.push(t.exhausted);
     else if (hud.stamina < 30) warnings.push(t.winded);
@@ -824,8 +995,9 @@ export class GameUI {
     this.squadHudEl.classList.toggle('hidden', !hasSquad);
     if (hasSquad && hud.coopPlayers) {
       const chatAllowed = !crazyGames.isChatDisabled();
+      const pingHint = chatAllowed ? (this.touchEnabled ? ' · TAP PING' : ' · [T] PING') : '';
       this.squadHudEl.innerHTML =
-        `<div style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-bottom:2px;">SQUAD ${hud.coopRoomCode} (${hud.coopPlayers.length}/4)${chatAllowed ? ' · [T] PING' : ''}</div>` +
+        `<div style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-bottom:2px;">SQUAD ${hud.coopRoomCode} (${hud.coopPlayers.length}/4)${pingHint}</div>` +
         hud.coopPlayers
           .map((p) => {
             const spec = SUIT_COLOR_CATALOG[p.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
@@ -845,6 +1017,17 @@ export class GameUI {
       Boolean(hud.cutscene?.active);
 
     if (this.touchEnabled) {
+      const canSkipCutsceneNow =
+        (hud.prologueStage === 'intro' && hud.elapsedSeconds < 122.0) || inCutscene;
+      const cutsceneBar = this.touchLayer.querySelector('#touch-cutscene-bar');
+      cutsceneBar?.classList.toggle('hidden', !passiveCutscene || !canSkipCutsceneNow);
+      if (canSkipCutsceneNow) {
+        const req = hud.introSkipRequired ?? 1;
+        const votes = hud.introSkipVotes ?? 0;
+        this.touchSkipBtn.textContent =
+          req > 1 && hud.prologueStage === 'intro' ? `SKIP (${votes}/${req}) >>` : 'SKIP >>';
+      }
+
       this.touchLayer.classList.toggle('touch-in-cutscene', passiveCutscene);
       if (passiveCutscene) {
         const ctrl = this.engine.getPlayerController();
@@ -853,8 +1036,27 @@ export class GameUI {
       } else {
         const touchStates = this.engine.getPlayerController().getTouchStates();
         this.touchSprintBtn.classList.toggle('is-active', touchStates.sprint);
+        this.touchSprintBtn.textContent = touchStates.sprint ? 'RUN ON' : 'RUN';
         this.touchCrouchBtn.classList.toggle('is-active', hud.isCrouching);
+        this.touchCrouchBtn.textContent = hud.isCrouching ? 'CROUCH ON' : 'CROUCH';
         this.touchLightBtn.classList.toggle('is-active', hud.flashlightOn);
+        this.touchLightBtn.textContent = hud.flashlightOn ? `LIGHT ${Math.round(hud.battery)}%` : 'LIGHT';
+        this.touchEmfBtn.classList.toggle('is-active', Boolean(this.settings.showEmf));
+        this.touchMapBtn.classList.toggle('is-active', Boolean(this.settings.showMinimap));
+        this.touchPingBtn.classList.toggle('hidden', !hasSquad || crazyGames.isChatDisabled());
+        this.touchPingBtn.classList.toggle('is-alert', Boolean(hud.localDowned));
+        this.touchPingBtn.textContent = hud.localDowned ? 'SOS PING' : 'PING';
+
+        const pLower = (hud.promptText ?? '').toLowerCase();
+        let useLbl: string = t.touchUse;
+        if (pLower.includes('revive')) useLbl = 'REVIVE';
+        else if (pLower.includes('exit') || pLower.includes('escape')) useLbl = 'EXIT';
+        else if (pLower.includes('door') || pLower.includes('gate') || pLower.includes('open')) useLbl = 'OPEN';
+        else if (pLower.includes('fuse') || pLower.includes('almond') || pLower.includes('medkit') || pLower.includes('battery') || pLower.includes('key') || pLower.includes('pick') || pLower.includes('collect') || pLower.includes('valve')) useLbl = 'TAKE';
+        else if (pLower.includes('console') || pLower.includes('breaker') || pLower.includes('switch')) useLbl = 'SYNC';
+        else if (pLower.includes('hide') || pLower.includes('locker')) useLbl = 'HIDE';
+        else if (pLower.includes('note') || pLower.includes('read')) useLbl = 'READ';
+        this.touchUseBtn.textContent = useLbl;
         this.touchUseBtn.classList.toggle('is-prompt-ready', Boolean(hud.promptText));
       }
     }
@@ -875,6 +1077,18 @@ export class GameUI {
     this.almondCountEl.textContent = String(hud.inventory.almondWater);
     this.medkitCountEl.textContent = String(hud.inventory.medkits);
     this.batteryCountEl.textContent = String(hud.inventory.batteries);
+    this.slotAlmondBtn.classList.toggle(
+      'is-needed',
+      this.touchEnabled && hud.inventory.almondWater > 0 && (hud.sanity < 45 || hud.staminaExhausted),
+    );
+    this.slotMedkitBtn.classList.toggle(
+      'is-needed',
+      this.touchEnabled && hud.inventory.medkits > 0 && hud.health < hud.maxHealth,
+    );
+    this.slotBatteryBtn.classList.toggle(
+      'is-needed',
+      this.touchEnabled && hud.inventory.batteries > 0 && hud.battery < 22,
+    );
 
     this.damageVig.style.opacity = String(hud.damageFlash * 0.78);
     this.sanityVig.style.opacity = String(Math.max(hud.sanityGlitch * 0.85, hud.glitchIntensity * 0.45));
