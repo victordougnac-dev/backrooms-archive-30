@@ -5,6 +5,17 @@ export interface CrazyGamesSettingsState {
   disableChat: boolean;
 }
 
+export interface CrazyGamesUserProfile {
+  username?: string;
+  profilePictureUrl?: string;
+}
+
+export interface CrazyGamesFriend {
+  id: string;
+  username: string;
+  profilePictureUrl?: string;
+}
+
 export interface CrazyGamesRoomUpdate {
   roomId?: string;
   isJoinable?: boolean;
@@ -38,16 +49,25 @@ interface CrazyGamesSDKGlobal {
     removeSettingsChangeListener?: (cb: (settings: Partial<CrazyGamesSettingsState>) => void) => void;
   };
   user?: {
-    getUser?: () => Promise<{ username?: string; profilePictureUrl?: string } | null>;
+    getUser?: () => Promise<CrazyGamesUserProfile | null>;
+    isUserAccountAvailable?: boolean | (() => boolean);
+    addAuthListener?: (cb: (user: CrazyGamesUserProfile | null) => void) => void;
+    removeAuthListener?: (cb: (user: CrazyGamesUserProfile | null) => void) => void;
+    listFriends?: (opts?: { page?: number; size?: number }) => Promise<{ friends?: Array<{ id?: string; username?: string; profilePictureUrl?: string }> }>;
     systemInfo?: {
       device?: { type?: 'desktop' | 'tablet' | 'mobile' };
+      countryCode?: string;
+      locale?: string;
     };
   };
   data?: {
     getItem?: (key: string) => string | null;
     setItem?: (key: string, value: string) => void;
+    removeItem?: (key: string) => void;
+    clear?: () => void;
   };
   ad?: {
+    hasAdblock?: () => Promise<boolean>;
     requestAd?: (
       type: 'midgame' | 'rewarded',
       callbacks?: {
@@ -77,16 +97,23 @@ class CrazyGamesBridge {
   private muteAudio = false;
   private disableChat = false;
   private cachedUsername: string | null = null;
+  private cachedAvatarUrl: string | null = null;
+  private cachedAdblock: boolean | null = null;
   private lastReportedRoomKey = '';
   private pendingRoomUpdate: { roomId: string; isJoinable: boolean; inviteParams?: Record<string, string> } | null = null;
   private pendingLeaveRoom = false;
   private pendingGameContext: Record<string, unknown> | null = null;
   private pendingCompletedPct: number | null = null;
+  private pendingLoadingStart = false;
+  private pendingLoadingStop = false;
+  private loadingStartedSent = false;
   private inviteUrlCache = new Map<string, string>();
   private listeners = new Set<(s: CrazyGamesSettingsState) => void>();
+  private authListeners = new Set<(user: CrazyGamesUserProfile | null) => void>();
   private joinRoomListeners = new Set<(inviteParams: Record<string, string>) => void>();
   private sdkJoinRoomHandler: ((inviteParams: Record<string, string>) => void) | null = null;
   private sdkSettingsHandler: ((settings: Partial<CrazyGamesSettingsState>) => void) | null = null;
+  private sdkAuthHandler: ((user: CrazyGamesUserProfile | null) => void) | null = null;
 
   private applyUrlHints(): void {
     try {
@@ -201,17 +228,29 @@ class CrazyGamesBridge {
             sdk.game.addJoinRoomListener(this.sdkJoinRoomHandler);
           }
         }
-        if (this.sdkReady && sdk?.user?.getUser) {
-          try {
-            const user = await Promise.race([
-              sdk.user.getUser(),
-              new Promise<null>((r) => setTimeout(() => r(null), 900)),
-            ]);
-            if (user?.username) {
-              this.cachedUsername = user.username;
+        if (this.sdkReady && sdk?.user) {
+          if (sdk.user.getUser) {
+            try {
+              const user = await Promise.race([
+                sdk.user.getUser(),
+                new Promise<null>((r) => setTimeout(() => r(null), 900)),
+              ]);
+              this.cachedUsername = user?.username ?? null;
+              this.cachedAvatarUrl = user?.profilePictureUrl ?? null;
+            } catch {
+              // guest user fallback
             }
-          } catch {
-            // guest user fallback
+          }
+          if (sdk.user.addAuthListener) {
+            if (this.sdkAuthHandler) {
+              sdk.user.removeAuthListener?.(this.sdkAuthHandler);
+            }
+            this.sdkAuthHandler = (updatedUser) => {
+              this.cachedUsername = updatedUser?.username ?? null;
+              this.cachedAvatarUrl = updatedUser?.profilePictureUrl ?? null;
+              for (const cb of this.authListeners) cb(updatedUser ?? null);
+            };
+            sdk.user.addAuthListener(this.sdkAuthHandler);
           }
         }
       } catch {
@@ -226,6 +265,24 @@ class CrazyGamesBridge {
 
   private flushPendingSdkEvents(): void {
     if (!this.sdkReady) return;
+    if (this.pendingLoadingStart && !this.loadingStartedSent) {
+      this.pendingLoadingStart = false;
+      this.loadingStartedSent = true;
+      try {
+        window.CrazyGames?.SDK?.game?.loadingStart?.();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.pendingLoadingStop && this.loadingStartedSent) {
+      this.pendingLoadingStop = false;
+      this.loadingStartedSent = false;
+      try {
+        window.CrazyGames?.SDK?.game?.loadingStop?.();
+      } catch {
+        // ignore
+      }
+    }
     if (this.pendingLeaveRoom) {
       this.pendingLeaveRoom = false;
       this.pendingRoomUpdate = null;
@@ -258,6 +315,7 @@ class CrazyGamesBridge {
   dispose(): void {
     try {
       const game = window.CrazyGames?.SDK?.game;
+      const user = window.CrazyGames?.SDK?.user;
       if (this.sdkJoinRoomHandler) {
         game?.removeJoinRoomListener?.(this.sdkJoinRoomHandler);
         this.sdkJoinRoomHandler = null;
@@ -266,10 +324,15 @@ class CrazyGamesBridge {
         game?.removeSettingsChangeListener?.(this.sdkSettingsHandler);
         this.sdkSettingsHandler = null;
       }
+      if (this.sdkAuthHandler) {
+        user?.removeAuthListener?.(this.sdkAuthHandler);
+        this.sdkAuthHandler = null;
+      }
     } catch {
       // ignore
     }
     this.listeners.clear();
+    this.authListeners.clear();
     this.joinRoomListeners.clear();
   }
 
@@ -287,6 +350,13 @@ class CrazyGamesBridge {
     cb(this.getPlatformSettings());
     return () => {
       this.listeners.delete(cb);
+    };
+  }
+
+  onAuthChange(cb: (user: CrazyGamesUserProfile | null) => void): () => void {
+    this.authListeners.add(cb);
+    return () => {
+      this.authListeners.delete(cb);
     };
   }
 
@@ -314,6 +384,60 @@ class CrazyGamesBridge {
 
   getUsername(): string | null {
     return this.cachedUsername;
+  }
+
+  getAvatarUrl(): string | null {
+    return this.cachedAvatarUrl;
+  }
+
+  isUserAccountAvailable(): boolean {
+    if (!this.sdkReady) return false;
+    try {
+      const avail = window.CrazyGames?.SDK?.user?.isUserAccountAvailable;
+      if (typeof avail === 'function') return Boolean(avail());
+      if (typeof avail === 'boolean') return avail;
+      return Boolean(window.CrazyGames?.SDK?.user?.getUser);
+    } catch {
+      return false;
+    }
+  }
+
+  getSystemLocale(): string {
+    try {
+      if (this.canReadSdkSync()) {
+        const info = window.CrazyGames?.SDK?.user?.systemInfo;
+        if (info?.locale) return info.locale;
+        if (info?.countryCode) return info.countryCode;
+      }
+      if (typeof navigator !== 'undefined' && navigator.language) {
+        return navigator.language;
+      }
+    } catch {
+      // fallback
+    }
+    return 'en';
+  }
+
+  async listFriends(size = 12): Promise<CrazyGamesFriend[]> {
+    if (!this.sdkReady) return [];
+    try {
+      const fn = window.CrazyGames?.SDK?.user?.listFriends;
+      if (typeof fn !== 'function') return [];
+      const res = await Promise.race([
+        fn({ page: 1, size }),
+        new Promise<null>((r) => setTimeout(() => r(null), 1500)),
+      ]);
+      if (!res?.friends || !Array.isArray(res.friends)) return [];
+      return res.friends
+        .filter((f): f is { id?: string; username?: string; profilePictureUrl?: string } => Boolean(f && f.username))
+        .map((f, idx) => ({
+          id: String(f.id ?? f.username ?? `friend_${idx}`),
+          username: String(f.username),
+          profilePictureUrl: typeof f.profilePictureUrl === 'string' ? f.profilePictureUrl : undefined,
+        }));
+    } catch {
+      return [];
+    }
   }
 
   private canReadSdkSync(): boolean {
@@ -593,6 +717,10 @@ class CrazyGamesBridge {
     }
   }
 
+  isDataModuleAvailable(): boolean {
+    return Boolean(this.sdkReady && window.CrazyGames?.SDK?.data?.getItem && window.CrazyGames?.SDK?.data?.setItem);
+  }
+
   getDataItem(key: string): string | null {
     try {
       if (this.sdkReady && window.CrazyGames?.SDK?.data?.getItem) {
@@ -603,18 +731,26 @@ class CrazyGamesBridge {
       // ignore
     }
     try {
-      return localStorage.getItem(key);
+      return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
     } catch {
       return null;
     }
   }
 
-  setDataItem(key: string, value: string): void {
+  getRawSdkDataItem(key: string): string | null {
     try {
-      localStorage.setItem(key, value);
+      if (this.sdkReady && window.CrazyGames?.SDK?.data?.getItem) {
+        const val = window.CrazyGames.SDK.data.getItem(key);
+        return val !== undefined ? val : null;
+      }
     } catch {
       // ignore
     }
+    return null;
+  }
+
+  setDataItem(key: string, value: string): void {
+    if (value.length > 950_000) return;
     try {
       if (this.sdkReady && window.CrazyGames?.SDK?.data?.setItem) {
         window.CrazyGames.SDK.data.setItem(key, value);
@@ -622,10 +758,49 @@ class CrazyGamesBridge {
     } catch {
       // ignore
     }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(key, value);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  removeDataItem(key: string): void {
+    try {
+      if (this.sdkReady && window.CrazyGames?.SDK?.data?.removeItem) {
+        window.CrazyGames.SDK.data.removeItem(key);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  clearData(): void {
+    try {
+      if (this.sdkReady && window.CrazyGames?.SDK?.data?.clear) {
+        window.CrazyGames.SDK.data.clear();
+      }
+    } catch {
+      // ignore
+    }
   }
 
   loadingStart(): void {
-    if (!this.sdkReady) return;
+    if (!this.sdkReady) {
+      this.pendingLoadingStart = true;
+      return;
+    }
+    if (this.loadingStartedSent) return;
+    this.loadingStartedSent = true;
     try {
       window.CrazyGames?.SDK?.game?.loadingStart?.();
     } catch {
@@ -634,7 +809,12 @@ class CrazyGamesBridge {
   }
 
   loadingStop(): void {
-    if (!this.sdkReady) return;
+    if (!this.sdkReady) {
+      this.pendingLoadingStop = true;
+      return;
+    }
+    if (!this.loadingStartedSent) return;
+    this.loadingStartedSent = false;
     try {
       window.CrazyGames?.SDK?.game?.loadingStop?.();
     } catch {
@@ -676,6 +856,23 @@ class CrazyGamesBridge {
     }
   }
 
+  async hasAdblock(): Promise<boolean> {
+    if (this.cachedAdblock !== null) return this.cachedAdblock;
+    if (!this.sdkReady) return false;
+    try {
+      const fn = window.CrazyGames?.SDK?.ad?.hasAdblock;
+      if (typeof fn !== 'function') return false;
+      const detected = await Promise.race([
+        fn(),
+        new Promise<boolean>((r) => setTimeout(() => r(false), 1200)),
+      ]);
+      this.cachedAdblock = Boolean(detected);
+      return this.cachedAdblock;
+    } catch {
+      return false;
+    }
+  }
+
   requestMidgameAd(onPause: () => void, onResume: () => void): void {
     try {
       const requestAd = this.sdkReady ? window.CrazyGames?.SDK?.ad?.requestAd : undefined;
@@ -690,6 +887,42 @@ class CrazyGamesBridge {
       });
     } catch {
       onResume();
+    }
+  }
+
+  requestRewardedAd(
+    onPause: () => void,
+    onReward: () => void,
+    onDone: (errCode?: string) => void,
+  ): void {
+    try {
+      const requestAd = this.sdkReady ? window.CrazyGames?.SDK?.ad?.requestAd : undefined;
+      if (!requestAd) {
+        onDone('unavailable');
+        return;
+      }
+      let rewarded = false;
+      requestAd('rewarded', {
+        adStarted: () => {
+          onPause();
+        },
+        adFinished: () => {
+          if (!rewarded) {
+            rewarded = true;
+            onReward();
+          }
+          onDone();
+        },
+        adError: (err: unknown) => {
+          const code =
+            err && typeof err === 'object' && 'code' in err
+              ? String((err as { code?: unknown }).code ?? 'adError')
+              : 'adError';
+          onDone(code);
+        },
+      });
+    } catch {
+      onDone('adError');
     }
   }
 }

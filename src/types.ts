@@ -264,6 +264,7 @@ export type RemoteAnimState = 'idle' | 'walk' | 'run' | 'crouch' | 'crouch_walk'
 export interface CoopPlayerState {
   id: string;
   name: string;
+  avatarUrl?: string;
   suitColor: SuitColorId;
   slotIndex: number;
   isHost: boolean;

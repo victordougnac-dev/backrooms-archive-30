@@ -157,7 +157,7 @@ type PacketPayload =
   | { kind: 'join_req'; player: CoopPlayerState }
   | { kind: 'join_ack'; accepted: true; snapshot: FullRoomSnapshot }
   | { kind: 'join_reject'; reason: 'ROOM_FULL' | 'BAD_ROOM' | 'ROOM_CLOSED' | 'TRANSPORT_UNAVAILABLE' }
-  | { kind: 'profile_update'; id: string; name: string; suitColor: SuitColorId }
+  | { kind: 'profile_update'; id: string; name: string; suitColor: SuitColorId; avatarUrl?: string }
   | { kind: 'ready_toggle'; id: string; ready: boolean }
   | { kind: 'roster_sync'; rosterVersion: number; players: CoopPlayerState[]; hostId: string; inLobby: boolean }
   | { kind: 'client_state'; player: CoopPlayerState; seq: number }
@@ -424,6 +424,7 @@ export class CoopSessionManager {
     roomCodeOverride?: string,
     initialLevelId = 0,
     playMode: GamePlayMode = 'story',
+    avatarUrl?: string,
   ): string {
     const code = (roomCodeOverride || generateRoomCode()).toUpperCase();
     this.resetInternalState();
@@ -438,7 +439,7 @@ export class CoopSessionManager {
     this.lastHostHeartbeatMs = Date.now();
     this.lastLobbyPingMs = Date.now();
 
-    const hostPlayer = this.makeBlankPlayer(this.localId, name, suitColor, 0, true);
+    const hostPlayer = this.makeBlankPlayer(this.localId, name, suitColor, 0, true, avatarUrl);
     this.players.set(this.localId, hostPlayer);
     this.lastSeenPeerMs.set(this.localId, Date.now());
     this.transport?.setActiveRoom?.(code, this.localId);
@@ -453,6 +454,7 @@ export class CoopSessionManager {
     name: string,
     suitColor: SuitColorId,
     timeoutMs = 6500,
+    avatarUrl?: string,
   ): Promise<{ ok: boolean; reason?: string }> {
     const code = normalizePartyCode(rawCode);
     if (!this.transport) {
@@ -470,7 +472,7 @@ export class CoopSessionManager {
     this.transport.setActiveRoom?.(code, this.localId);
     this.ensureKeepaliveTimer();
 
-    const reqPlayer = this.makeBlankPlayer(this.localId, name, suitColor, -1, false);
+    const reqPlayer = this.makeBlankPlayer(this.localId, name, suitColor, -1, false, avatarUrl);
     this.players.set(this.localId, reqPlayer);
 
     return new Promise((resolve) => {
@@ -515,15 +517,25 @@ export class CoopSessionManager {
   }
 
   /** Updates suit color or callsign across all connected peers without mutating suit geometry. */
-  updateLocalProfile(name: string, suitColor: SuitColorId): void {
+  updateLocalProfile(name: string, suitColor: SuitColorId, avatarUrl?: string): void {
     const cleanName = name.trim().slice(0, 18) || 'Operative';
     const me = this.players.get(this.localId);
     if (me) {
       me.name = cleanName;
       me.suitColor = suitColor;
+      if (avatarUrl !== undefined) me.avatarUrl = avatarUrl;
     }
     if (this.active) {
-      this.send({ kind: 'profile_update', id: this.localId, name: cleanName, suitColor }, 'reliable');
+      this.send(
+        {
+          kind: 'profile_update',
+          id: this.localId,
+          name: cleanName,
+          suitColor,
+          avatarUrl: avatarUrl ?? me?.avatarUrl,
+        },
+        'reliable',
+      );
       if (this.isHost()) {
         this.broadcastRoster();
       }
@@ -1350,6 +1362,7 @@ export class CoopSessionManager {
         if (target) {
           target.name = p.name;
           target.suitColor = p.suitColor;
+          if (p.avatarUrl !== undefined) target.avatarUrl = p.avatarUrl;
         }
         if (this.isHost()) {
           this.rosterVersion += 1;
@@ -1980,10 +1993,12 @@ export class CoopSessionManager {
     suitColor: SuitColorId,
     slotIndex: number,
     isHost: boolean,
+    avatarUrl?: string,
   ): CoopPlayerState {
     return {
       id,
       name: name.trim().slice(0, 18) || 'Operative',
+      avatarUrl,
       suitColor,
       slotIndex,
       isHost,

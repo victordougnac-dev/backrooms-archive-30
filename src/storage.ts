@@ -1,3 +1,4 @@
+import { crazyGames } from './crazygames.ts';
 import type {
   AudioMixerSettings,
   GameSettings,
@@ -21,12 +22,10 @@ const memoryStorage = new Map<string, string>();
 
 function storageGet(key: string): string | null {
   try {
-    if (typeof localStorage !== 'undefined') {
-      const v = localStorage.getItem(key);
-      if (v !== null) return v;
-    }
+    const cgVal = crazyGames.getDataItem(key);
+    if (cgVal !== null) return cgVal;
   } catch {
-    // fall through to memory mirror
+    // fall through
   }
   return memoryStorage.get(key) ?? null;
 }
@@ -34,14 +33,11 @@ function storageGet(key: string): string | null {
 function storageSet(key: string, value: string): boolean {
   memoryStorage.set(key, value);
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(key, value);
-      return true;
-    }
+    crazyGames.setDataItem(key, value);
+    return true;
   } catch {
-    // fallback handled by memory mirror
+    return false;
   }
-  return false;
 }
 
 export const DEFAULT_AUDIO_MIXER: AudioMixerSettings = {
@@ -648,18 +644,40 @@ export function deleteSaveSlot(slotId: string): boolean {
   return false;
 }
 
+export function migrateLocalToSdkData(): { hasCloudData: boolean } {
+  if (!crazyGames.isDataModuleAvailable()) {
+    return { hasCloudData: false };
+  }
+  const keysToSync = [SAVE_KEY, SOLO_SLOTS_KEY, PARTY_SLOTS_KEY, MIGRATED_V3_KEY, SETTINGS_KEY];
+  let hasCloudData = false;
+  for (const k of keysToSync) {
+    const cloudVal = crazyGames.getRawSdkDataItem(k);
+    if (cloudVal !== null) {
+      hasCloudData = true;
+      memoryStorage.set(k, cloudVal);
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.setItem(k, cloudVal);
+      } catch {
+        // ignore
+      }
+    } else if (typeof localStorage !== 'undefined') {
+      try {
+        const localVal = localStorage.getItem(k);
+        if (localVal !== null) {
+          crazyGames.setDataItem(k, localVal);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return { hasCloudData };
+}
+
 export function clearAllSaveSlotsForTesting(): void {
   memoryStorage.clear();
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(SAVE_KEY);
-      localStorage.removeItem(LEGACY_SLOTS_KEY);
-      localStorage.removeItem(SOLO_SLOTS_KEY);
-      localStorage.removeItem(PARTY_SLOTS_KEY);
-      localStorage.removeItem(MIGRATED_V3_KEY);
-    }
-  } catch {
-    // ignore
+  for (const k of [SAVE_KEY, LEGACY_SLOTS_KEY, SOLO_SLOTS_KEY, PARTY_SLOTS_KEY, MIGRATED_V3_KEY]) {
+    crazyGames.removeDataItem(k);
   }
 }
 

@@ -829,7 +829,14 @@ export class GameEngine {
     this.save.suitColor = suitColor;
     this.callbacks.onSaveChanged();
     const safeLevel = levelId === -2 ? 0 : levelId;
-    const code = this.coop.createRoom(this.save.playerName, suitColor, undefined, safeLevel, this.save.playMode);
+    const code = this.coop.createRoom(
+      this.save.playerName,
+      suitColor,
+      undefined,
+      safeLevel,
+      this.save.playMode,
+      crazyGames.getAvatarUrl() ?? undefined,
+    );
     this.syncCrazyGamesRoomState();
     return code;
   }
@@ -867,7 +874,13 @@ export class GameEngine {
   async joinCoopRoom(roomCode: string, name: string, suitColor: SuitColorId): Promise<{ ok: boolean; reason?: string }> {
     this.save.playerName = name.trim().slice(0, 18) || 'Operative';
     this.save.suitColor = suitColor;
-    const res = await this.coop.joinRoom(roomCode, this.save.playerName, suitColor);
+    const res = await this.coop.joinRoom(
+      roomCode,
+      this.save.playerName,
+      suitColor,
+      6500,
+      crazyGames.getAvatarUrl() ?? undefined,
+    );
     if (res.ok) {
       this.syncCrazyGamesRoomState();
     } else {
@@ -886,7 +899,7 @@ export class GameEngine {
     this.save.playerName = name.trim().slice(0, 18) || 'Operative';
     this.save.suitColor = suitColor;
     this.viewModel.setHazmatMode((this.built?.data.definition.id ?? 0) >= -1, suitColor);
-    this.coop.updateLocalProfile(this.save.playerName, suitColor);
+    this.coop.updateLocalProfile(this.save.playerName, suitColor, crazyGames.getAvatarUrl() ?? undefined);
     this.callbacks.onSaveChanged();
   }
 
@@ -1076,6 +1089,40 @@ export class GameEngine {
     this.coop.requestRespawnNearSquad();
   }
 
+  grantAdRewardRevive(): void {
+    if (!this.built) return;
+    this.localDowned = false;
+    this.localDead = false;
+    this.downedBleedoutTimer = 0;
+    this.pendingDeathTimer = 0;
+    this.pendingDeathKillerKind = undefined;
+    this.faceJumpscare.clear();
+    this.player.health = Math.max(this.player.maxHealth, 3);
+    this.player.stamina = 100;
+    this.player.isExhausted = false;
+    this.player.sanity = Math.max(this.player.sanity, 75);
+    this.player.battery = Math.max(this.player.battery, 85);
+    this.player.flashlightOn = true;
+    this.player.adrenalineTimer = 6.0;
+    this.damageFlash = 0;
+    this.viewModel.root.visible = true;
+    this.setMode('playing');
+    this.sound.playPickup('item');
+    this.callbacks.onNotification('EMERGENCY REVIVE GRANTED — FULL HEALTH & 85% BATTERY RESTORED!');
+    this.callbacks.onSaveChanged();
+  }
+
+  grantAdRewardSupply(): void {
+    this.save.inventory.medkits += 1;
+    this.save.inventory.batteries += 1;
+    this.save.inventory.almondWater += 1;
+    this.player.battery = Math.min(100, this.player.battery + 50);
+    this.player.sanity = Math.min(100, this.player.sanity + 25);
+    this.sound.playPickup('item');
+    this.callbacks.onNotification('SUPPLY DROP DELIVERED — +1 MEDKIT, +1 BATTERY, +1 ALMOND WATER');
+    this.callbacks.onSaveChanged();
+  }
+
   private triggerDeathJumpscare(damageEventId: string, entityKind: EntityKind): void {
     if (this.handledDamageEvents.has(damageEventId)) return;
     this.handledDamageEvents.add(damageEventId);
@@ -1098,6 +1145,8 @@ export class GameEngine {
     }
     if (mode === 'playing') {
       this.sound.ensureContext();
+      const inPassivePrologue =
+        Boolean(this.built && this.built.data.definition.id === -2 && this.prologue?.isIntroActive());
       if (this.built) {
         if (this.built.data.definition.id !== -2) {
           this.sound.startLevelSoundscape(this.built.data.definition.id, this.built.data.definition.biome);
@@ -1113,7 +1162,11 @@ export class GameEngine {
           partySize: this.coop.isActive() ? this.coop.getConnectedPlayers().length : 1,
         });
       }
-      crazyGames.gameplayStart();
+      if (inPassivePrologue) {
+        crazyGames.gameplayStop();
+      } else {
+        crazyGames.gameplayStart();
+      }
     } else {
       if (mode === 'menu') {
         this.sound.startMenuAmbience();
@@ -1625,6 +1678,7 @@ export class GameEngine {
       this.callbacks.onSaveChanged();
     }
     this.sound.startLevelSoundscape(def.id, def.biome);
+    this.setMode('playing');
 
     this.noclipCutscene.setSpawnTarget(
       this.built.data.spawnPos.x,

@@ -2528,7 +2528,7 @@ body,
   }
   .coop-slot {
     padding: 4px 8px;
-    font-size: 10px;
+    font-size: 11px;
   }
   .coop-room-badge {
     padding: 6px 8px;
@@ -2542,18 +2542,105 @@ body,
   }
   .hazmat-showcase-meta {
     padding: 4px 8px;
-    font-size: 10px;
+    font-size: 11px;
   }
   .suit-swatch-row {
     gap: 4px;
   }
   .suit-swatch {
     padding: 3px 6px;
-    font-size: 9px;
+    font-size: 11px;
   }
   .coop-squad-hud {
     max-width: 170px;
     padding: 4px 6px;
-    font-size: 9px;
+    font-size: 11px;
+  }
+}
+
+.cg-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 3px;
+  object-fit: cover;
+  border: 1px solid rgba(212, 184, 108, 0.55);
+  flex-shrink: 0;
+}
+
+.cg-avatar-sm {
+  width: 18px;
+  height: 18px;
+  border-radius: 2px;
+  object-fit: cover;
+  border: 1px solid rgba(212, 184, 108, 0.45);
+  flex-shrink: 0;
+}
+
+.cg-friends-box {
+  border: 1px solid var(--border-subtle);
+  background: rgba(12, 10, 7, 0.72);
+  padding: 8px 10px;
+}
+
+.cg-friends-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 116px;
+  overflow-y: auto;
+}
+
+.cg-friend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+}
+
+@media (min-width: 780px) and (min-height: 440px) {
+  .hud-level-meta,
+  .hud-objective,
+  .quest-kicker,
+  .quest-step-item,
+  .quest-text,
+  .cam-telemetry,
+  .emf-header,
+  .emf-bearing,
+  .vitals-panel,
+  .breath-label,
+  .film-caption-kicker,
+  .film-skip-hint,
+  .nostalgic-kicker,
+  .nostalgic-skip,
+  .item-slot,
+  .controls-strip,
+  .pause-coop-pill,
+  .quiet-link,
+  .menu-kicker,
+  .horror-rec-badge,
+  .title-serial,
+  .horror-party-kicker,
+  .title-corner-stamp,
+  .archive-strip,
+  .btn-tag,
+  .dossier-heading,
+  .diff-btn,
+  .stat-box-lbl,
+  .chip,
+  .level-card-top,
+  .settings-tab,
+  .suit-swatch,
+  .hazmat-showcase-badge,
+  .lobby-status-strip,
+  .invite-link-inp,
+  .ready-pill,
+  .coop-hud-member,
+  .pointer-hint,
+  .save-badge,
+  .keybind-section-title {
+    font-size: 11px;
   }
 }

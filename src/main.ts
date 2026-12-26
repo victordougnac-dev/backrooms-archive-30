@@ -1,10 +1,18 @@
 import './style.css';
 import { crazyGames } from './crazygames.ts';
 import { GameEngine } from './game/GameEngine.ts';
-import { loadSaveData, loadSettings, loadSoloSaveSlots, upsertSaveSlot, writeSaveData } from './storage.ts';
+import {
+  loadSaveData,
+  loadSettings,
+  loadSoloSaveSlots,
+  migrateLocalToSdkData,
+  upsertSaveSlot,
+  writeSaveData,
+} from './storage.ts';
 import { GameUI } from './ui/GameUI.ts';
 
 function bootstrap(): void {
+  crazyGames.loadingStart();
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
   const uiRoot = document.getElementById('ui-root') as HTMLElement;
 
@@ -58,14 +66,34 @@ function bootstrap(): void {
     ui?.handlePlatformJoinRoom(inviteParams);
   });
 
-  void crazyGames.init().then(() => {
-    crazyGames.loadingStart();
-    ui?.refreshPlatformDeviceState();
+  const applyAuthenticatedProfile = () => {
     const cgUser = crazyGames.getUsername();
     if (cgUser && (!save.playerName || save.playerName === 'Operative')) {
       save.playerName = cgUser.slice(0, 18);
       writeSaveData(save);
     }
+    if (engine.getCoopState().active) {
+      engine.setCoopProfile(save.playerName ?? 'Operative', save.suitColor ?? 'yellow');
+    }
+  };
+
+  crazyGames.onAuthChange(() => {
+    const { hasCloudData } = migrateLocalToSdkData();
+    if (hasCloudData) {
+      ui?.syncCloudState(loadSettings(), loadSaveData());
+    }
+    applyAuthenticatedProfile();
+    ui?.refreshPlatformDeviceState();
+  });
+
+  void crazyGames.init().then(() => {
+    const { hasCloudData } = migrateLocalToSdkData();
+    if (hasCloudData) {
+      ui?.syncCloudState(loadSettings(), loadSaveData());
+    }
+    ui?.refreshPlatformDeviceState();
+    applyAuthenticatedProfile();
+    void crazyGames.hasAdblock();
 
     // Personal CrazyGames Data Module restores only personal Solo progression (never overwrites Party saves)
     const soloCloudRaw =
@@ -96,13 +124,15 @@ function bootstrap(): void {
     }
 
     requestAnimationFrame(() => {
-      crazyGames.loadingStop();
-      const inviteRoom = crazyGames.getInviteRoomCode();
-      if (inviteRoom) {
-        void ui?.handleInviteLaunch(inviteRoom);
-      } else if (crazyGames.isInstantMultiplayer()) {
-        ui?.launchInstantMultiplayerLobby();
-      }
+      requestAnimationFrame(() => {
+        crazyGames.loadingStop();
+        const inviteRoom = crazyGames.getInviteRoomCode();
+        if (inviteRoom) {
+          void ui?.handleInviteLaunch(inviteRoom);
+        } else if (crazyGames.isInstantMultiplayer()) {
+          ui?.launchInstantMultiplayerLobby();
+        }
+      });
     });
   });
 }

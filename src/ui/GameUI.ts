@@ -637,6 +637,39 @@ export class GameUI {
     this.syncAutoTouchMode();
   }
 
+  syncCloudState(nextSettings: GameSettings, nextSave: SaveData): void {
+    Object.assign(this.settings, nextSettings);
+    if (nextSave.highestUnlocked > this.save.highestUnlocked) {
+      this.save.highestUnlocked = nextSave.highestUnlocked;
+    }
+    for (const lvl of nextSave.completedLevels) {
+      if (!this.save.completedLevels.includes(lvl)) {
+        this.save.completedLevels.push(lvl);
+      }
+    }
+    for (const note of nextSave.discoveredNotes) {
+      if (!this.save.discoveredNotes.includes(note)) {
+        this.save.discoveredNotes.push(note);
+      }
+    }
+    for (const rel of nextSave.collectedRelics) {
+      if (!this.save.collectedRelics.includes(rel)) {
+        this.save.collectedRelics.push(rel);
+      }
+    }
+    if (nextSave.playerName && (!this.save.playerName || this.save.playerName === 'Operative')) {
+      this.save.playerName = nextSave.playerName;
+    }
+    if (nextSave.activeSlotId && !this.save.activeSlotId) {
+      this.save.activeSlotId = nextSave.activeSlotId;
+      this.save.currentLevel = nextSave.currentLevel;
+    }
+    this.engine.updateSettings(this.settings);
+    this.engine.updateSaveRef(this.save);
+    if (this.overlay === 'play') this.showPlayScreen();
+    else if (this.overlay === 'coop') this.showCoopLobby();
+  }
+
   handleReturnToLobby(): void {
     this.pendingSaveHostSlot = null;
     this.coopLobbyError = '';
@@ -1346,6 +1379,13 @@ export class GameUI {
       .replace(/"/g, '&quot;');
   }
 
+  private safeAvatarUrl(url?: string | null): string | null {
+    if (!url || typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (/^https:\/\/[a-z0-9.-]+/i.test(trimmed)) return trimmed;
+    return null;
+  }
+
   showTitle(): void {
     this.pendingSaveHostSlot = null;
     this.setOverlayMode('title');
@@ -1424,7 +1464,7 @@ export class GameUI {
         this.applySaveSlotToActive(newSlot);
         this.engine.resetRunTimer();
         this.setOverlayMode('hud');
-        this.engine.startLevel(-2, false);
+        this.engine.startLevel(0, false, true);
       }, 420);
     });
 
@@ -1797,7 +1837,11 @@ export class GameUI {
                 }
                 <button class="btn ${!canContinueSolo ? 'btn-primary' : ''}" id="btn-sp-new" type="button">
                   <span>NEW SOLO GAME</span>
-                  <span class="btn-tag">INTRO → LVL 0</span>
+                  <span class="btn-tag">FALL → LVL 0</span>
+                </button>
+                <button class="btn" id="btn-sp-prologue" type="button">
+                  <span>CINEMATIC STORY INTRO</span>
+                  <span class="btn-tag">OAKRIDGE</span>
                 </button>
                 <button class="btn" id="btn-sp-saves" type="button">
                   <span>SOLO SAVED GAMES (${soloSlots.length})</span>
@@ -1816,10 +1860,15 @@ export class GameUI {
               </div>
 
               <div class="hazmat-preview-box">
+                ${
+                  this.safeAvatarUrl(crazyGames.getAvatarUrl())
+                    ? `<img class="cg-avatar" src="${this.escapeHtml(this.safeAvatarUrl(crazyGames.getAvatarUrl())!)}" alt="" />`
+                    : ''
+                }
                 <span class="suit-dot" style="width:14px;height:14px;background:${mySpec.cssHex};"></span>
                 <div style="font-family:var(--font-mono);font-size:11px;line-height:1.45;">
-                  <div style="color:#dfd6bc;">${myName}</div>
-                  <div style="color:${mySpec.cssHex};font-size:10px;opacity:0.86;">${mySpec.label.toUpperCase()}</div>
+                  <div style="color:#dfd6bc;">${this.escapeHtml(myName)}</div>
+                  <div style="color:${mySpec.cssHex};font-size:11px;opacity:0.86;">${mySpec.label.toUpperCase()}</div>
                 </div>
               </div>
 
@@ -1920,7 +1969,27 @@ export class GameUI {
       this.applySaveSlotToActive(newSlot);
       this.engine.resetRunTimer();
       this.setOverlayMode('hud');
-      this.engine.startLevel(-2, false);
+      this.engine.startLevel(0, false, true);
+    });
+
+    this.modalHost.querySelector('#btn-sp-prologue')?.addEventListener('click', () => {
+      if (this.engine.getCoopState().active) {
+        this.engine.leaveCoopRoom();
+      }
+      this.pendingSaveHostSlot = null;
+      this.save.playMode = 'story';
+      this.save.difficulty = 'survival';
+      const newSlot = createNewSoloSaveSlot({
+        hostName: this.save.playerName ?? 'Operative',
+        suitColor: this.save.suitColor ?? 'yellow',
+        playMode: 'story',
+        initialLevel: 0,
+        carryMetaFrom: this.save,
+      });
+      this.applySaveSlotToActive(newSlot);
+      this.engine.resetRunTimer();
+      this.setOverlayMode('hud');
+      this.engine.startLevel(-2, false, true);
     });
 
     this.modalHost.querySelector('#btn-mp-lobby')?.addEventListener('click', () => {
@@ -2415,11 +2484,13 @@ export class GameUI {
     const net = coop.networkStatus;
     const inviteUrl = coop.active && coop.roomCode ? crazyGames.getCachedInviteUrl(coop.roomCode) : '';
 
+    const myAvatar = this.safeAvatarUrl(crazyGames.getAvatarUrl());
     const slotRows = [0, 1, 2, 3].map((slotIdx) => {
       if (!coop.active) {
         if (slotIdx === 0) {
           return `<div class="coop-slot" id="coop-preview-slot-0">
             <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+              ${myAvatar ? `<img class="cg-avatar-sm" src="${this.escapeHtml(myAvatar)}" alt="" />` : ''}
               <span class="suit-dot" id="coop-preview-dot-0" style="background:${mySpec.cssHex};"></span>
               <strong id="coop-preview-name-0" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(myName)} (YOU)</strong>
             </span>
@@ -2435,8 +2506,10 @@ export class GameUI {
       const spec = SUIT_COLOR_CATALOG[member.suitColor] ?? SUIT_COLOR_CATALOG.yellow;
       const isMe = member.id === coop.localId;
       const isMemberReady = member.isHost || Boolean(member.ready);
+      const av = this.safeAvatarUrl(member.avatarUrl ?? (isMe ? myAvatar : null));
       return `<div class="coop-slot">
         <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+          ${av ? `<img class="cg-avatar-sm" src="${this.escapeHtml(av)}" alt="" />` : ''}
           <span class="suit-dot" style="background:${spec.cssHex};"></span>
           <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(member.name)}${isMe ? ' (YOU)' : ''}</strong>
         </span>
@@ -2515,7 +2588,7 @@ export class GameUI {
                 coop.active
                   ? `<div class="coop-room-badge">
                       <div>
-                        <div style="font-size:9px;opacity:0.7;letter-spacing:0.14em;">CODE</div>
+                        <div style="font-size:11px;opacity:0.78;letter-spacing:0.12em;">CODE</div>
                         <div class="party-code-display" id="coop-room-code-txt">${coop.roomCode}</div>
                       </div>
                       <div style="display:flex;flex-wrap:wrap;gap:6px;">
@@ -2549,6 +2622,8 @@ export class GameUI {
                     </div>`
               }
 
+              <div class="cg-friends-box hidden" id="coop-friends-box"></div>
+
               ${
                 this.coopLobbyError
                   ? `<div class="party-error-box" id="coop-err-banner">${this.escapeHtml(this.coopLobbyError)}</div>`
@@ -2579,7 +2654,7 @@ export class GameUI {
                     : ''
               }
 
-              <details style="font-family:var(--font-mono);font-size:10px;opacity:0.75;margin-top:2px;">
+              <details style="font-family:var(--font-mono);font-size:11px;opacity:0.78;margin-top:2px;">
                 <summary style="cursor:pointer;">Connection Help (WebRTC P2P)</summary>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
                   <div style="display:flex;flex-wrap:wrap;gap:6px;">
@@ -2595,6 +2670,43 @@ export class GameUI {
         </div>
       </div>
     `;
+
+    const friendsBox = this.modalHost.querySelector('#coop-friends-box') as HTMLElement | null;
+    if (friendsBox && crazyGames.isSdkReady()) {
+      void crazyGames.listFriends(8).then((friends) => {
+        if (this.overlay !== 'coop' || !friendsBox.isConnected || friends.length === 0) return;
+        friendsBox.classList.remove('hidden');
+        friendsBox.innerHTML = `
+          <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-amber);margin-bottom:4px;">CRAZYGAMES FRIENDS</div>
+          <div class="cg-friends-list">
+            ${friends
+              .map((fr) => {
+                const fav = this.safeAvatarUrl(fr.profilePictureUrl);
+                return `<div class="cg-friend-row">
+                  <span style="display:flex;align-items:center;gap:6px;min-width:0;">
+                    ${fav ? `<img class="cg-avatar-sm" src="${this.escapeHtml(fav)}" alt="" />` : ''}
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.escapeHtml(fr.username)}</span>
+                  </span>
+                  <button class="btn btn-sm" data-invite-friend="1" type="button">INVITE</button>
+                </div>`;
+              })
+              .join('')}
+          </div>
+        `;
+        friendsBox.querySelectorAll<HTMLButtonElement>('[data-invite-friend]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const cur = this.engine.getCoopState();
+            const activeCode =
+              cur.active && cur.roomCode
+                ? cur.roomCode
+                : this.engine.createCoopRoom(myName, this.save.suitColor ?? 'yellow', this.selectedCoopStartLevel);
+            void this.shareOrCopyInviteLink(activeCode).then(() => {
+              if (!cur.active) this.showCoopLobby();
+            });
+          });
+        });
+      });
+    }
 
     const coopStageEl = this.modalHost.querySelector('#hazmat-showcase-stage') as HTMLElement | null;
     if (coopStageEl) {
@@ -3502,6 +3614,14 @@ export class GameUI {
                   </button>`
                 : ''
             }
+            ${
+              !coop.active && activeId >= 0 && this.save.playMode === 'story' && crazyGames.isSdkReady()
+                ? `<button class="btn" id="btn-pause-reward-ad" type="button">
+                    <span>EMERGENCY SUPPLY DROP (WATCH AD)</span>
+                    <span class="btn-tag">+KIT / +BAT</span>
+                  </button>`
+                : ''
+            }
             <button class="btn" id="btn-pause-settings" type="button">
               <span>SETTINGS</span>
               <span class="btn-tag">${t.configTag}</span>
@@ -3537,6 +3657,25 @@ export class GameUI {
     this.modalHost.querySelector('#btn-pause-lobby')?.addEventListener('click', () => {
       this.persistActiveSave();
       this.engine.returnCoopToLobby();
+    });
+    this.modalHost.querySelector('#btn-pause-reward-ad')?.addEventListener('click', () => {
+      let granted = false;
+      crazyGames.requestRewardedAd(
+        () => this.engine.setAdAudioPaused(true),
+        () => {
+          granted = true;
+          this.engine.grantAdRewardSupply();
+        },
+        (err) => {
+          this.engine.setAdAudioPaused(false);
+          if (granted) {
+            this.setOverlayMode('hud');
+            this.engine.setMode('playing');
+          } else if (err) {
+            this.showNotification('Supply ad unavailable right now — continue exploring!');
+          }
+        },
+      );
     });
     this.modalHost.querySelector('#btn-restart-lvl')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
@@ -3704,6 +3843,14 @@ export class GameUI {
           <p class="menu-subtitle">${causeLine ? `<strong>${this.escapeHtml(causeLine)}</strong> ` : ''}${t.deathBody(def.code, def.name)}</p>
           <div class="btn-stack">
             ${
+              !coop.active && levelId >= 0 && this.save.playMode === 'story' && crazyGames.isSdkReady()
+                ? `<button class="btn btn-primary" id="btn-death-reward-ad" type="button">
+                    <span>SECOND CHANCE REVIVE (WATCH AD)</span>
+                    <span class="btn-tag">KEEP PROGRESS</span>
+                  </button>`
+                : ''
+            }
+            ${
               squadStillActive
                 ? `<button class="btn btn-primary" id="btn-respawn-coop" type="button">
                     <span>REJOIN SQUAD (RESPAWN NEAR TEAM)</span>
@@ -3731,18 +3878,40 @@ export class GameUI {
       </div>
     `;
 
+    this.modalHost.querySelector('#btn-death-reward-ad')?.addEventListener('click', () => {
+      let revived = false;
+      crazyGames.requestRewardedAd(
+        () => this.engine.setAdAudioPaused(true),
+        () => {
+          revived = true;
+          this.engine.grantAdRewardRevive();
+        },
+        (err) => {
+          this.engine.setAdAudioPaused(false);
+          if (revived) {
+            this.setOverlayMode('hud');
+          } else if (err) {
+            this.showNotification('Rewarded ad unavailable right now — use Retry Sector below.');
+          }
+        },
+      );
+    });
     this.modalHost.querySelector('#btn-respawn-coop')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
       this.engine.requestCoopRespawn();
     });
     this.modalHost.querySelector('#btn-retry-lvl')?.addEventListener('click', () => {
       if (!canHostControl) return;
-      this.setOverlayMode('hud');
-      if (this.engine.getCoopState().active) {
-        this.engine.advanceCoopOrSoloNextLevel(levelId);
-      } else {
-        this.engine.startLevel(levelId, false);
-      }
+      const runRetry = () => {
+        this.engine.setAdAudioPaused(false);
+        this.setOverlayMode('hud');
+        if (this.engine.getCoopState().active) {
+          this.engine.advanceCoopOrSoloNextLevel(levelId);
+        } else {
+          this.engine.startLevel(levelId, false);
+        }
+      };
+      crazyGames.requestMidgameAd(() => this.engine.setAdAudioPaused(true), runRetry);
     });
     this.modalHost.querySelector('#btn-dead-lobby')?.addEventListener('click', () => {
       this.engine.returnCoopToLobby();
