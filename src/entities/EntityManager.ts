@@ -144,6 +144,9 @@ export interface EntityUpdateResult {
   hitPlayerIds: string[];
   damageEvents: EntityDamageEvent[];
   flashlightFlicker: number;
+  flashlightScareEvents: Array<{ playerId: string; entityKind: EntityKind; entityName: string }>;
+  nearbyScareableDist: number;
+  nearbyScareableKind: EntityKind | null;
   hasBoss: boolean;
   bossHp: number;
   bossMaxHp: number;
@@ -452,7 +455,7 @@ export class EntityManager {
     }
     scored.sort((a, b) => b.score - a.score);
 
-    const maxTries = Math.min(8, scored.length);
+    const maxTries = Math.min(3, scored.length);
     for (let i = 0; i < maxTries; i++) {
       const cand = scored[i];
       const worldPath = this.computeWorldPath(
@@ -1248,6 +1251,9 @@ export class EntityManager {
         hitPlayerIds: [],
         damageEvents: [],
         flashlightFlicker: 0,
+        flashlightScareEvents: [],
+        nearbyScareableDist: 999,
+        nearbyScareableKind: null,
         hasBoss: bossStatus.hasBoss,
         bossHp: bossStatus.hp,
         bossMaxHp: bossStatus.maxHp,
@@ -1296,6 +1302,9 @@ export class EntityManager {
     let alertedKind: EntityKind | null = null;
     const hitPlayerIds: string[] = [];
     const damageEvents: EntityDamageEvent[] = [];
+    const flashlightScareEvents: Array<{ playerId: string; entityKind: EntityKind; entityName: string }> = [];
+    let nearbyScareableDist = 999;
+    let nearbyScareableKind: EntityKind | null = null;
     let bossDamaged = false;
     const audioCues: EntityAudioCue[] = [];
 
@@ -1367,6 +1376,23 @@ export class EntityManager {
         const lookDot = toEntX * flatLookX + toEntZ * flatLookZ;
         const lookingDown = p.lookDirY < -0.26;
         const los = this.hasLineOfSight(ent.x, ent.z, p.x, p.z);
+
+        if (
+          pi === 0 &&
+          !ent.isBoss &&
+          !prof.gazeFreeze &&
+          ent.state !== 'flee' &&
+          ent.state !== 'stunned' &&
+          !p.isHiding &&
+          !ent.fearedPlayers.has(p.id) &&
+          los &&
+          dist < 9.5 &&
+          dy < 3.0 &&
+          dist < nearbyScareableDist
+        ) {
+          nearbyScareableDist = dist;
+          nearbyScareableKind = ent.kind;
+        }
 
         // Gaze check across ALL connected players
         if (!p.isHiding && !lookingDown && los && lookDot > 0.36 && (p.flashlightOn || dist < 8.5)) {
@@ -1488,6 +1514,11 @@ export class EntityManager {
           ent.path = fleeDest.worldPath.map((pt) => worldToGrid(pt.x, pt.z, gs, cs));
           ent.repathTimer = 0.65;
           ent.recoveryTimer = 0;
+          flashlightScareEvents.push({
+            playerId: faceFlashPlayer.id,
+            entityKind: ent.kind,
+            entityName: prof.name,
+          });
           audioCues.push({
             entityId: ent.id,
             kind: ent.kind,
@@ -2278,6 +2309,9 @@ export class EntityManager {
       hitPlayerIds,
       damageEvents,
       flashlightFlicker,
+      flashlightScareEvents,
+      nearbyScareableDist,
+      nearbyScareableKind,
       hasBoss: bossStatus.hasBoss,
       bossHp: latestBoss.hp,
       bossMaxHp: latestBoss.maxHp,

@@ -2152,6 +2152,35 @@ body,
   z-index: 6;
 }
 
+.hud-tactical-tip {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(560px, 78vw);
+  padding: 6px 14px;
+  background: rgba(18, 13, 6, 0.86);
+  border: 1px solid rgba(235, 196, 86, 0.72);
+  border-left: 3px solid var(--accent-amber);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.07em;
+  color: #f7e4a3;
+  text-align: center;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  z-index: 7;
+}
+
+.is-mobile-device .hud-tactical-tip {
+  top: 46px;
+  max-width: min(420px, 64vw);
+  padding: 4px 10px;
+  font-size: 9.5px;
+}
+
 /* Compact Laptop & Short-Viewport Responsive Adjustments (e.g. 960x540) */
 @media (max-height: 620px) {
   .horror-title-backdrop {

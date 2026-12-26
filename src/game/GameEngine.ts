@@ -122,6 +122,7 @@ export interface HudSnapshot {
   localDowned?: boolean;
   pointerLocked?: boolean;
   onboardingHint?: string | null;
+  tacticalTip?: string | null;
 }
 
 export interface EngineCallbacks {
@@ -188,9 +189,15 @@ export class GameEngine {
   private fusesCollected = 0;
   private currentLevelSeed = 42;
   private levelElapsed = 0;
+  private activePlayElapsed = 0;
   private autoSaveAccum = 0;
   private runElapsed = 0;
   private stuckHintShown = false;
+  private flashlightScareTipShown = false;
+  private flashlightScareToastCd = 0;
+  private scareableHintGrace = 0;
+  private readonly chosenLightIdx: number[] = [];
+  private readonly chosenLightDist: number[] = [];
   private totalMovedOnLevel = 0;
   private adAudioPaused = false;
   private damageFlash = 0;
@@ -1289,6 +1296,11 @@ export class GameEngine {
     this.pendingDeathTimer = 0;
     this.pendingDeathKillerKind = undefined;
     this.stuckHintShown = false;
+    this.scareableHintGrace = 0;
+    this.flashlightScareToastCd = 0;
+    if (levelId === 0 && !keepStats) {
+      this.flashlightScareTipShown = false;
+    }
     this.totalMovedOnLevel = 0;
     this.autoSaveAccum = 0;
 
@@ -1323,6 +1335,7 @@ export class GameEngine {
     this.exploredGrid = new Uint8Array(def.gridSize * def.gridSize);
     this.fusesCollected = 0;
     this.levelElapsed = 0;
+    this.activePlayElapsed = 0;
     this.damageFlash = 0;
 
     if (this.coop.isActive()) {
@@ -1705,6 +1718,7 @@ export class GameEngine {
     this.exploredGrid = new Uint8Array(def.gridSize * def.gridSize);
     this.fusesCollected = 0;
     this.levelElapsed = 0;
+    this.activePlayElapsed = 0;
     this.damageFlash = 0;
     this.stuckHintShown = false;
     this.totalMovedOnLevel = 0;
@@ -2070,12 +2084,13 @@ export class GameEngine {
         this.rafId = requestAnimationFrame(tick);
         return;
       }
+      const largeViewport = window.innerWidth * window.innerHeight > 700000;
       const softInterval = this.prologue?.isIntroActive()
-        ? 85
+        ? 90
         : this.mode === 'menu' && !this.menuEnterActive
           ? 240
           : this.mode === 'playing'
-            ? 55
+            ? (largeViewport ? 96 : 76)
             : 150;
       if (this.isSoftwareGpu && now - this.lastSoftRenderTime < softInterval) {
         this.rafId = requestAnimationFrame(tick);
@@ -2094,13 +2109,13 @@ export class GameEngine {
       }
       const rMs = performance.now() - rStart;
       // Smooth dynamic resolution & shadow trimming on sustained GPU bottlenecks
-      if (!this.isSoftwareGpu && this.mode === 'playing' && this.levelElapsed > 1.0) {
-        const slowThreshold = this.deviceProfile.isTouchFormFactor ? 22 : 30;
-        const slowStreakCap = this.deviceProfile.isTouchFormFactor ? 10 : 24;
+      if (!this.isSoftwareGpu && this.mode === 'playing' && this.levelElapsed > 1.8) {
+        const slowThreshold = this.deviceProfile.isTouchFormFactor ? 26 : 33;
+        const slowStreakCap = this.deviceProfile.isTouchFormFactor ? 28 : 44;
         if (rMs > slowThreshold) {
           this.slowRenderStreak += 1;
           this.fastRenderStreak = 0;
-          if (this.slowRenderStreak >= 14 && !this.adaptiveShadowTrimmed && this.renderer.shadowMap.enabled) {
+          if (this.slowRenderStreak >= 22 && !this.adaptiveShadowTrimmed && this.renderer.shadowMap.enabled) {
             this.adaptiveShadowTrimmed = true;
             this.renderer.shadowMap.enabled = false;
             this.flashlight.castShadow = false;
@@ -2111,9 +2126,9 @@ export class GameEngine {
           }
         } else {
           this.slowRenderStreak = 0;
-          if (rMs < 13) {
+          if (rMs < 11) {
             this.fastRenderStreak += 1;
-            if (this.fastRenderStreak >= 100) {
+            if (this.fastRenderStreak >= 180) {
               this.fastRenderStreak = 0;
               if (this.dynamicDprScale < 1.0) {
                 this.dynamicDprScale = Math.min(1.0, this.dynamicDprScale + 0.05);
@@ -2155,8 +2170,10 @@ export class GameEngine {
 
     if (usePooledLights) {
       const poolLen = this.pooledLevelLights.length;
-      const chosenIdx: number[] = [];
-      const chosenDist: number[] = [];
+      const chosenIdx = this.chosenLightIdx;
+      const chosenDist = this.chosenLightDist;
+      chosenIdx.length = 0;
+      chosenDist.length = 0;
       let worstSlot = 0;
       let worstDist = -1;
       for (let i = 0; i < this.built.flickerLights.length; i++) {
@@ -3117,6 +3134,7 @@ export class GameEngine {
     this.viewModel.root.visible = !this.localDowned;
 
     this.levelElapsed += dt;
+    this.activePlayElapsed += dt;
     this.runElapsed += dt;
     this.autoSaveAccum += dt;
     if (this.autoSaveAccum >= 8.0 && this.built.data.definition.id >= 0) {
@@ -3299,12 +3317,16 @@ export class GameEngine {
       const snaps = this.entities.getSnapshots();
       if (snaps.length > 0) this.entities.applySnapshots(snaps, dt);
       let near = 999;
+      let nearScareDist = 999;
       let anyCh = false;
       for (const s of snaps) {
         if (s.defeated) continue;
         if (s.state === 'chase') anyCh = true;
         const d = Math.hypot(s.x - this.player.x, s.z - this.player.z);
         if (d < near) near = d;
+        if (s.state !== 'flee' && s.state !== 'stunned' && s.kind !== 'architect_zero' && d < nearScareDist) {
+          nearScareDist = d;
+        }
       }
       const bStat = this.entities.getBossStatus();
       entRes = {
@@ -3316,6 +3338,9 @@ export class GameEngine {
         hitPlayerIds: [],
         damageEvents: [],
         flashlightFlicker: near < 14 ? Math.max(0, 1 - near / 14) : 0,
+        flashlightScareEvents: [],
+        nearbyScareableDist: nearScareDist,
+        nearbyScareableKind: null,
         hasBoss: bStat.hasBoss,
         bossHp: bStat.hp,
         bossMaxHp: bStat.maxHp,
@@ -3323,6 +3348,22 @@ export class GameEngine {
         bossDefeated: bStat.defeated,
         audioCues: [],
       };
+    }
+
+    if (this.flashlightScareToastCd > 0) {
+      this.flashlightScareToastCd = Math.max(0, this.flashlightScareToastCd - dt);
+    }
+    const localPlayerId = this.coop.isActive() ? this.coop.localId : 'local';
+    for (const ev of entRes.flashlightScareEvents) {
+      if (ev.playerId === localPlayerId && this.flashlightScareToastCd <= 0) {
+        this.flashlightScareToastCd = 4.2;
+        this.scareableHintGrace = 0;
+        const scareMsg =
+          this.settings.language === 'sv'
+            ? `FICKLAMPAN SKRÄMDE ${ev.entityName.toUpperCase()} — Den flyr!`
+            : `FLASHLIGHT SCARED ${ev.entityName.toUpperCase()} — It's fleeing!`;
+        this.callbacks.onNotification(scareMsg);
+      }
     }
 
     for (const cue of entRes.audioCues) {
@@ -3592,7 +3633,10 @@ export class GameEngine {
 
     this.totalMovedOnLevel += this.localSpeed * dt;
     const consoles = this.built.data.coopConsoles ?? [];
-    const activeConsoles = consoles.filter((c) => c.activated).length;
+    let activeConsoles = 0;
+    for (let i = 0; i < consoles.length; i++) {
+      if (consoles[i].activated) activeConsoles += 1;
+    }
     const consolesReady = this.coop.isActive() ? this.coop.areConsolesUnlocked() : consoles.length === 0 || activeConsoles > 0;
     const valvePending = Boolean(this.built.data.pumpValve && !this.built.data.pumpValve.activated);
     const fusesPending = this.fusesCollected < this.built.data.definition.requiredFuses;
@@ -3609,7 +3653,7 @@ export class GameEngine {
       !this.stuckHintShown &&
       this.save.playMode !== 'test' &&
       this.built.data.definition.id >= 0 &&
-      this.levelElapsed >= 55 &&
+      this.activePlayElapsed >= 55 &&
       (fusesPending || valvePending || !consolesReady)
     ) {
       this.stuckHintShown = true;
@@ -3619,14 +3663,56 @@ export class GameEngine {
     let onboardingHint: string | null = null;
     if (
       (this.built.data.definition.id === 0 || this.built.data.definition.id === -1) &&
-      this.levelElapsed < 14 &&
-      this.totalMovedOnLevel < 3.5
+      this.activePlayElapsed < 20 &&
+      this.totalMovedOnLevel < 4.5
     ) {
       const moveKeys = `${formatKeyCodeLabel(binds.moveForward)}/${formatKeyCodeLabel(binds.moveLeft)}/${formatKeyCodeLabel(binds.moveBackward)}/${formatKeyCodeLabel(binds.moveRight)}`;
       onboardingHint =
         this.coop.isActive() && !crazyGames.isChatDisabled()
-          ? `[${moveKeys}] Move · Mouse Look · [${keyFlash} / RMB] Flashlight · [${keyInteract}] Interact · [${keyPing}] Radio Ping`
-          : `[${moveKeys}] Move · Mouse Look · [${keySprint}] Sprint · [${keyFlash} / RMB] Flashlight · [${keyInteract}] Interact`;
+          ? `[${moveKeys}] Move · [${keyFlash} / RMB] Flashlight (Scare ≤2.5m) · [${keyInteract}] Interact · [${keyPing}] Ping`
+          : `[${moveKeys}] Move · [${keySprint}] Sprint · [${keyFlash} / RMB] Flashlight (Scare ≤2.5m) · [${keyInteract}] Interact`;
+    }
+
+    let tacticalTip: string | null = null;
+    if (this.built.data.definition.id >= 0 && entRes.nearbyScareableDist <= 9.0) {
+      this.scareableHintGrace = 2.0;
+      if (!this.flashlightScareTipShown && this.flashlightScareToastCd <= 0) {
+        this.flashlightScareTipShown = true;
+        const touchDevice = this.deviceProfile.isTouchFormFactor;
+        const flashLabel = touchDevice ? 'LIGHT' : `${keyFlash} / RMB`;
+        this.callbacks.onNotification(
+          this.settings.language === 'sv'
+            ? `TIPS: Lys med ficklampan [${flashLabel}] i varelsens ansikte (≤2,5m) för att skrämma iväg den!`
+            : `TIP: Shine Flashlight [${flashLabel}] in an Entity's face (≤2.5m) to scare it away!`,
+        );
+      }
+    } else if (this.scareableHintGrace > 0) {
+      this.scareableHintGrace = Math.max(0, this.scareableHintGrace - dt);
+    }
+
+    if (this.built.data.definition.id >= 0 && this.scareableHintGrace > 0 && this.flashlightScareToastCd <= 0) {
+      const isSv = this.settings.language === 'sv';
+      if (!this.player.flashlightOn && this.player.battery > 1) {
+        tacticalTip = isSv
+          ? `VARELSE NÄRA — Tänd ficklampan [${keyFlash} / RMB] & lys i ansiktet (≤2,5m) för att skrämma den!`
+          : `ENTITY NEARBY — Turn ON Flashlight [${keyFlash} / RMB] & shine in its face (≤2.5m) to scare it!`;
+      } else {
+        tacticalTip = isSv
+          ? 'SIKTA FICKLAMPAN MOT VARELSENS ANSIKTE (≤2,5m) FÖR ATT SKRÄMMA IVÄG DEN!'
+          : 'SHINE FLASHLIGHT IN ENTITY FACE (≤2.5m) TO SCARE IT AWAY!';
+      }
+    } else if (
+      this.built.data.definition.id === 0 &&
+      this.save.playMode !== 'test' &&
+      this.activePlayElapsed >= 0.3 &&
+      this.activePlayElapsed < 18.0 &&
+      this.totalMovedOnLevel < 12.0 &&
+      !this.flashlightScareTipShown
+    ) {
+      tacticalTip =
+        this.settings.language === 'sv'
+          ? `TIPS: Lys med ficklampan [${keyFlash} / RMB] i en varelses ansikte (≤2,5m) för att skrämma iväg den!`
+          : `TIP: Shine Flashlight [${keyFlash} / RMB] in an entity's face (≤2.5m) to scare it away!`;
     }
 
     const promptText = this.tryInteract(false);
@@ -3699,6 +3785,7 @@ export class GameEngine {
       localDowned: this.localDowned,
       pointerLocked: document.pointerLockElement === this.renderer.domElement,
       onboardingHint,
+      tacticalTip,
     });
   }
 

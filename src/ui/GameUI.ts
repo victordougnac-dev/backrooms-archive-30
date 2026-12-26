@@ -93,6 +93,8 @@ export class GameUI {
   private lastSquadSig = '';
   private lastDamageOpacity = '';
   private lastSanityOpacity = '';
+  private lastGlitchOpacity = '';
+  private lastGlitchTearing = false;
   private lastBreathWidth = '';
   private lastEmfBarClasses: string[] = [];
   private lastEmfArrowRot = '';
@@ -122,6 +124,7 @@ export class GameUI {
   private questTextEl!: HTMLDivElement;
   private questStepsEl!: HTMLDivElement;
   private squadHudEl!: HTMLDivElement;
+  private tacticalTipEl!: HTMLDivElement;
   private pointerHintEl!: HTMLDivElement;
   private emfPanelEl!: HTMLDivElement;
   private emfStatusEl!: HTMLSpanElement;
@@ -382,6 +385,7 @@ export class GameUI {
       </div>
 
       <div class="reticle"></div>
+      <div class="hud-tactical-tip hidden" id="hud-tactical-tip"></div>
       <div class="hud-center-prompt hidden" id="hud-prompt"></div>
       <div class="pointer-hint hidden" id="hud-pointer-hint">Click viewport to lock mouse · [Esc] Unlock</div>
 
@@ -538,6 +542,7 @@ export class GameUI {
     this.questTextEl = this.hudLayer.querySelector('#hud-quest-text')!;
     this.questStepsEl = this.hudLayer.querySelector('#hud-quest-steps')!;
     this.squadHudEl = this.hudLayer.querySelector('#hud-coop-squad')!;
+    this.tacticalTipEl = this.hudLayer.querySelector('#hud-tactical-tip')!;
     this.pointerHintEl = this.hudLayer.querySelector('#hud-pointer-hint')!;
     this.emfPanelEl = this.hudLayer.querySelector('#hud-emf-panel')!;
     this.emfStatusEl = this.hudLayer.querySelector('#hud-emf-status')!;
@@ -1039,6 +1044,7 @@ export class GameUI {
         .replace(/Press \[E\] to /gi, 'Tap USE to ')
         .replace(/Press \[E\]/gi, 'Tap USE')
         .replace(/\[E\]/g, '[USE]')
+        .replace(/\[F\s*\/\s*(?:RMB|HÖGERKLICK)\]/gi, '[LIGHT]')
         .replace(/\[F\]/g, '[LIGHT]')
         .replace(/\[T\]/g, '[PING]')
         .replace(/\[G\]/g, '[EMF]')
@@ -1085,9 +1091,17 @@ export class GameUI {
     this.setText(this.medkitLabelEl, t.itemMedkit);
     this.setText(this.batteryLabelEl, t.itemCell);
 
-    // Glitch tear FX
-    this.glitchLayer.style.opacity = String(Math.min(0.85, hud.glitchIntensity * 0.9));
-    this.glitchLayer.classList.toggle('tearing', hud.glitchIntensity > 0.16);
+    // Glitch tear FX (diff-cached to avoid unnecessary per-frame style mutations)
+    const nextGlitchOpacity = Math.min(0.85, hud.glitchIntensity * 0.9).toFixed(3);
+    if (nextGlitchOpacity !== this.lastGlitchOpacity) {
+      this.lastGlitchOpacity = nextGlitchOpacity;
+      this.glitchLayer.style.opacity = nextGlitchOpacity;
+    }
+    const nextGlitchTearing = hud.glitchIntensity > 0.16;
+    if (nextGlitchTearing !== this.lastGlitchTearing) {
+      this.lastGlitchTearing = nextGlitchTearing;
+      this.glitchLayer.classList.toggle('tearing', nextGlitchTearing);
+    }
 
     // Optional toggles (disabled by default for realism)
     this.emfPanelEl.classList.toggle('hidden', !this.settings.showEmf);
@@ -1307,6 +1321,17 @@ export class GameUI {
         this.touchUseBtn.classList.toggle('is-prompt-ready', Boolean(hud.promptText));
       }
     }
+
+    const showTacticalTip =
+      this.overlay === 'hud' &&
+      hud.prologueStage !== 'intro' &&
+      hud.prologueStage !== 'level0_landing' &&
+      !hud.cutscene.active &&
+      Boolean(hud.tacticalTip);
+    if (showTacticalTip && hud.tacticalTip) {
+      this.setText(this.tacticalTipEl, adaptMobileText(hud.tacticalTip));
+    }
+    this.tacticalTipEl.classList.toggle('hidden', !showTacticalTip);
 
     const showPointerHint =
       this.overlay === 'hud' &&
@@ -2865,6 +2890,17 @@ export class GameUI {
     const coopStageEl = this.modalHost.querySelector('#hazmat-showcase-stage') as HTMLElement | null;
     if (coopStageEl) {
       this.hazmatShowcase.attachTo(coopStageEl, myColor);
+    }
+
+    if (coop.active && coop.roomCode) {
+      const codeForLink = coop.roomCode;
+      void crazyGames.createInviteUrlAsync(codeForLink).then((resolvedUrl) => {
+        if (this.overlay !== 'coop') return;
+        const inp = this.modalHost.querySelector('#coop-invite-url-inp') as HTMLInputElement | null;
+        if (inp && resolvedUrl && this.engine.getCoopState().roomCode === codeForLink) {
+          inp.value = resolvedUrl;
+        }
+      });
     }
 
     const nameInp = this.modalHost.querySelector('#coop-name-inp') as HTMLInputElement;

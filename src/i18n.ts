@@ -234,7 +234,7 @@ const STRINGS: Record<LanguageCode, UiStrings> = {
     manualTitle: 'Field Survival Guide',
     manualItems: [
       '<strong>MOVEMENT:</strong> WASD / Arrows to walk • Shift to Sprint • C / Ctrl to Crouch silently.',
-      '<strong>FLASHLIGHT [F]:</strong> Illuminates dark halls and stuns <strong>Smilers</strong> cleanly when focused on their eyes.',
+      '<strong>FLASHLIGHT [F / RMB]:</strong> Illuminates dark halls. Aiming directly into a nearby entity’s face (≤2.5m) scares it into fleeing!',
       '<strong>ENTITIES DIFFER:</strong> <strong>Facelings</strong> freeze while watched; <strong>Howlers</strong> track sprinting; <strong>Hounds</strong> lunge down straight halls; <strong>Shadows</strong> phase if ignored; <strong>Skin-Stealers</strong> stalk before striking.',
       '<strong>ALMOND WATER [Q / 1]:</strong> Restores Sanity and Stamina.',
       '<strong>MEDKIT [2] &amp; BATTERY [3]:</strong> Heal wounds or recharge flashlight cells mid-run.',
@@ -381,7 +381,7 @@ const STRINGS: Record<LanguageCode, UiStrings> = {
     manualTitle: 'Överlevnadsguide',
     manualItems: [
       '<strong>FÖRFLYTTNING:</strong> WASD / Piltangenter • Shift för att springa • C / Ctrl för att huka tyst.',
-      '<strong>FICKLAMPA [F]:</strong> Lyser upp mörka korridorer och bländar <strong>Smilers</strong> om du siktar mot ögonen.',
+      '<strong>FICKLAMPA [F / HÖGERKLICK]:</strong> Lyser upp korridorer. Lys nära en varelses ansikte (≤2,5m) för att skrämma iväg den!',
       '<strong>OLIKA VARELSER:</strong> <strong>Facelings</strong> fryser när du tittar på dem; <strong>Howlers</strong> hör om du springer; <strong>Hounds</strong> gör rusningar i raka gångar; <strong>Shadows</strong> teleporterar i mörker; <strong>Skin-Stealers</strong> smyger innan attack.',
       '<strong>ALMOND WATER [Q / 1]:</strong> Återställer förnuft och ork.',
       '<strong>FÖRBAND [2] &amp; BATTERI [3]:</strong> Läker skador eller laddar ficklampan.',

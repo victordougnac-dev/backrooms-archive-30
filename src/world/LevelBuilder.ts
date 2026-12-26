@@ -20,6 +20,7 @@ import {
   getWaterBumpTexture,
 } from './TextureFactory.ts';
 import { applyWorldRealismPass } from './WorldRealismPass.ts';
+import { batchStaticWorldMeshes } from './StaticMeshBatcher.ts';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -1059,7 +1060,8 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
   const ambientSoundAnchors: AmbientSoundAnchor[] = [];
   const fixtureGeo = new THREE.BoxGeometry(cs * 0.42, 0.014, cs * 0.24);
   const bezelGeo = new THREE.BoxGeometry(cs * 0.47, 0.016, cs * 0.29);
-  const tubeGeo = new THREE.CylinderGeometry(0.014, 0.014, cs * 0.39, 10);
+  const tubeSegs = quality === 'low' ? 6 : quality === 'medium' ? 8 : 10;
+  const tubeGeo = new THREE.CylinderGeometry(0.014, 0.014, cs * 0.39, tubeSegs);
   tubeGeo.rotateZ(Math.PI / 2);
   const louverLongGeo = new THREE.BoxGeometry(cs * 0.41, 0.022, 0.020);
   const louverCrossGeo = new THREE.BoxGeometry(0.020, 0.022, cs * 0.23);
@@ -1083,7 +1085,10 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
   const bezelInst = new THREE.InstancedMesh(bezelGeo, bezelMat, Math.max(1, fixtureCandidates.length));
   const tubeInst = new THREE.InstancedMesh(tubeGeo, tubeMat, Math.max(1, fixtureCandidates.length * 2));
   const louverLongInst = new THREE.InstancedMesh(louverLongGeo, louverMat, Math.max(1, fixtureCandidates.length));
-  const louverCrossInst = new THREE.InstancedMesh(louverCrossGeo, louverMat, Math.max(1, fixtureCandidates.length * 3));
+  const useCrossLouvers = quality !== 'low';
+  const louverCrossInst = useCrossLouvers
+    ? new THREE.InstancedMesh(louverCrossGeo, louverMat, Math.max(1, fixtureCandidates.length * 3))
+    : null;
 
   fixtureCandidates.forEach((pos, idx) => {
     dummy.position.set(pos.x, pos.y + 0.008, pos.z);
@@ -1097,11 +1102,13 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
     dummy.updateMatrix();
     louverLongInst.setMatrixAt(idx, dummy.matrix);
 
-    for (let cx = 0; cx < 3; cx++) {
-      const offX = (cx - 1) * (cs * 0.105);
-      dummy.position.set(pos.x + offX, pos.y - 0.008, pos.z);
-      dummy.updateMatrix();
-      louverCrossInst.setMatrixAt(idx * 3 + cx, dummy.matrix);
+    if (louverCrossInst) {
+      for (let cx = 0; cx < 3; cx++) {
+        const offX = (cx - 1) * (cs * 0.105);
+        dummy.position.set(pos.x + offX, pos.y - 0.008, pos.z);
+        dummy.updateMatrix();
+        louverCrossInst.setMatrixAt(idx * 3 + cx, dummy.matrix);
+      }
     }
 
     if (pos.dead) {
@@ -1153,8 +1160,11 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
   bezelInst.instanceMatrix.needsUpdate = true;
   tubeInst.instanceMatrix.needsUpdate = true;
   louverLongInst.instanceMatrix.needsUpdate = true;
-  louverCrossInst.instanceMatrix.needsUpdate = true;
-  if (fixtureCandidates.length > 0) root.add(bezelInst, fixtureInst, tubeInst, louverLongInst, louverCrossInst);
+  if (louverCrossInst) louverCrossInst.instanceMatrix.needsUpdate = true;
+  if (fixtureCandidates.length > 0) {
+    root.add(bezelInst, fixtureInst, tubeInst, louverLongInst);
+    if (louverCrossInst) root.add(louverCrossInst);
+  }
 
   // Spawn & Exit World Positions grounded cleanly on floorH
   const spawnWorld = gridToWorld(spawnCell.gx, spawnCell.gz, n, cs);
@@ -3731,6 +3741,19 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
         }
       }
     }
+  });
+
+  const excludedObjs: Array<THREE.Object3D | null | undefined> = [
+    waterMesh,
+    floorMesh,
+    ceilMesh,
+    ...animatedProps.map((ap) => ap.mesh),
+    ...flickerLights.map((fl) => fl.emissiveMesh),
+  ];
+  batchStaticWorldMeshes(root, {
+    chunkSize: 28,
+    excludeObjects: excludedObjs,
+    excludeMaterials: [exitBeaconMat],
   });
 
   return {
