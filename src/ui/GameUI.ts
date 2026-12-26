@@ -692,6 +692,23 @@ export class GameUI {
     let activeTouchId: number | null = null;
     let anchorX = 0;
     let anchorY = 0;
+    let manualTouchSprint = false;
+    let stickOuterSprint = false;
+
+    const syncSprintState = () => {
+      const ctrl = this.engine.getPlayerController();
+      if (ctrl.getTouchStates().crouch) {
+        manualTouchSprint = false;
+        stickOuterSprint = false;
+        pad.classList.remove('is-sprinting');
+        return;
+      }
+      const nextSprint = manualTouchSprint || stickOuterSprint;
+      if (ctrl.getTouchStates().sprint !== nextSprint) {
+        ctrl.setTouchSprint(nextSprint);
+      }
+      pad.classList.toggle('is-sprinting', nextSprint);
+    };
 
     const setAnchorFromClient = (clientX: number, clientY: number) => {
       const rect = pad.getBoundingClientRect();
@@ -699,7 +716,7 @@ export class GameUI {
       const padCy = rect.top + rect.height / 2;
       const offX = clientX - padCx;
       const offY = clientY - padCy;
-      const maxOff = rect.width * 0.22;
+      const maxOff = rect.width * 0.16;
       const offDist = Math.hypot(offX, offY);
       if (offDist > maxOff && offDist > 0.001) {
         anchorX = padCx + (offX / offDist) * maxOff;
@@ -725,12 +742,18 @@ export class GameUI {
         dy = (dy / d) * maxR;
       }
       stick.style.transform = `translate(${dx}px, ${dy}px)`;
-      const rawNorm = Math.min(1, d / maxR);
+      const rawNorm = d / maxR;
       const deadzone = 0.08;
       if (rawNorm <= deadzone || d <= 0.001) {
+        stickOuterSprint = false;
+        syncSprintState();
         this.engine.getPlayerController().setTouchMove(0, 0);
       } else {
-        // Full 1.0 unit vector beyond deadzone so mobile matches keyboard WASD speed identically
+        // Full 1.0 unit vector beyond deadzone so mobile matches keyboard WASD speed identically;
+        // pushing to/beyond the outer rim (>= 0.80) engages Sprint (matching Shift+W) automatically.
+        if (rawNorm >= 0.80) stickOuterSprint = true;
+        else if (rawNorm < 0.68) stickOuterSprint = false;
+        syncSprintState();
         this.engine.getPlayerController().setTouchMove(dx / d, -(dy / d));
       }
     };
@@ -740,7 +763,9 @@ export class GameUI {
       activeTouchId = null;
       anchorX = 0;
       anchorY = 0;
+      stickOuterSprint = false;
       pad.classList.remove('is-engaged');
+      syncSprintState();
       stick.style.transform = 'translate(0px, 0px)';
       this.engine.getPlayerController().setTouchMove(0, 0);
     };
@@ -779,9 +804,10 @@ export class GameUI {
       }
     };
 
-    pad.addEventListener('touchmove', onPadTouchMove, { passive: false });
-    pad.addEventListener('touchend', onPadTouchEnd, { passive: false });
-    pad.addEventListener('touchcancel', onPadTouchEnd, { passive: false });
+    // Listen at window level so dragging as far outside the pad as possible tracks once without bubbling duplicates
+    window.addEventListener('touchmove', onPadTouchMove, { passive: false });
+    window.addEventListener('touchend', onPadTouchEnd, { passive: false });
+    window.addEventListener('touchcancel', onPadTouchEnd, { passive: false });
 
     // Non-touch PointerEvent fallback (mouse/pen testing)
     pad.addEventListener('pointerdown', (e) => {
@@ -863,12 +889,24 @@ export class GameUI {
     gameCanvas?.addEventListener('touchend', resetLookTouch, { passive: true });
     gameCanvas?.addEventListener('touchcancel', resetLookTouch, { passive: true });
 
-    // Responsive instant-tap binding (zero 300ms click lag on mobile, no double trigger)
+    // Responsive instant-tap binding (native touchstart + pointerdown + click fallback, no double trigger)
     const bindMobileTap = (el: HTMLElement | null, fn: () => void) => {
       if (!el) return;
       let lastTouchTs = 0;
+      el.addEventListener(
+        'touchstart',
+        (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          lastTouchTs = performance.now();
+          this.engine.getSoundEngine().ensureContext();
+          fn();
+        },
+        { passive: false },
+      );
       el.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+          if (performance.now() - lastTouchTs < 250) return;
           e.preventDefault();
           e.stopPropagation();
           lastTouchTs = performance.now();
@@ -893,11 +931,22 @@ export class GameUI {
     });
     bindMobileTap(this.touchSprintBtn, () => {
       const ctrl = this.engine.getPlayerController();
-      ctrl.setTouchSprint(!ctrl.getTouchStates().sprint);
+      manualTouchSprint = !manualTouchSprint;
+      if (manualTouchSprint && ctrl.getTouchStates().crouch) {
+        ctrl.setTouchCrouch(false);
+      }
+      ctrl.setTouchSprint(manualTouchSprint || stickOuterSprint);
+      pad.classList.toggle('is-sprinting', manualTouchSprint || stickOuterSprint);
     });
     bindMobileTap(this.touchCrouchBtn, () => {
       const ctrl = this.engine.getPlayerController();
-      ctrl.setTouchCrouch(!ctrl.getTouchStates().crouch);
+      const nextCrouch = !ctrl.getTouchStates().crouch;
+      if (nextCrouch) {
+        manualTouchSprint = false;
+        stickOuterSprint = false;
+        pad.classList.remove('is-sprinting');
+      }
+      ctrl.setTouchCrouch(nextCrouch);
     });
     bindMobileTap(this.touchLightBtn, () => {
       const binds = normalizeKeyBindings(this.settings.keybinds);
