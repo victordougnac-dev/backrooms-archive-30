@@ -1494,52 +1494,39 @@ export class GameUI {
       const sData = slot.saveData;
       const lvlNum = Math.max(0, Math.min(30, sData.currentLevel));
       const def = getLevelDefinition(lvlNum);
-      const dtStr = new Date(slot.lastPlayedAt).toLocaleString(undefined, {
+      const dtStr = new Date(slot.lastPlayedAt).toLocaleDateString(undefined, {
         month: 'short',
         day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
       });
-      const cleared = sData.completedLevels.filter((id) => id >= 0 && id <= 30).length;
-      const objTxt =
-        slot.checkpoint && slot.checkpoint.levelId === sData.currentLevel && def.requiredFuses > 0
-          ? ` • Objectives: ${slot.checkpoint.fusesCollected}/${def.requiredFuses}`
-          : '';
-      const membersTxt = isPartyTab
-        ? `Party: ${(slot.partyMembers.length > 0 ? slot.partyMembers : [slot.hostName]).map((m) => this.escapeHtml(m)).join(', ')}`
-        : `Operative: ${this.escapeHtml(slot.hostName)}`;
+      const partyCount =
+        isPartyTab && slot.partyMembers.length > 1 ? ` · ${slot.partyMembers.length} players` : '';
       const isEditing = this.editingRenameSlotId === slot.slotId;
       const isConfirmDel = this.pendingDeleteSlotId === slot.slotId;
 
       return `
-        <div class="save-slot-card ${isPartyTab ? 'is-multiplayer' : ''}" data-slot-id="${slot.slotId}">
-          <div class="save-slot-head">
+        <div class="save-slot-card save-slot-row ${isPartyTab ? 'is-multiplayer' : ''}" data-slot-id="${slot.slotId}">
+          <div class="save-row-main">
             <div class="save-slot-title-wrap">
               ${
                 isEditing
-                  ? `<input class="coop-input rename-slot-inp" data-rename-inp="${slot.slotId}" type="text" maxlength="28" value="${this.escapeHtml(slot.slotName)}" style="width:200px;padding:4px 8px;font-size:12px;" />
-                     <button class="btn btn-sm btn-primary" data-act="save-rename" data-id="${slot.slotId}" type="button">SAVE NAME</button>`
+                  ? `<input class="coop-input rename-slot-inp" data-rename-inp="${slot.slotId}" type="text" maxlength="28" value="${this.escapeHtml(slot.slotName)}" style="width:190px;padding:4px 8px;font-size:12px;" />
+                     <button class="btn btn-sm btn-primary" data-act="save-rename" data-id="${slot.slotId}" type="button">SAVE</button>`
                   : `<span class="save-slot-title">${this.escapeHtml(slot.slotName)}</span>`
               }
-              <span class="save-badge ${isPartyTab ? 'mp' : ''}">${isPartyTab ? 'PARTY SAVE' : 'SOLO SAVE'}</span>
-              <span class="save-badge">${def.code}</span>
             </div>
-            <span style="font-family:var(--font-mono);font-size:10px;opacity:0.65;">${dtStr}</span>
-          </div>
-          <div class="save-slot-meta">
-            <span><strong>Level ${lvlNum}:</strong> ${this.escapeHtml(def.name)}</span>
-            <span>Cleared: ${cleared}/31${objTxt}</span>
-            <span>${membersTxt}</span>
+            <div class="save-slot-meta">
+              <span><strong>Level ${lvlNum}</strong> — ${this.escapeHtml(def.name)}${partyCount} · ${dtStr}</span>
+            </div>
           </div>
           <div class="save-slot-actions">
             ${
               isPartyTab
                 ? `<button class="btn btn-sm btn-primary" data-act="resume-party" data-id="${slot.slotId}" type="button">
-                    <span>RESUME PARTY</span>
-                    <span class="btn-tag">INVITE & PLAY LVL ${lvlNum}</span>
+                    <span>PLAY PARTY</span>
+                    <span class="btn-tag">LVL ${lvlNum}</span>
                   </button>`
                 : `<button class="btn btn-sm btn-primary" data-act="resume-solo" data-id="${slot.slotId}" type="button">
-                    <span>RESUME SOLO</span>
+                    <span>PLAY</span>
                     <span class="btn-tag">LVL ${lvlNum}</span>
                   </button>`
             }
@@ -1549,7 +1536,7 @@ export class GameUI {
                 : ''
             }
             <button class="btn btn-sm btn-danger" data-act="delete" data-id="${slot.slotId}" type="button">
-              ${isConfirmDel ? 'CONFIRM DELETE' : 'DELETE'}
+              ${isConfirmDel ? 'CONFIRM?' : 'DELETE'}
             </button>
           </div>
         </div>
@@ -1558,23 +1545,18 @@ export class GameUI {
 
     const cardsHtml =
       activeSlots.length === 0
-        ? `<div class="side-dossier" style="text-align:center; padding:24px;">
+        ? `<div class="side-dossier" style="text-align:center; padding:22px;">
             <div style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);">
-              ${
-                isPartyTab
-                  ? 'NO PARTY GAMES SAVED YET. CREATE A NEW PARTY TO BEGIN A CO-OP CAMPAIGN.'
-                  : 'NO SOLO GAMES SAVED YET. START A NEW SOLO EXPEDITION TO SAVE YOUR PROGRESS.'
-              }
+              ${isPartyTab ? 'No Party saves yet.' : 'No Solo saves yet.'}
             </div>
           </div>`
         : activeSlots.map(renderCard).join('');
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
-        <div class="menu-shell" style="max-width:860px;">
+        <div class="menu-shell" style="max-width:720px;">
           <div class="menu-header-bar">
             <div>
-              <div class="menu-kicker">M.E.G. ARCHIVE // INDEPENDENT CAMPAIGN SAVES</div>
               <h2 class="menu-title">SAVED GAMES</h2>
             </div>
             <button class="btn btn-sm" id="btn-resume-back" type="button">← BACK</button>
@@ -1583,23 +1565,23 @@ export class GameUI {
           <div class="save-tabs-bar">
             <div class="save-tabs" role="tablist" aria-label="Save Categories">
               <button class="save-tab ${!isPartyTab ? 'active' : ''}" id="tab-solo-games" type="button" role="tab" aria-selected="${!isPartyTab}">
-                SOLO GAMES (${soloSlots.length})
+                SOLO (${soloSlots.length})
               </button>
               <button class="save-tab party-tab ${isPartyTab ? 'active' : ''}" id="tab-party-games" type="button" role="tab" aria-selected="${isPartyTab}">
-                PARTY GAMES (${partySlots.length})
+                PARTY (${partySlots.length})
               </button>
             </div>
             ${
               isPartyTab
-                ? `<button class="btn btn-sm btn-primary" id="btn-new-party-slot" type="button">+ CREATE NEW PARTY</button>`
-                : `<button class="btn btn-sm btn-primary" id="btn-new-solo-slot" type="button">+ NEW SOLO GAME</button>`
+                ? `<button class="btn btn-sm btn-primary" id="btn-new-party-slot" type="button">+ NEW PARTY</button>`
+                : `<button class="btn btn-sm btn-primary" id="btn-new-solo-slot" type="button">+ NEW SOLO</button>`
             }
           </div>
 
           ${
             corrupted
               ? `<div class="keybind-conflict-banner" style="margin-bottom:10px;">
-                  NOTICE: Corrupted save header recovered — a backup copy was preserved safely in storage.
+                  Recovered a corrupted save safely.
                 </div>`
               : ''
           }
@@ -1646,7 +1628,7 @@ export class GameUI {
       this.save.difficulty = 'survival';
       this.engine.resetRunTimer();
       this.setOverlayMode('hud');
-      this.engine.startLevel(-2, false);
+      this.engine.startLevel(0, false, true);
     });
 
     this.modalHost.querySelector('#btn-new-party-slot')?.addEventListener('click', () => {
@@ -1787,21 +1769,17 @@ export class GameUI {
     const latestSolo = soloSlots.find((s) => s.slotId === this.save.activeSlotId) ?? soloSlots[0] ?? null;
     const canContinueSolo = Boolean(latestSolo);
     const resumeLevel = latestSolo ? Math.max(0, Math.min(30, latestSolo.saveData.currentLevel)) : 0;
-    const resumeDef = getLevelDefinition(resumeLevel);
     const myColor: SuitColorId = this.save.suitColor ?? 'yellow';
     const mySpec = SUIT_COLOR_CATALOG[myColor] ?? SUIT_COLOR_CATALOG.yellow;
     const myName = this.save.playerName ?? 'Operative';
-    const clearedCount = this.save.completedLevels.filter((id) => id >= 0 && id <= 30).length;
-    const logsCount = this.save.discoveredNotes.filter((id) => id >= 0 && id <= 30).length;
     const coop = this.engine.getCoopState();
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
-        <div class="menu-shell" style="max-width:860px;">
+        <div class="menu-shell" style="max-width:780px;">
           <div class="menu-header-bar">
             <div>
-              <div class="menu-kicker">M.E.G. TERMINAL // DEPLOYMENT</div>
-              <h2 class="menu-title">SELECT PROTOCOL</h2>
+              <h2 class="menu-title">SAVED GAMES & SETTINGS</h2>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <button class="btn btn-sm" id="btn-play-settings" type="button">SETTINGS</button>
@@ -1814,44 +1792,36 @@ export class GameUI {
           <div class="play-hub-grid">
             <div class="play-pillar">
               <div>
-                <div class="menu-kicker">SOLO GAMES</div>
-                <h3 class="play-pillar-title">SINGLEPLAYER</h3>
-                <p class="play-pillar-desc">
-                  Explore Levels 0–30 alone. Solo saves remain strictly separated from multiplayer Party campaigns.
-                </p>
+                <h3 class="play-pillar-title">SOLO</h3>
               </div>
 
               <div class="btn-stack">
                 ${
                   canContinueSolo
                     ? `<button class="btn btn-primary" id="btn-sp-continue" type="button">
-                        <span>CONTINUE SOLO (${resumeDef.code})</span>
-                        <span class="btn-tag">RESUME</span>
+                        <span>CONTINUE</span>
+                        <span class="btn-tag">LVL ${resumeLevel}</span>
                       </button>`
                     : ''
                 }
                 <button class="btn ${!canContinueSolo ? 'btn-primary' : ''}" id="btn-sp-new" type="button">
                   <span>NEW SOLO GAME</span>
-                  <span class="btn-tag">FALL → LVL 0</span>
+                  <span class="btn-tag">LVL 0</span>
+                </button>
+                <button class="btn" id="btn-sp-saves" type="button">
+                  <span>SOLO SAVES (${soloSlots.length})</span>
+                  <span class="btn-tag">OPEN</span>
                 </button>
                 <button class="btn" id="btn-sp-prologue" type="button">
                   <span>CINEMATIC STORY INTRO</span>
                   <span class="btn-tag">OAKRIDGE</span>
-                </button>
-                <button class="btn" id="btn-sp-saves" type="button">
-                  <span>SOLO SAVED GAMES (${soloSlots.length})</span>
-                  <span class="btn-tag">SOLO SLOTS</span>
                 </button>
               </div>
             </div>
 
             <div class="play-pillar">
               <div>
-                <div class="menu-kicker">PARTY GAMES // MAX 4</div>
-                <h3 class="play-pillar-title">MULTIPLAYER PARTY</h3>
-                <p class="play-pillar-desc">
-                  Host a new Party or resume an existing Party save, invite friends to your exact level, and keep shared progression synced.
-                </p>
+                <h3 class="play-pillar-title">PARTY (1–4)</h3>
               </div>
 
               <div class="hazmat-preview-box">
@@ -1871,35 +1841,28 @@ export class GameUI {
                 ${
                   coop.active
                     ? `<button class="btn btn-primary" id="btn-mp-lobby" type="button">
-                        <span>RETURN TO YOUR PARTY (${coop.roomCode})</span>
+                        <span>RETURN TO PARTY (${coop.roomCode})</span>
                         <span class="btn-tag">${coop.players.filter((p) => p.connected).length}/4</span>
                       </button>`
                     : `<button class="btn btn-primary" id="btn-mp-create-party" type="button">
-                        <span>CREATE NEW PARTY</span>
-                        <span class="btn-tag">HOST 1–4</span>
+                        <span>CREATE PARTY</span>
+                        <span class="btn-tag">HOST</span>
                       </button>
                       ${
                         partySlots.length > 0
                           ? `<button class="btn" id="btn-mp-party-saves" type="button">
-                              <span>PARTY SAVED GAMES (${partySlots.length})</span>
-                              <span class="btn-tag">RESUME PARTY</span>
+                              <span>PARTY SAVES (${partySlots.length})</span>
+                              <span class="btn-tag">OPEN</span>
                             </button>`
                           : ''
                       }
                       <button class="btn" id="btn-mp-join-party" type="button">
                         <span>JOIN PARTY</span>
-                        <span class="btn-tag">ENTER CODE</span>
+                        <span class="btn-tag">CODE</span>
                       </button>`
                 }
               </div>
             </div>
-          </div>
-
-          <div class="archive-strip">
-            <span>CLEARED SECTORS: ${clearedCount} / 31</span>
-            <span>M.E.G. LOGS: ${logsCount} / 31</span>
-            <span>RELICS: ${this.save.collectedRelics.length} / 5</span>
-            <span>ESCAPES: ${this.save.totalEscapes}</span>
           </div>
         </div>
       </div>

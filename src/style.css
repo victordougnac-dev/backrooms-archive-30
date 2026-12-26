@@ -2335,10 +2335,26 @@ body,
   background: rgba(14, 13, 10, 0.84);
   border: 1px solid rgba(179, 155, 86, 0.28);
   border-left: 3px solid rgba(179, 155, 86, 0.65);
-  padding: 13px 15px;
+  padding: 11px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+}
+
+.save-slot-row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.save-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 190px;
+  flex: 1;
 }
 
 .save-slot-card.is-multiplayer {
