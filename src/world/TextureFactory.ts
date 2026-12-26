@@ -1074,7 +1074,7 @@ function disposeBundle(bundle: MaterialBundle): void {
   }
 }
 
-const MAX_BIOME_CACHE = 3;
+const MAX_BIOME_CACHE = 10;
 
 export function clearBiomeMaterialCache(): void {
   for (const b of cache.values()) disposeBundle(b);

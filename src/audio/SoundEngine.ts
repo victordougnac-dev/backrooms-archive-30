@@ -291,10 +291,11 @@ export class SoundEngine {
       const data = buf.getChannelData(ch);
       let lp = 0;
       const damp = preset === 'poolrooms' ? 0.55 : preset === 'hotel' || preset === 'house' ? 0.22 : 0.34;
+      let env = 1.0;
+      const envDecay = Math.exp((-decay * 2.2) / len);
       for (let i = 0; i < len; i++) {
-        const t = i / len;
-        const env = Math.pow(1 - t, decay);
         const raw = (Math.random() * 2 - 1) * env;
+        env *= envDecay;
         lp = lp + (raw - lp) * damp;
         data[i] = lp;
       }

@@ -41,6 +41,8 @@ export class NoclipCutscene {
 
   private builtObjects = false;
 
+  private preferLowQuality = false;
+
   constructor() {
     this.group.name = 'noclipCutsceneRig';
     this.group.visible = false;
@@ -48,14 +50,14 @@ export class NoclipCutscene {
 
   private buildSceneObjects(): void {
     // 1. Multi-layer 3D Architectural Fall Shaft below the breach (Strict First-Person POV, ZERO third-person body!)
-    this.fallShaft = buildFirstPersonFallShaft(0, 0);
+    this.fallShaft = buildFirstPersonFallShaft(0, 0, this.preferLowQuality);
     this.group.add(this.fallShaft.group);
 
     // 2. Real-World Rainy City Street Stage surrounding the 4.2m breach perimeter (`Y = 0`)
     const wetAsphaltMat = new THREE.MeshStandardMaterial({
-      color: 0x161920,
-      roughness: 0.24,
-      metalness: 0.22,
+      color: 0x242a36,
+      roughness: 0.28,
+      metalness: 0.20,
     });
     // Outer wet road frame leaving central 2.1x2.1 opening cleanly covered initially by fracturing slabs
     const outerAsphaltSegments: Array<[number, number, number, number]> = [
@@ -147,9 +149,10 @@ export class NoclipCutscene {
       new THREE.MeshBasicMaterial({ color: 0xffd28c }),
     );
     lampBulb.position.set(-1.82, 4.58, -2.1);
-    this.cityLight = new THREE.PointLight(0xffb868, 7.5, 22, 1.5);
+    this.cityLight = new THREE.PointLight(0xffc278, 12.5, 28, 1.3);
     this.cityLight.position.set(-1.82, 4.35, -2.1);
-    this.cityStage.add(lampPost, lampArm, lampBulb, this.cityLight);
+    const cityHemi = new THREE.HemisphereLight(0x88a8dc, 0x262b36, 0.85);
+    this.cityStage.add(lampPost, lampArm, lampBulb, this.cityLight, cityHemi);
 
     // Rain streaks across night sky
     const rCount = 65;
@@ -170,7 +173,7 @@ export class NoclipCutscene {
 
     const citySky = new THREE.Mesh(
       new THREE.SphereGeometry(24, 18, 12),
-      new THREE.MeshBasicMaterial({ color: 0x0e1420, side: THREE.BackSide }),
+      new THREE.MeshBasicMaterial({ color: 0x162236, side: THREE.BackSide }),
     );
     this.cityStage.add(citySky);
     this.group.add(this.cityStage);
@@ -182,10 +185,15 @@ export class NoclipCutscene {
     spawnZ: number,
     spawnYaw: number,
     variant: CutsceneVariant = 'ny_city',
+    preferLow = false,
   ): void {
+    this.preferLowQuality = preferLow;
     if (!this.builtObjects) {
       this.builtObjects = true;
       this.buildSceneObjects();
+    }
+    if (this.cityLight) {
+      this.cityLight.intensity = 12.5;
     }
     this.spawnX = spawnX;
     this.spawnY = spawnY;

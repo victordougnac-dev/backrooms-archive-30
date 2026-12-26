@@ -185,6 +185,9 @@ export class EntityManager {
   private cachedCornerCells: Array<{ gx: number; gz: number }> = [];
   private nextId = 1;
   private nextDamageSeq = 1;
+  private astarGScore = new Float32Array(0);
+  private astarClosed = new Uint8Array(0);
+  private astarParent = new Int32Array(0);
 
   spawnForLevel(data: BuiltLevelData, parentRoot: THREE.Group): void {
     this.clear();
@@ -759,9 +762,17 @@ export class EntityManager {
     const startIdx = start.sz * dim + start.sx;
     const goalIdx = goal.sz * dim + goal.sx;
 
-    const gScore = new Float32Array(total).fill(1e9);
-    const closed = new Uint8Array(total);
-    const parent = new Int32Array(total).fill(-1);
+    if (this.astarGScore.length < total) {
+      this.astarGScore = new Float32Array(total);
+      this.astarClosed = new Uint8Array(total);
+      this.astarParent = new Int32Array(total);
+    }
+    const gScore = this.astarGScore;
+    const closed = this.astarClosed;
+    const parent = this.astarParent;
+    gScore.fill(1e9, 0, total);
+    closed.fill(0, 0, total);
+    parent.fill(-1, 0, total);
 
     const heapIdx: number[] = [];
     const heapF: number[] = [];

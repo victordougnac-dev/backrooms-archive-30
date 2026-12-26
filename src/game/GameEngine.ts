@@ -244,6 +244,9 @@ export class GameEngine {
   private readonly tmpMateSpots: Array<{ x: number; y: number; z: number; downed?: boolean }> = [];
   private readonly tmpActiveIds = new Set<string>();
   private readonly tmpStaleIds: string[] = [];
+  private pooledLevelLights: THREE.PointLight[] = [];
+  private minimapTimer = 0;
+  private webglContextLost = false;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -254,6 +257,15 @@ export class GameEngine {
     this.settings = settings;
     this.save = save;
     this.callbacks = callbacks;
+
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.webglContextLost = true;
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      this.webglContextLost = false;
+      this.lastTime = performance.now();
+    });
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -287,9 +299,10 @@ export class GameEngine {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
-    if (!isSoftwareGpu) {
+    // Skip expensive per-pixel PMREM IBL sampling on mobile, tablet, Chromebook, and software GPUs
+    if (!isSoftwareGpu && !profile.isTouchFormFactor && !profile.isChromebook) {
       this.scene.environment = getIndoorEnvironmentMap();
-      this.scene.environmentIntensity = profile.isTouchFormFactor ? 0.56 : 0.68;
+      this.scene.environmentIntensity = 0.68;
     }
     this.scene.add(this.noclipCutscene.group);
     this.camera = new THREE.PerspectiveCamera(
@@ -304,12 +317,21 @@ export class GameEngine {
 
     this.camFillLight = new THREE.PointLight(0xf6ebd6, 0.20, 5.5, 1.9);
     this.camFillLight.position.set(0.08, -0.04, 0.12);
-    if (!isSoftwareGpu) {
+    if (!isSoftwareGpu && !profile.isTouchFormFactor && !profile.isChromebook) {
       this.camera.add(this.camFillLight);
     }
 
+    // Fixed-count pooled ceiling PointLights so Three.js NUM_POINT_LIGHTS never changes mid-walk (zero shader recompile stalls!)
+    const poolSize = Math.max(2, profile.pointLightBudget);
+    for (let i = 0; i < poolSize; i++) {
+      const pl = new THREE.PointLight(0xfff1cc, 0, 24, 1.15);
+      pl.visible = true;
+      this.scene.add(pl);
+      this.pooledLevelLights.push(pl);
+    }
+
     // Subtle indirect room-bounce directional fill (keeps shadowed crevices rich while preserving silhouette readability)
-    this.keyBounce = new THREE.DirectionalLight(0xf3efe4, 0.22);
+    this.keyBounce = new THREE.DirectionalLight(0xf3efe4, profile.isTouchFormFactor ? 0.34 : 0.22);
     this.keyBounce.position.set(14, 24, 10);
     this.scene.add(this.keyBounce, this.keyBounce.target);
 
@@ -1187,6 +1209,20 @@ export class GameEngine {
     return this.mode;
   }
 
+  private bindFixedPointLightPool(usePool: boolean): void {
+    if (!this.built) return;
+    for (const pl of this.pooledLevelLights) {
+      pl.intensity = 0;
+    }
+    for (const fl of this.built.flickerLights) {
+      if (usePool) {
+        fl.light.visible = false;
+      } else {
+        fl.light.visible = fl.baseIntensity > 0.01;
+      }
+    }
+  }
+
   loadLevelPreview(_levelId: number): void {
     this.menuEnterActive = false;
     this.menuEnterTimer = 0;
@@ -1207,6 +1243,7 @@ export class GameEngine {
       const def = getLevelDefinition(0);
       this.disposeCurrentLevel();
       this.built = buildMenuLostFootageScene(def, this.settings.quality);
+      this.bindFixedPointLightPool(true);
       this.scene.add(this.built.root);
       this.scene.background = new THREE.Color(0x1b170b);
       this.scene.fog = new THREE.FogExp2(0x1b170b, 0.025);
@@ -1214,6 +1251,7 @@ export class GameEngine {
       this.menuOrbitTime = 0;
     }
     this.setMode('menu');
+    this.lastTime = performance.now();
   }
 
   triggerMenuEnterTransition(): void {
@@ -1270,8 +1308,9 @@ export class GameEngine {
       this.built = buildLevelScene(def, this.settings.quality, effectiveSeed);
     }
 
+    this.bindFixedPointLightPool(levelId >= -1);
     this.scene.add(this.built.root);
-    this.camera.far = levelId === -2 ? 520 : 175;
+    this.camera.far = levelId === -2 ? 520 : Math.round(175 * this.deviceProfile.farMultiplier);
     this.camera.updateProjectionMatrix();
     const initFogColor = levelId === -2 && withCutscene ? 0x765c6f : def.palette.fogColor;
     const initFogDensity = levelId === -2 && withCutscene ? 0.0022 : def.palette.fogDensity;
@@ -1338,6 +1377,7 @@ export class GameEngine {
       this.callbacks.onSaveChanged();
     }
 
+    const preferLowShaft = this.settings.quality === 'low' || this.deviceProfile.isTouchFormFactor || this.isSoftwareGpu;
     if (levelId === -2 && this.prologue) {
       if (withCutscene) {
         this.introSync.reset(this.introPlayerIds);
@@ -1362,12 +1402,22 @@ export class GameEngine {
         this.player.z,
         this.player.yaw,
         'ny_city',
+        preferLowShaft,
       );
       this.sound.playNoclipFallCutscene();
     } else {
       this.noclipCutscene.skip();
       this.sound.stopFallAudio(false);
     }
+    if (!this.isSoftwareGpu && levelId >= 0) {
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch {
+        // ignore compile hint failure
+      }
+    }
+    this.lastTime = performance.now();
+    this.slowRenderStreak = 0;
 
     const objMsg =
       levelId === -4
@@ -1642,8 +1692,9 @@ export class GameEngine {
       this.built = buildLevelScene(def, this.settings.quality, seed);
     }
 
+    this.bindFixedPointLightPool(levelId >= 0);
     this.scene.add(this.built.root);
-    this.camera.far = levelId === -2 ? 520 : 175;
+    this.camera.far = levelId === -2 ? 520 : Math.round(175 * this.deviceProfile.farMultiplier);
     this.camera.updateProjectionMatrix();
     this.scene.background = new THREE.Color(def.palette.fogColor);
     this.scene.fog = new THREE.FogExp2(def.palette.fogColor, def.palette.fogDensity);
@@ -2001,7 +2052,7 @@ export class GameEngine {
 
   private startLoop(): void {
     const tick = (now: number) => {
-      if (typeof document !== 'undefined' && document.hidden) {
+      if (this.webglContextLost || (typeof document !== 'undefined' && document.hidden)) {
         this.lastTime = now;
         this.rafId = requestAnimationFrame(tick);
         return;
@@ -2039,27 +2090,29 @@ export class GameEngine {
       }
       const rMs = performance.now() - rStart;
       // Smooth dynamic resolution & shadow trimming on sustained GPU bottlenecks
-      if (!this.isSoftwareGpu && this.mode === 'playing' && this.levelElapsed > 1.5) {
-        if (rMs > 30) {
+      if (!this.isSoftwareGpu && this.mode === 'playing' && this.levelElapsed > 1.0) {
+        const slowThreshold = this.deviceProfile.isTouchFormFactor ? 22 : 30;
+        const slowStreakCap = this.deviceProfile.isTouchFormFactor ? 10 : 24;
+        if (rMs > slowThreshold) {
           this.slowRenderStreak += 1;
           this.fastRenderStreak = 0;
-          if (this.slowRenderStreak >= 18 && !this.adaptiveShadowTrimmed && this.renderer.shadowMap.enabled) {
+          if (this.slowRenderStreak >= 14 && !this.adaptiveShadowTrimmed && this.renderer.shadowMap.enabled) {
             this.adaptiveShadowTrimmed = true;
             this.renderer.shadowMap.enabled = false;
             this.flashlight.castShadow = false;
-          } else if (this.slowRenderStreak >= 24 && this.dynamicDprScale > this.deviceProfile.minDynamicScale) {
+          } else if (this.slowRenderStreak >= slowStreakCap && this.dynamicDprScale > this.deviceProfile.minDynamicScale) {
             this.slowRenderStreak = 0;
             this.dynamicDprScale = Math.max(this.deviceProfile.minDynamicScale, this.dynamicDprScale - 0.08);
             this.applyRendererPixelRatio();
           }
         } else {
           this.slowRenderStreak = 0;
-          if (rMs < 14) {
+          if (rMs < 13) {
             this.fastRenderStreak += 1;
-            if (this.fastRenderStreak >= 90) {
+            if (this.fastRenderStreak >= 100) {
               this.fastRenderStreak = 0;
               if (this.dynamicDprScale < 1.0) {
-                this.dynamicDprScale = Math.min(1.0, this.dynamicDprScale + 0.06);
+                this.dynamicDprScale = Math.min(1.0, this.dynamicDprScale + 0.05);
                 this.applyRendererPixelRatio();
               } else if (this.adaptiveShadowTrimmed && this.settings.quality === 'high' && this.deviceProfile.enableShadows) {
                 this.adaptiveShadowTrimmed = false;
@@ -2085,7 +2138,6 @@ export class GameEngine {
     this.lastDt = dt;
     if (!this.built) return;
 
-    // Distance-cull distant ceiling PointLights so shader fillrate stays crisp on low-spec/Chromebook GPUs
     const maxLightDistSq = this.prologue
       ? 196
       : this.settings.quality === 'low'
@@ -2095,16 +2147,71 @@ export class GameEngine {
           : 1024;
     const camX = this.camera.position.x;
     const camZ = this.camera.position.z;
-    for (const fl of this.built.flickerLights) {
-      const dSq = (fl.light.position.x - camX) ** 2 + (fl.light.position.z - camZ) ** 2;
-      fl.light.visible = fl.baseIntensity > 0.01 && dSq <= maxLightDistSq;
-      if (!fl.light.visible) continue;
-      const wave = Math.sin(elapsedSec * 22 + fl.phase) * Math.cos(elapsedSec * 9.3 + fl.phase);
-      const isDim = wave > 1 - fl.flickerChance * 1.1 && Math.random() < 0.35;
-      const factor = isDim ? 0.08 + Math.random() * 0.35 : 1.0;
-      fl.light.intensity = fl.baseIntensity * factor;
-      if (fl.emissiveMesh && fl.emissiveMesh.material instanceof THREE.MeshStandardMaterial) {
-        fl.emissiveMesh.material.emissiveIntensity = isDim ? 0.12 : 1.05;
+    const usePooledLights = !this.prologue && !this.bliss && this.pooledLevelLights.length > 0;
+
+    if (usePooledLights) {
+      const poolLen = this.pooledLevelLights.length;
+      const chosenIdx: number[] = [];
+      const chosenDist: number[] = [];
+      let worstSlot = 0;
+      let worstDist = -1;
+      for (let i = 0; i < this.built.flickerLights.length; i++) {
+        const fl = this.built.flickerLights[i];
+        if (fl.baseIntensity <= 0.01) continue;
+        const dSq = (fl.light.position.x - camX) ** 2 + (fl.light.position.z - camZ) ** 2;
+        if (dSq > maxLightDistSq) continue;
+        if (chosenIdx.length < poolLen) {
+          chosenIdx.push(i);
+          chosenDist.push(dSq);
+          if (dSq > worstDist) {
+            worstDist = dSq;
+            worstSlot = chosenIdx.length - 1;
+          }
+        } else if (dSq < worstDist) {
+          chosenIdx[worstSlot] = i;
+          chosenDist[worstSlot] = dSq;
+          worstDist = -1;
+          for (let j = 0; j < poolLen; j++) {
+            if (chosenDist[j] > worstDist) {
+              worstDist = chosenDist[j];
+              worstSlot = j;
+            }
+          }
+        }
+      }
+      for (let k = 0; k < poolLen; k++) {
+        const pl = this.pooledLevelLights[k];
+        if (k < chosenIdx.length) {
+          const fl = this.built.flickerLights[chosenIdx[k]];
+          const wave = Math.sin(elapsedSec * 22 + fl.phase) * Math.cos(elapsedSec * 9.3 + fl.phase);
+          const isDim = wave > 1 - fl.flickerChance * 1.1 && Math.random() < 0.35;
+          const factor = isDim ? 0.08 + Math.random() * 0.35 : 1.0;
+          pl.position.copy(fl.light.position);
+          pl.color.copy(fl.light.color);
+          pl.distance = fl.light.distance;
+          pl.decay = fl.light.decay;
+          pl.intensity = fl.baseIntensity * factor;
+          if (fl.emissiveMesh && fl.emissiveMesh.material instanceof THREE.MeshStandardMaterial) {
+            fl.emissiveMesh.material.emissiveIntensity = isDim ? 0.12 : 1.05;
+          }
+        } else {
+          pl.intensity = 0;
+        }
+      }
+    } else {
+      for (const fl of this.built.flickerLights) {
+        const dSq = (fl.light.position.x - camX) ** 2 + (fl.light.position.z - camZ) ** 2;
+        if (fl.baseIntensity <= 0.01 || dSq > maxLightDistSq) {
+          fl.light.intensity = 0;
+          continue;
+        }
+        const wave = Math.sin(elapsedSec * 22 + fl.phase) * Math.cos(elapsedSec * 9.3 + fl.phase);
+        const isDim = wave > 1 - fl.flickerChance * 1.1 && Math.random() < 0.35;
+        const factor = isDim ? 0.08 + Math.random() * 0.35 : 1.0;
+        fl.light.intensity = fl.baseIntensity * factor;
+        if (fl.emissiveMesh && fl.emissiveMesh.material instanceof THREE.MeshStandardMaterial) {
+          fl.emissiveMesh.material.emissiveIntensity = isDim ? 0.12 : 1.05;
+        }
       }
     }
 
@@ -3539,7 +3646,11 @@ export class GameEngine {
     }
 
     if (this.settings.showMinimap && this.minimapCanvas) {
-      this.drawMinimap(this.minimapCanvas);
+      this.minimapTimer += dt;
+      if (this.minimapTimer >= 0.10) {
+        this.minimapTimer = 0;
+        this.drawMinimap(this.minimapCanvas);
+      }
     }
 
     this.callbacks.onHudUpdate({

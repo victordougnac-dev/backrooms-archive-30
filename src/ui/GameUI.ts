@@ -485,9 +485,6 @@ export class GameUI {
         const snd = this.engine.getSoundEngine();
         const isPrimary = btn.classList.contains('btn-primary') || btn.classList.contains('horror-btn');
         snd.playUiClick(isPrimary);
-        if (this.touchEnabled) {
-          void crazyGames.tryLockLandscapeFullscreen();
-        }
         if (
           this.overlay === 'title' ||
           this.overlay === 'resume' ||
@@ -973,7 +970,7 @@ export class GameUI {
     this.hudLayer.classList.toggle('hidden', inCutscene && hud.cutscene.phase !== 'ground_recovery');
     const gameCanvas = document.getElementById('game-canvas') as HTMLElement | null;
     if (gameCanvas) {
-      gameCanvas.style.filter = hud.cutsceneBlurPx > 0.15 ? `blur(${hud.cutsceneBlurPx}px)` : '';
+      gameCanvas.style.filter = !this.touchEnabled && hud.cutsceneBlurPx > 0.15 ? `blur(${hud.cutsceneBlurPx}px)` : '';
     }
     if (inCutscene) {
       this.filmOverlayEl.style.opacity = String(Math.max(0.25, hud.cutscene.filmFlashAlpha));
@@ -1428,9 +1425,7 @@ export class GameUI {
       if (navigating) return;
       navigating = true;
       this.engine.triggerMenuEnterTransition();
-      const backdrop = this.modalHost.querySelector('#title-backdrop');
-      backdrop?.classList.add('entering');
-      window.setTimeout(() => {
+      window.requestAnimationFrame(() => {
         if (this.overlay !== 'title') return;
         if (this.engine.getCoopState().active) {
           this.engine.leaveCoopRoom();
@@ -1465,7 +1460,7 @@ export class GameUI {
         this.engine.resetRunTimer();
         this.setOverlayMode('hud');
         this.engine.startLevel(0, false, true);
-      }, 420);
+      });
     });
 
     this.modalHost.querySelector('#btn-main-party')?.addEventListener('click', () => {

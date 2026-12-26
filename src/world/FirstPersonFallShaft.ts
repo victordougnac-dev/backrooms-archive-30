@@ -51,41 +51,43 @@ function makeTexCanvas(w: number, h: number, readFrequent = false): [HTMLCanvasE
   return [c, ctx];
 }
 
-function getShaftTextures(): ShaftTextureCache | null {
+function getShaftTextures(preferLow = false): ShaftTextureCache | null {
   if (cachedTextures) return cachedTextures;
   if (typeof document === 'undefined') return null;
 
-  // Reuse the EXACT playable Level 0, Industrial Concrete, Hotel & Poolrooms 1024px triple-map PBR materials
-  const l0 = getBiomeMaterials('lobby', 'office_maze', 0xc2b26d, 0x8d7b4b, 0xbab49e, 0, 'high');
-  const l1 = getBiomeMaterials('warehouse', 'warehouse', 0x5c636b, 0x45494e, 0x3b4046, 1, 'high');
-  const l5 = getBiomeMaterials('hotel', 'hotel', 0x62483d, 0x4b2429, 0x4c372d, 5, 'medium');
-  const pl = getBiomeMaterials('poolrooms', 'poolrooms', 0xdcebed, 0xc3e1e4, 0xd8eaec, 12, 'medium');
+  // Reuse Level 0 biome material bundle cleanly (and keep compact textures for secondary strata)
+  const qPrimary = preferLow ? 'low' : 'medium';
+  const l0 = getBiomeMaterials('lobby', 'office_maze', 0xc2b26d, 0x8d7b4b, 0xbab49e, 0, qPrimary);
+  const l1 = getBiomeMaterials('warehouse', 'warehouse', 0x5c636b, 0x45494e, 0x3b4046, 1, 'low');
+  const l5 = getBiomeMaterials('hotel', 'hotel', 0x62483d, 0x4b2429, 0x4c372d, 5, 'low');
+  const pl = getBiomeMaterials('poolrooms', 'poolrooms', 0xdcebed, 0xc3e1e4, 0xd8eaec, 12, 'low');
 
-  const wdPair = makeTexCanvas(512, 512);
-  const wdBumpPair = makeTexCanvas(512, 512, true);
+  const wdSize = 256;
+  const wdPair = makeTexCanvas(wdSize, wdSize);
+  const wdBumpPair = makeTexCanvas(wdSize, wdSize, true);
   if (!wdPair || !wdBumpPair) return null;
 
-  // Aged hardwood joists & splintered apartment subfloor (`512px` with grain + relief)
+  // Aged hardwood joists & splintered apartment subfloor (`256px` with grain + relief)
   {
     const [, ctx] = wdPair;
     const [, bctx] = wdBumpPair;
     ctx.fillStyle = '#5c412c';
-    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillRect(0, 0, wdSize, wdSize);
     bctx.fillStyle = 'rgb(142, 142, 142)';
-    bctx.fillRect(0, 0, 512, 512);
+    bctx.fillRect(0, 0, wdSize, wdSize);
     const grain = getOrganicGrainTile();
     ctx.save();
     ctx.globalAlpha = 0.16;
-    ctx.drawImage(grain, 0, 0, 512, 512);
+    ctx.drawImage(grain, 0, 0, wdSize, wdSize);
     ctx.restore();
-    for (let y = 0; y < 512; y += 44) {
-      const alt = (Math.floor(y / 44) % 3) - 1;
+    for (let y = 0; y < wdSize; y += 22) {
+      const alt = (Math.floor(y / 22) % 3) - 1;
       ctx.fillStyle = alt > 0 ? 'rgba(116, 86, 58, 0.34)' : alt < 0 ? 'rgba(42, 27, 16, 0.36)' : 'rgba(72, 50, 32, 0.25)';
-      ctx.fillRect(0, y, 512, 41);
+      ctx.fillRect(0, y, wdSize, 20);
       ctx.fillStyle = 'rgba(20, 13, 8, 0.72)';
-      ctx.fillRect(0, y + 41, 512, 3);
+      ctx.fillRect(0, y + 20, wdSize, 2);
       bctx.fillStyle = 'rgb(64, 64, 64)';
-      bctx.fillRect(0, y + 41, 512, 3);
+      bctx.fillRect(0, y + 20, wdSize, 2);
     }
   }
 
@@ -133,12 +135,12 @@ function scaleShaftBoxUvs(geo: THREE.BoxGeometry, sx: number, sy: number, sz: nu
   uvAttr.needsUpdate = true;
 }
 
-export function buildFirstPersonFallShaft(centerX = 0, centerZ = 0): FallShaftController {
+export function buildFirstPersonFallShaft(centerX = 0, centerZ = 0, preferLow = false): FallShaftController {
   const group = new THREE.Group();
   group.name = 'firstPersonFallShaft';
   group.position.set(centerX, 0, centerZ);
 
-  const tex = getShaftTextures();
+  const tex = getShaftTextures(preferLow);
 
   // Materials (vertexColors NOT set so BoxGeometry renders identically to playable Level 0/1/5/Poolrooms)
   const woodMat = new THREE.MeshStandardMaterial({
