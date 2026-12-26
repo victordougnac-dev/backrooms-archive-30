@@ -88,7 +88,14 @@ export class GameUI {
   private cleanupKeybindCapture: (() => void) | null = null;
   private hazmatShowcase = new HazmatShowcaseController();
   private lastQuestSig = '';
+  private lastQuestRenderedSig = '';
+  private lastQuestBoxClass = '';
   private lastSquadSig = '';
+  private lastDamageOpacity = '';
+  private lastSanityOpacity = '';
+  private lastBreathWidth = '';
+  private lastEmfBarClasses: string[] = [];
+  private lastEmfArrowRot = '';
 
   // Persistent DOM elements for high-FPS HUD updates
   private vhsLayer!: HTMLDivElement;
@@ -161,6 +168,7 @@ export class GameUI {
   private touchMapBtn!: HTMLButtonElement;
   private touchPingBtn!: HTMLButtonElement;
   private touchSkipBtn!: HTMLButtonElement;
+  private touchCutsceneBarEl!: HTMLDivElement;
   private portraitGateEl!: HTMLDivElement;
 
   private pendingNextLevelId = 1;
@@ -214,7 +222,7 @@ export class GameUI {
       'touchstart',
       () => {
         this.engine.getSoundEngine().ensureContext();
-        this.syncAutoTouchMode();
+        if (!this.touchEnabled) this.syncAutoTouchMode();
       },
       { passive: true },
     );
@@ -579,6 +587,7 @@ export class GameUI {
     this.touchMapBtn = this.touchLayer.querySelector('#t-map')!;
     this.touchPingBtn = this.touchLayer.querySelector('#t-ping')!;
     this.touchSkipBtn = this.touchLayer.querySelector('#t-skip-cutscene')!;
+    this.touchCutsceneBarEl = this.touchLayer.querySelector('#touch-cutscene-bar')!;
 
     this.setupTouchEvents();
   }
@@ -735,11 +744,28 @@ export class GameUI {
       }
     };
 
+    let padWindowAttached = false;
+    const attachPadWindowListeners = () => {
+      if (padWindowAttached) return;
+      padWindowAttached = true;
+      window.addEventListener('touchmove', onPadTouchMove, { passive: false });
+      window.addEventListener('touchend', onPadTouchEnd, { passive: false });
+      window.addEventListener('touchcancel', onPadTouchEnd, { passive: false });
+    };
+    const detachPadWindowListeners = () => {
+      if (!padWindowAttached) return;
+      padWindowAttached = false;
+      window.removeEventListener('touchmove', onPadTouchMove);
+      window.removeEventListener('touchend', onPadTouchEnd);
+      window.removeEventListener('touchcancel', onPadTouchEnd);
+    };
+
     const clearStick = () => {
       activePointerId = null;
       activeTouchId = null;
       anchorX = 0;
       anchorY = 0;
+      detachPadWindowListeners();
       pad.classList.remove('is-engaged');
       stick.style.transform = 'translate(0px, 0px)';
       this.engine.getPlayerController().setTouchMove(0, 0);
@@ -757,6 +783,7 @@ export class GameUI {
         this.engine.getSoundEngine().ensureContext();
         activeTouchId = touch.identifier;
         activePointerId = null;
+        attachPadWindowListeners();
         setAnchorFromClient(touch.clientX, touch.clientY);
         updateStickFromClient(touch.clientX, touch.clientY);
       },
@@ -779,10 +806,10 @@ export class GameUI {
       }
     };
 
-    // Listen at window level so dragging as far outside the pad as possible tracks once without bubbling duplicates
-    window.addEventListener('touchmove', onPadTouchMove, { passive: false });
-    window.addEventListener('touchend', onPadTouchEnd, { passive: false });
-    window.addEventListener('touchcancel', onPadTouchEnd, { passive: false });
+    window.addEventListener('blur', clearStick);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearStick();
+    });
 
     // Non-touch PointerEvent fallback (mouse/pen testing)
     pad.addEventListener('pointerdown', (e) => {
@@ -864,33 +891,54 @@ export class GameUI {
     gameCanvas?.addEventListener('touchend', resetLookTouch, { passive: true });
     gameCanvas?.addEventListener('touchcancel', resetLookTouch, { passive: true });
 
-    // Responsive instant-tap binding (native touchstart + pointerdown + click fallback, no double trigger)
+    // Order-safe single-fire tap binding (Android WebView fires pointerdown BEFORE touchstart).
+    const hasPointerEvents = typeof window !== 'undefined' && 'PointerEvent' in window;
     const bindMobileTap = (el: HTMLElement | null, fn: () => void) => {
       if (!el) return;
       let lastTouchTs = 0;
+      let pendingPointerTouches = 0;
+
+      if (hasPointerEvents) {
+        el.addEventListener('pointerdown', (e) => {
+          if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+            e.preventDefault();
+            e.stopPropagation();
+            lastTouchTs = performance.now();
+            pendingPointerTouches += 1;
+            this.engine.getSoundEngine().ensureContext();
+            fn();
+          }
+        });
+        const clearPendingPointer = (e: PointerEvent) => {
+          if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+            pendingPointerTouches = 0;
+          }
+        };
+        el.addEventListener('pointerup', clearPendingPointer);
+        el.addEventListener('pointercancel', clearPendingPointer);
+      }
+
       el.addEventListener(
         'touchstart',
         (e) => {
           e.preventDefault();
           e.stopPropagation();
           lastTouchTs = performance.now();
+          if (pendingPointerTouches > 0) {
+            pendingPointerTouches = Math.max(
+              0,
+              pendingPointerTouches - Math.max(1, e.changedTouches.length),
+            );
+            return;
+          }
           this.engine.getSoundEngine().ensureContext();
           fn();
         },
         { passive: false },
       );
-      el.addEventListener('pointerdown', (e) => {
-        if (e.pointerType === 'touch' || e.pointerType === 'pen') {
-          if (performance.now() - lastTouchTs < 250) return;
-          e.preventDefault();
-          e.stopPropagation();
-          lastTouchTs = performance.now();
-          this.engine.getSoundEngine().ensureContext();
-          fn();
-        }
-      });
+
       el.addEventListener('click', (e) => {
-        if (performance.now() - lastTouchTs < 450) {
+        if (performance.now() - lastTouchTs < 500) {
           e.preventDefault();
           return;
         }
@@ -953,6 +1001,10 @@ export class GameUI {
     }, 3400);
   }
 
+  private setText(el: HTMLElement | null, text: string): void {
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+
   updateHud(hud: HudSnapshot): void {
     if (this.overlay !== 'hud') return;
     const t = getUiStrings(this.settings.language);
@@ -960,17 +1012,23 @@ export class GameUI {
     const mins = String(Math.floor(hud.elapsedSeconds / 60)).padStart(2, '0');
     const secs = String(Math.floor(hud.elapsedSeconds % 60)).padStart(2, '0');
     const corrupt = hud.glitchIntensity > 0.55 && Math.random() < 0.45;
-    this.recTimeEl.textContent = corrupt ? `--:-- // ERR` : `${mins}:${secs}`;
+    this.setText(this.recTimeEl, corrupt ? `--:-- // ERR` : `${mins}:${secs}`);
 
-    this.levelTitleEl.textContent = `${hud.level.code} — ${hud.level.name}`;
-    this.levelMetaEl.textContent = hud.isHiding
-      ? t.concealed
-      : hud.isCrouching
-        ? t.crouching
-        : hud.coopRoomCode
-          ? `PARTY ${hud.coopRoomCode}`
-          : '';
-    this.camTelemetryEl.textContent = `CELL ${hud.flashlightOn ? `${Math.round(hud.battery)}%` : 'OFF'}${hud.glitchIntensity > 0.35 ? ` • ${t.signalGlitch}` : ''}`;
+    this.setText(this.levelTitleEl, `${hud.level.code} — ${hud.level.name}`);
+    this.setText(
+      this.levelMetaEl,
+      hud.isHiding
+        ? t.concealed
+        : hud.isCrouching
+          ? t.crouching
+          : hud.coopRoomCode
+            ? `PARTY ${hud.coopRoomCode}`
+            : '',
+    );
+    this.setText(
+      this.camTelemetryEl,
+      `CELL ${hud.flashlightOn ? `${Math.round(hud.battery)}%` : 'OFF'}${hud.glitchIntensity > 0.35 ? ` • ${t.signalGlitch}` : ''}`,
+    );
 
     // Always-visible corner Quest / Objective indicator + connected task checklist (hidden if user clicked Skip during intro)
     const hideSkippedIntroText =
@@ -997,27 +1055,35 @@ export class GameUI {
     const questChanged = Boolean(this.lastQuestSig) && this.lastQuestSig !== questSig;
     this.lastQuestSig = questSig;
 
-    this.questKickerEl.textContent = t.questCornerTitle;
-    this.questTextEl.textContent = adaptMobileText(q.label);
-    this.questBoxEl.className =
+    this.setText(this.questKickerEl, t.questCornerTitle);
+    const nextQuestClass =
       'quest-corner' +
       (checklist.tone === 'ready' ? ' ready' : checklist.tone === 'boss' ? ' boss' : '') +
       (questChanged ? ' updated' : '') +
       (hideSkippedIntroText ? ' hidden' : '');
-    if (checklist.steps.length > 0 && !hideSkippedIntroText) {
-      this.questStepsEl.classList.remove('hidden');
-      this.questStepsEl.innerHTML = checklist.steps
-        .map((st) => `<div class="quest-step-item ${st.done ? 'done' : ''}">${st.done ? '✓' : '○'} ${adaptMobileText(st.label)}</div>`)
-        .join('');
-    } else {
-      this.questStepsEl.classList.add('hidden');
-      this.questStepsEl.innerHTML = '';
+    if (nextQuestClass !== this.lastQuestBoxClass) {
+      this.lastQuestBoxClass = nextQuestClass;
+      this.questBoxEl.className = nextQuestClass;
     }
-    this.objectiveEl.textContent = '';
+    const questRenderSig = `${questSig}|${hideSkippedIntroText}|${this.touchEnabled}|${this.settings.language}`;
+    if (questRenderSig !== this.lastQuestRenderedSig) {
+      this.lastQuestRenderedSig = questRenderSig;
+      this.setText(this.questTextEl, adaptMobileText(q.label));
+      if (checklist.steps.length > 0 && !hideSkippedIntroText) {
+        this.questStepsEl.classList.remove('hidden');
+        this.questStepsEl.innerHTML = checklist.steps
+          .map((st) => `<div class="quest-step-item ${st.done ? 'done' : ''}">${st.done ? '✓' : '○'} ${adaptMobileText(st.label)}</div>`)
+          .join('');
+      } else {
+        this.questStepsEl.classList.add('hidden');
+        this.questStepsEl.innerHTML = '';
+      }
+    }
+    this.setText(this.objectiveEl, '');
 
-    this.almondLabelEl.textContent = t.itemAlmond;
-    this.medkitLabelEl.textContent = t.itemMedkit;
-    this.batteryLabelEl.textContent = t.itemCell;
+    this.setText(this.almondLabelEl, t.itemAlmond);
+    this.setText(this.medkitLabelEl, t.itemMedkit);
+    this.setText(this.batteryLabelEl, t.itemCell);
 
     // Glitch tear FX
     this.glitchLayer.style.opacity = String(Math.min(0.85, hud.glitchIntensity * 0.9));
@@ -1027,24 +1093,41 @@ export class GameUI {
     this.emfPanelEl.classList.toggle('hidden', !this.settings.showEmf);
     this.minimapWrapEl.classList.toggle('hidden', !this.settings.showMinimap);
 
-    this.emfStatusEl.textContent = hud.emfDanger ? t.emfInterference : t.emfNominal;
-    this.emfStatusEl.style.color = hud.emfDanger ? 'var(--accent-danger)' : 'var(--text-muted)';
-    const activeBars = Math.round(hud.emfValue * 5);
-    this.emfBars.forEach((bar, i) => {
-      bar.className = 'emf-bar';
-      if (i < activeBars) {
-        bar.classList.add(hud.emfDanger ? 'active-danger' : 'active-safe');
+    if (this.settings.showEmf) {
+      this.setText(this.emfStatusEl, hud.emfDanger ? t.emfInterference : t.emfNominal);
+      const nextColor = hud.emfDanger ? 'var(--accent-danger)' : 'var(--text-muted)';
+      if (this.emfStatusEl.style.color !== nextColor) {
+        this.emfStatusEl.style.color = nextColor;
       }
-    });
+      const activeBars = Math.round(hud.emfValue * 5);
+      for (let i = 0; i < this.emfBars.length; i++) {
+        const nextBarClass =
+          i < activeBars
+            ? hud.emfDanger
+              ? 'emf-bar active-danger'
+              : 'emf-bar active-safe'
+            : 'emf-bar';
+        if (this.lastEmfBarClasses[i] !== nextBarClass) {
+          this.lastEmfBarClasses[i] = nextBarClass;
+          this.emfBars[i].className = nextBarClass;
+        }
+      }
 
-    const deg = (hud.exitAngleRad * 180) / Math.PI;
-    this.emfArrowEl.style.display = 'inline-block';
-    this.emfArrowEl.style.transform = `rotate(${Math.round(deg)}deg)`;
-    this.emfDistEl.textContent = `${Math.round(hud.exitDistance)}m`;
+      const deg = Math.round((hud.exitAngleRad * 180) / Math.PI);
+      const rotStr = `rotate(${deg}deg)`;
+      if (this.emfArrowEl.style.display !== 'inline-block') {
+        this.emfArrowEl.style.display = 'inline-block';
+      }
+      if (this.lastEmfArrowRot !== rotStr) {
+        this.lastEmfArrowRot = rotStr;
+        this.emfArrowEl.style.transform = rotStr;
+      }
+      this.setText(this.emfDistEl, `${Math.round(hud.exitDistance)}m`);
+    }
 
     // Prompt
     if (hud.promptText) {
-      this.promptEl.textContent = adaptMobileText(hud.promptText);
+      this.setText(this.promptEl, adaptMobileText(hud.promptText));
       this.promptEl.classList.remove('hidden');
     } else {
       this.promptEl.classList.add('hidden');
@@ -1056,21 +1139,26 @@ export class GameUI {
     this.hudLayer.classList.toggle('hidden', inCutscene && hud.cutscene.phase !== 'ground_recovery');
     const gameCanvas = document.getElementById('game-canvas') as HTMLElement | null;
     if (gameCanvas) {
-      gameCanvas.style.filter = !this.touchEnabled && hud.cutsceneBlurPx > 0.15 ? `blur(${hud.cutsceneBlurPx}px)` : '';
+      const nextFilter = !this.touchEnabled && hud.cutsceneBlurPx > 0.15 ? `blur(${hud.cutsceneBlurPx}px)` : '';
+      if (gameCanvas.style.filter !== nextFilter) {
+        gameCanvas.style.filter = nextFilter;
+      }
     }
     if (inCutscene) {
       this.filmOverlayEl.style.opacity = String(Math.max(0.25, hud.cutscene.filmFlashAlpha));
-      this.filmKickerEl.textContent = `${t.cutsceneKicker} // ${hud.level.code}`;
-      this.filmSubEl.textContent =
+      this.setText(this.filmKickerEl, `${t.cutsceneKicker} // ${hud.level.code}`);
+      this.setText(
+        this.filmSubEl,
         hud.cutscene.phase === 'noclip_breach'
           ? hud.cutscene.variant === 'la_road'
             ? t.cutsceneSubRoadFreeze
             : t.cutsceneSubCityFall
           : hud.cutscene.phase === 'reality_descent'
             ? t.cutsceneSubMemories
-            : t.cutsceneSubWake;
+            : t.cutsceneSubWake,
+      );
       this.filmSkipEl.classList.add('hidden');
-      this.filmSkipEl.textContent = t.cutsceneSkip;
+      this.setText(this.filmSkipEl, t.cutsceneSkip);
     }
 
     // Subtle cinematic intro captions for Scenes 1–8 (`intro` & `level0_landing`), omitted if skipped directly to collapsing corridor
@@ -1098,23 +1186,31 @@ export class GameUI {
         7: 'Soft hardwood splinters underfoot—falling straight through the floor toward humming yellow light.',
         8: 'The street and apartment are gone. Damp yellow carpet and endless 60 Hz fluorescent lights.',
       };
-      this.laKickerEl.textContent = kickers[s] ?? t.laKicker;
-      this.laBodyEl.textContent = captions[s] ?? t.laMonologue;
+      this.setText(this.laKickerEl, kickers[s] ?? t.laKicker);
+      this.setText(this.laBodyEl, captions[s] ?? t.laMonologue);
       const canSkipToCorridor = hud.prologueStage === 'intro' && hud.elapsedSeconds < 122.0;
       const req = hud.introSkipRequired ?? 1;
       const votes = hud.introSkipVotes ?? 0;
       this.laSkipEl.classList.toggle('hidden', !canSkipToCorridor || this.touchEnabled);
-      this.laSkipEl.textContent =
-        req > 1 ? `[SPACE / CLICK] SKIP (${votes}/${req})` : t.laSkipHint;
+      this.setText(
+        this.laSkipEl,
+        req > 1 ? `[SPACE / CLICK] SKIP (${votes}/${req})` : t.laSkipHint,
+      );
     }
 
     // Finite stamina breath gauge (subtle strip when actively exerted or exhausted)
     const showBreath = hud.stamina < 98.5 || hud.staminaExhausted;
     this.breathMeterEl.classList.toggle('visible', showBreath);
     this.breathMeterEl.classList.toggle('exhausted', hud.staminaExhausted);
-    this.breathLblEl.textContent = t.breathLbl;
-    this.breathValEl.textContent = `${Math.round(hud.stamina)}%`;
-    this.breathFillEl.style.width = `${Math.max(0, Math.min(100, hud.stamina)).toFixed(1)}%`;
+    if (showBreath) {
+      this.setText(this.breathLblEl, t.breathLbl);
+      this.setText(this.breathValEl, `${Math.round(hud.stamina)}%`);
+      const nextWidth = `${Math.max(0, Math.min(100, hud.stamina)).toFixed(1)}%`;
+      if (nextWidth !== this.lastBreathWidth) {
+        this.lastBreathWidth = nextWidth;
+        this.breathFillEl.style.width = nextWidth;
+      }
+    }
 
     // Organic physiological warnings + Cooperative Console status
     const warnings: string[] = [];
@@ -1127,7 +1223,7 @@ export class GameUI {
     else if (hud.stamina < 30) warnings.push(t.winded);
     if (hud.sanity < 45) warnings.push(t.disoriented);
     if (hud.battery < 18 && hud.flashlightOn) warnings.push(t.lowCell);
-    this.camConditionEl.textContent = warnings.join(' • ');
+    this.setText(this.camConditionEl, warnings.join(' • '));
 
     // Squad Co-Op HUD Roster (only mutate DOM when squad state changes)
     const hasSquad = Boolean(hud.coopPlayers && hud.coopPlayers.length > 0 && hud.coopRoomCode);
@@ -1166,13 +1262,14 @@ export class GameUI {
     if (this.touchEnabled) {
       const canSkipCutsceneNow =
         (hud.prologueStage === 'intro' && hud.elapsedSeconds < 122.0) || inCutscene;
-      const cutsceneBar = this.touchLayer.querySelector('#touch-cutscene-bar');
-      cutsceneBar?.classList.toggle('hidden', !passiveCutscene || !canSkipCutsceneNow);
+      this.touchCutsceneBarEl.classList.toggle('hidden', !passiveCutscene || !canSkipCutsceneNow);
       if (canSkipCutsceneNow) {
         const req = hud.introSkipRequired ?? 1;
         const votes = hud.introSkipVotes ?? 0;
-        this.touchSkipBtn.textContent =
-          req > 1 && hud.prologueStage === 'intro' ? `SKIP (${votes}/${req}) >>` : 'SKIP >>';
+        this.setText(
+          this.touchSkipBtn,
+          req > 1 && hud.prologueStage === 'intro' ? `SKIP (${votes}/${req}) >>` : 'SKIP >>',
+        );
       }
 
       this.touchLayer.classList.toggle('touch-in-cutscene', passiveCutscene);
@@ -1183,16 +1280,19 @@ export class GameUI {
       } else {
         const touchStates = this.engine.getPlayerController().getTouchStates();
         this.touchSprintBtn.classList.toggle('is-active', touchStates.sprint);
-        this.touchSprintBtn.textContent = touchStates.sprint ? 'RUN ON' : 'RUN';
+        this.setText(this.touchSprintBtn, touchStates.sprint ? 'RUN ON' : 'RUN');
         this.touchCrouchBtn.classList.toggle('is-active', hud.isCrouching);
-        this.touchCrouchBtn.textContent = hud.isCrouching ? 'CROUCH ON' : 'CROUCH';
+        this.setText(this.touchCrouchBtn, hud.isCrouching ? 'CROUCH ON' : 'CROUCH');
         this.touchLightBtn.classList.toggle('is-active', hud.flashlightOn);
-        this.touchLightBtn.textContent = hud.flashlightOn ? `LIGHT ${Math.round(hud.battery)}%` : 'LIGHT';
+        this.setText(
+          this.touchLightBtn,
+          hud.flashlightOn ? `LIGHT ${Math.round(hud.battery)}%` : 'LIGHT',
+        );
         this.touchEmfBtn.classList.toggle('is-active', Boolean(this.settings.showEmf));
         this.touchMapBtn.classList.toggle('is-active', Boolean(this.settings.showMinimap));
         this.touchPingBtn.classList.toggle('hidden', !hasSquad || crazyGames.isChatDisabled());
         this.touchPingBtn.classList.toggle('is-alert', Boolean(hud.localDowned));
-        this.touchPingBtn.textContent = hud.localDowned ? 'SOS PING' : 'PING';
+        this.setText(this.touchPingBtn, hud.localDowned ? 'SOS PING' : 'PING');
 
         const pLower = (hud.promptText ?? '').toLowerCase();
         let useLbl: string = t.touchUse;
@@ -1203,7 +1303,7 @@ export class GameUI {
         else if (pLower.includes('console') || pLower.includes('breaker') || pLower.includes('switch')) useLbl = 'SYNC';
         else if (pLower.includes('hide') || pLower.includes('locker')) useLbl = 'HIDE';
         else if (pLower.includes('note') || pLower.includes('read')) useLbl = 'READ';
-        this.touchUseBtn.textContent = useLbl;
+        this.setText(this.touchUseBtn, useLbl);
         this.touchUseBtn.classList.toggle('is-prompt-ready', Boolean(hud.promptText));
       }
     }
@@ -1216,14 +1316,16 @@ export class GameUI {
       !hud.cutscene.active &&
       (Boolean(hud.onboardingHint) || !hud.pointerLocked);
     if (showPointerHint) {
-      this.pointerHintEl.textContent =
-        hud.onboardingHint ?? 'Click viewport to lock mouse · [Esc] Pause & Settings';
+      this.setText(
+        this.pointerHintEl,
+        hud.onboardingHint ?? 'Click viewport to lock mouse · [Esc] Pause & Settings',
+      );
     }
     this.pointerHintEl.classList.toggle('hidden', !showPointerHint);
 
-    this.almondCountEl.textContent = String(hud.inventory.almondWater);
-    this.medkitCountEl.textContent = String(hud.inventory.medkits);
-    this.batteryCountEl.textContent = String(hud.inventory.batteries);
+    this.setText(this.almondCountEl, String(hud.inventory.almondWater));
+    this.setText(this.medkitCountEl, String(hud.inventory.medkits));
+    this.setText(this.batteryCountEl, String(hud.inventory.batteries));
     this.slotAlmondBtn.classList.toggle(
       'is-needed',
       this.touchEnabled && hud.inventory.almondWater > 0 && (hud.sanity < 45 || hud.staminaExhausted),
@@ -1237,8 +1339,16 @@ export class GameUI {
       this.touchEnabled && hud.inventory.batteries > 0 && hud.battery < 22,
     );
 
-    this.damageVig.style.opacity = String(hud.damageFlash * 0.78);
-    this.sanityVig.style.opacity = String(Math.max(hud.sanityGlitch * 0.85, hud.glitchIntensity * 0.45));
+    const nextDmg = (hud.damageFlash * 0.78).toFixed(3);
+    if (nextDmg !== this.lastDamageOpacity) {
+      this.lastDamageOpacity = nextDmg;
+      this.damageVig.style.opacity = nextDmg;
+    }
+    const nextSanity = Math.max(hud.sanityGlitch * 0.85, hud.glitchIntensity * 0.45).toFixed(3);
+    if (nextSanity !== this.lastSanityOpacity) {
+      this.lastSanityOpacity = nextSanity;
+      this.sanityVig.style.opacity = nextSanity;
+    }
   }
 
   showLorePopup(title: string, text: string): void {

@@ -653,6 +653,8 @@ body {
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.08em;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .item-slot:hover {
@@ -1496,6 +1498,8 @@ body {
 }
 
 .touch-btn-skip {
+  width: auto;
+  height: auto;
   min-width: 112px;
   min-height: 40px;
   padding: 8px 16px;
@@ -1555,17 +1559,27 @@ body {
   right: max(16px, env(safe-area-inset-right));
   bottom: max(18px, env(safe-area-inset-bottom));
   display: grid;
-  grid-template-columns: repeat(3, minmax(56px, auto));
-  grid-auto-flow: dense;
-  align-items: end;
+  grid-template-columns: 74px 78px 76px;
+  grid-template-rows: 38px 44px 44px;
+  align-items: stretch;
+  justify-items: stretch;
   gap: 6px;
-  pointer-events: auto;
+  pointer-events: none;
 }
 
+#t-ping { grid-column: 1; grid-row: 1; }
+#t-emf { grid-column: 2; grid-row: 1; }
+#t-map { grid-column: 3; grid-row: 1; }
+#t-crouch { grid-column: 1; grid-row: 2; }
+#t-light { grid-column: 2; grid-row: 2; }
+#t-sprint { grid-column: 1 / span 2; grid-row: 3; }
+
 .touch-btn {
-  min-width: 56px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
   min-height: 38px;
-  padding: 6px 9px;
+  padding: 4px 6px;
   border: 1px solid rgba(179, 155, 86, 0.34);
   background: rgba(10, 9, 7, 0.8);
   color: var(--text-primary);
@@ -1574,8 +1588,13 @@ body {
   font-weight: 600;
   letter-spacing: 0.08em;
   border-radius: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
-  touch-action: manipulation;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
   transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
 }
 
@@ -1584,6 +1603,8 @@ body {
 }
 
 .touch-btn-menu {
+  width: auto;
+  height: auto;
   min-width: 64px;
   min-height: 32px;
   padding: 5px 12px;
@@ -1597,8 +1618,12 @@ body {
 
 .touch-btn-use {
   grid-column: 3;
-  grid-row: span 2;
-  min-width: 72px;
+  grid-row: 2 / span 2;
+  align-self: center;
+  justify-self: center;
+  width: 76px;
+  height: 76px;
+  min-width: 76px;
   min-height: 76px;
   border-radius: 50%;
   font-size: 11px;
@@ -1646,6 +1671,19 @@ body {
 
 .is-mobile-device .controls-strip {
   display: none;
+}
+
+.is-mobile-device .toast-banner,
+.is-mobile-device .hud-center-prompt,
+.is-mobile-device .nostalgic-monologue {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(10, 9, 7, 0.88);
+}
+
+.is-mobile-device .analog-grain {
+  display: none;
+  animation: none;
 }
 
 .is-mobile-device .item-key {
@@ -2184,13 +2222,22 @@ body,
   .touch-actions {
     right: max(12px, env(safe-area-inset-right));
     bottom: max(58px, calc(48px + env(safe-area-inset-bottom)));
-    gap: 6px;
+    grid-template-columns: 68px 74px 70px;
+    grid-template-rows: 36px 42px 42px;
+    gap: 5px;
   }
   .touch-btn {
-    min-width: 54px;
-    min-height: 38px;
-    padding: 6px 8px;
+    min-width: 0;
+    min-height: 36px;
+    padding: 4px 5px;
     font-size: 9px;
+  }
+  .touch-btn-use {
+    width: 70px;
+    height: 70px;
+    min-width: 70px;
+    min-height: 70px;
+    font-size: 10px;
   }
   .is-mobile-device .vitals-panel {
     bottom: max(164px, calc(154px + env(safe-area-inset-bottom)));
@@ -2210,31 +2257,41 @@ body,
     margin-top: -20px;
   }
   .touch-actions {
-    bottom: max(14px, env(safe-area-inset-bottom));
-    grid-template-columns: repeat(3, minmax(50px, auto));
+    right: max(12px, env(safe-area-inset-right));
+    bottom: max(12px, env(safe-area-inset-bottom));
+    grid-template-columns: 68px 76px 70px;
+    grid-template-rows: 36px 42px 42px;
     gap: 5px;
   }
   .touch-btn {
-    min-width: 50px;
-    min-height: 34px;
-    padding: 5px 7px;
+    min-width: 0;
+    min-height: 36px;
+    padding: 4px 5px;
     font-size: 9px;
   }
   .touch-btn-use {
-    min-width: 64px;
-    min-height: 66px;
+    width: 70px;
+    height: 70px;
+    min-width: 70px;
+    min-height: 70px;
     font-size: 10px;
   }
   .is-mobile-device .vitals-panel {
     bottom: max(134px, calc(128px + env(safe-area-inset-bottom)));
   }
   .is-mobile-device .inventory-panel {
+    left: calc(50% - 54px);
     bottom: max(8px, env(safe-area-inset-bottom));
   }
+  .is-mobile-device .item-slots {
+    gap: 6px;
+  }
   .is-mobile-device .item-slot {
-    padding: 4px 8px;
-    min-height: 28px;
-    font-size: 9px;
+    padding: 6px 10px;
+    min-height: 36px;
+    font-size: 10px;
+    touch-action: none;
+    -webkit-tap-highlight-color: transparent;
   }
 }
 
@@ -2256,19 +2313,22 @@ body,
 .is-tablet-device .touch-actions {
   right: max(26px, env(safe-area-inset-right));
   bottom: max(26px, env(safe-area-inset-bottom));
-  grid-template-columns: repeat(3, minmax(66px, auto));
+  grid-template-columns: 82px 88px 84px;
+  grid-template-rows: 42px 48px 48px;
   gap: 8px;
 }
 
 .is-tablet-device .touch-btn {
-  min-width: 66px;
-  min-height: 44px;
+  min-width: 0;
+  min-height: 42px;
   font-size: 10px;
 }
 
 .is-tablet-device .touch-btn-use {
+  width: 84px;
+  height: 84px;
   min-width: 84px;
-  min-height: 86px;
+  min-height: 84px;
   font-size: 12px;
 }
 

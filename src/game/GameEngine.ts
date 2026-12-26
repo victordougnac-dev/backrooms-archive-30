@@ -1911,6 +1911,10 @@ export class GameEngine {
       this.callbacks.onNotification('No Spare Batteries remaining.');
       return;
     }
+    if (this.player.battery >= 100) {
+      this.callbacks.onNotification('Flashlight battery is already full.');
+      return;
+    }
     this.save.inventory.batteries -= 1;
     this.player.rechargeBattery(65, true);
     this.sound.playObjectInteraction('battery_swap');
