@@ -467,7 +467,6 @@ export class PlayerController {
           this.stamina = 0;
           this.isExhausted = true;
           this.isSprinting = false;
-          this.touchSprint = false;
           this.sprintCooldown = 1.35;
           becameExhausted = true;
         }

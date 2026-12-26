@@ -689,12 +689,14 @@ export class GameUI {
     const pad = this.touchPadEl;
     const stick = this.touchLayer.querySelector('#touch-stick') as HTMLDivElement;
     let activeId: number | null = null;
+    let anchorX = 0;
+    let anchorY = 0;
 
     const updateStickFromClient = (clientX: number, clientY: number) => {
       const rect = pad.getBoundingClientRect();
       if (rect.width <= 0) return;
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
+      const cx = anchorX || rect.left + rect.width / 2;
+      const cy = anchorY || rect.top + rect.height / 2;
       const maxR = rect.width * 0.42;
       let dx = clientX - cx;
       let dy = clientY - cy;
@@ -705,11 +707,15 @@ export class GameUI {
       }
       stick.style.transform = `translate(${dx}px, ${dy}px)`;
       const rawNorm = Math.min(1, d / maxR);
-      const deadzone = 0.12;
+      const deadzone = 0.08;
+      const fullAt = 0.34;
       if (rawNorm <= deadzone || d <= 0.001) {
         this.engine.getPlayerController().setTouchMove(0, 0);
       } else {
-        const mag = (rawNorm - deadzone) / (1 - deadzone);
+        const mag =
+          rawNorm >= fullAt
+            ? 1.0
+            : 0.65 + 0.35 * ((rawNorm - deadzone) / (fullAt - deadzone));
         this.engine.getPlayerController().setTouchMove((dx / d) * mag, -(dy / d) * mag);
       }
     };
@@ -719,8 +725,26 @@ export class GameUI {
       e.stopPropagation();
       this.engine.getSoundEngine().ensureContext();
       activeId = e.pointerId;
+      const rect = pad.getBoundingClientRect();
+      const padCx = rect.left + rect.width / 2;
+      const padCy = rect.top + rect.height / 2;
+      const offX = e.clientX - padCx;
+      const offY = e.clientY - padCy;
+      const maxOff = rect.width * 0.22;
+      const offDist = Math.hypot(offX, offY);
+      if (offDist > maxOff && offDist > 0.001) {
+        anchorX = padCx + (offX / offDist) * maxOff;
+        anchorY = padCy + (offY / offDist) * maxOff;
+      } else {
+        anchorX = e.clientX;
+        anchorY = e.clientY;
+      }
       pad.classList.add('is-engaged');
-      pad.setPointerCapture?.(e.pointerId);
+      try {
+        pad.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore pointer capture restriction in nested iframes
+      }
       updateStickFromClient(e.clientX, e.clientY);
     });
 
@@ -733,6 +757,8 @@ export class GameUI {
     const resetStick = (e: PointerEvent) => {
       if (activeId !== e.pointerId) return;
       activeId = null;
+      anchorX = 0;
+      anchorY = 0;
       pad.classList.remove('is-engaged');
       stick.style.transform = 'translate(0px, 0px)';
       this.engine.getPlayerController().setTouchMove(0, 0);
