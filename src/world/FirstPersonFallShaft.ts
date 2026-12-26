@@ -41,12 +41,12 @@ interface ShaftTextureCache {
 
 let cachedTextures: ShaftTextureCache | null = null;
 
-function makeTexCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] | null {
+function makeTexCanvas(w: number, h: number, readFrequent = false): [HTMLCanvasElement, CanvasRenderingContext2D] | null {
   if (typeof document === 'undefined') return null;
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
-  const ctx = c.getContext('2d');
+  const ctx = readFrequent ? c.getContext('2d', { willReadFrequently: true }) : c.getContext('2d');
   if (!ctx) return null;
   return [c, ctx];
 }
@@ -62,7 +62,7 @@ function getShaftTextures(): ShaftTextureCache | null {
   const pl = getBiomeMaterials('poolrooms', 'poolrooms', 0xdcebed, 0xc3e1e4, 0xd8eaec, 12, 'medium');
 
   const wdPair = makeTexCanvas(512, 512);
-  const wdBumpPair = makeTexCanvas(512, 512);
+  const wdBumpPair = makeTexCanvas(512, 512, true);
   if (!wdPair || !wdBumpPair) return null;
 
   // Aged hardwood joists & splintered apartment subfloor (`512px` with grain + relief)

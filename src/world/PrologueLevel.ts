@@ -182,7 +182,10 @@ function addMenuTiledBox(
   return m;
 }
 
-export function buildMenuLostFootageScene(lobbyDef: LevelDefinition): BuiltSceneResult {
+export function buildMenuLostFootageScene(
+  lobbyDef: LevelDefinition,
+  quality: 'low' | 'medium' | 'high' = 'high',
+): BuiltSceneResult {
   const root = new THREE.Group();
   root.name = 'menuLostFootageCorridor';
   const flickerLights: FlickerLight[] = [];
@@ -195,6 +198,7 @@ export function buildMenuLostFootageScene(lobbyDef: LevelDefinition): BuiltScene
     lobbyDef.palette.floorColor,
     lobbyDef.palette.ceilingColor,
     0,
+    quality,
   );
   const wallMat = mats.wall.clone();
   wallMat.vertexColors = false;

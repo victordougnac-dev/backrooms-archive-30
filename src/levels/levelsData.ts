@@ -1319,6 +1319,17 @@ function buildLevelDefinition(seed: CuratedLevelSeed): LevelDefinition {
     palette.lightColor = 0xffe082;
   }
 
+  // Atmospheric horror darkness & depth fog pass (preserves serene bright sanctuaries & Poolrooms readability)
+  const isBrightSanctuary = seed.id === 12 || seed.id === 28 || seed.id === 30 || seed.biome === 'poolrooms';
+  if (isBrightSanctuary) {
+    palette.fogDensity = Math.min(0.036, palette.fogDensity * 1.12);
+    palette.ambientIntensity = Math.max(0.38, palette.ambientIntensity * 0.86);
+  } else {
+    palette.fogDensity = Math.min(0.056, Math.max(0.030, palette.fogDensity * 1.32));
+    palette.ambientIntensity = Math.max(0.24, Math.min(0.46, palette.ambientIntensity * 0.68));
+    palette.lightIntensity = Math.max(0.88, palette.lightIntensity * 0.88);
+  }
+
   const dim = LEVEL_DIMENSIONS[seed.id];
   const cellSize = dim
     ? dim.cell

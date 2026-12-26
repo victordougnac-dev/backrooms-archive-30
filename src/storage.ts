@@ -669,6 +669,7 @@ export function loadSettings(): GameSettings {
     if (!raw) {
       return {
         ...DEFAULT_SETTINGS,
+        qualityAutoDetected: true,
         audioMixer: { ...DEFAULT_AUDIO_MIXER },
         keybinds: { ...DEFAULT_KEYBINDS },
       };
@@ -683,6 +684,7 @@ export function loadSettings(): GameSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      qualityAutoDetected: parsed.qualityAutoDetected ?? !parsed.quality,
       volume: mixer.master,
       language: parsed.language === 'sv' ? 'sv' : 'en',
       muted: Boolean(parsed.muted),
@@ -694,6 +696,7 @@ export function loadSettings(): GameSettings {
   } catch {
     return {
       ...DEFAULT_SETTINGS,
+      qualityAutoDetected: true,
       audioMixer: { ...DEFAULT_AUDIO_MIXER },
       keybinds: { ...DEFAULT_KEYBINDS },
     };

@@ -76,7 +76,7 @@ function makeProceduralMaps(
   colC.width = hgtC.width = nrmC.width = rghC.width = size;
   colC.height = hgtC.height = nrmC.height = rghC.height = size;
   const ctx = colC.getContext('2d')!;
-  const hCtx = hgtC.getContext('2d')!;
+  const hCtx = hgtC.getContext('2d', { willReadFrequently: true })!;
   const nCtx = nrmC.getContext('2d')!;
   const rCtx = rghC.getContext('2d')!;
 
@@ -248,35 +248,32 @@ function makeProceduralMaps(
   const hImg = hCtx.getImageData(0, 0, size, size).data;
   const nImg = nCtx.createImageData(size, size);
   const nd = nImg.data;
-  const str = pattern === 'bark' || pattern === 'fibers' ? 2.4 : 1.75;
-  const sampleH = (px: number, py: number) => {
-    const wx = ((px % size) + size) % size;
-    const wy = ((py % size) + size) % size;
-    return hImg[(wy * size + wx) * 4] / 255;
-  };
+  const strScale = (pattern === 'bark' || pattern === 'fibers' ? 2.4 : 1.75) / 255;
+  const mask = size - 1;
   for (let y = 0; y < size; y++) {
+    const yPrev = ((y - 1) & mask) * size;
+    const yCurr = y * size;
+    const yNext = ((y + 1) & mask) * size;
     for (let x = 0; x < size; x++) {
-      const tl = sampleH(x - 1, y - 1);
-      const t = sampleH(x, y - 1);
-      const tr = sampleH(x + 1, y - 1);
-      const l = sampleH(x - 1, y);
-      const r = sampleH(x + 1, y);
-      const bl = sampleH(x - 1, y + 1);
-      const b = sampleH(x, y + 1);
-      const br = sampleH(x + 1, y + 1);
+      const xPrev = (x - 1) & mask;
+      const xNext = (x + 1) & mask;
+      const tl = hImg[(yPrev + xPrev) << 2];
+      const t = hImg[(yPrev + x) << 2];
+      const tr = hImg[(yPrev + xNext) << 2];
+      const l = hImg[(yCurr + xPrev) << 2];
+      const r = hImg[(yCurr + xNext) << 2];
+      const bl = hImg[(yNext + xPrev) << 2];
+      const b = hImg[(yNext + x) << 2];
+      const br = hImg[(yNext + xNext) << 2];
       const dx = (tr + 2 * r + br) - (tl + 2 * l + bl);
       const dy = (bl + 2 * b + br) - (tl + 2 * t + tr);
-      let nx = -dx * str;
-      let ny = -dy * str;
-      let nz = 1.0;
-      const len = Math.hypot(nx, ny, nz) || 1;
-      nx /= len;
-      ny /= len;
-      nz /= len;
-      const idx = (y * size + x) * 4;
-      nd[idx] = Math.round((nx * 0.5 + 0.5) * 255);
-      nd[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
-      nd[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      const nx = -dx * strScale;
+      const ny = -dy * strScale;
+      const invLen = 127.5 / Math.sqrt(nx * nx + ny * ny + 1);
+      const idx = (yCurr + x) << 2;
+      nd[idx] = (nx * invLen + 127.5) | 0;
+      nd[idx + 1] = (ny * invLen + 127.5) | 0;
+      nd[idx + 2] = (invLen + 127.5) | 0;
       nd[idx + 3] = 255;
     }
   }

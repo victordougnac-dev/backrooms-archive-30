@@ -180,10 +180,14 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
   );
 
   // Calibrated natural indoor Hemisphere indirect bounce (paired with per-vertex corner AO & light pools)
+  const brightSanctuary = def.id === 28 || def.biome === 'poolrooms';
+  const hemiIntensity = brightSanctuary
+    ? Math.max(0.46, def.palette.ambientIntensity * 0.85)
+    : Math.max(0.20, Math.min(0.46, def.palette.ambientIntensity * 0.56));
   const hemi = new THREE.HemisphereLight(
     def.palette.ambientColor,
     def.palette.floorColor,
-    Math.max(0.55, def.palette.ambientIntensity * 1.05),
+    hemiIntensity,
   );
   root.add(hemi);
 
@@ -414,26 +418,14 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
   }
 
   const floorGeo = buildBufferGeo(fPos, fNorm, fUv, fCol);
-  const floorMat = mats.floor.clone();
-  if (floorMat.map) {
-    floorMat.map = floorMat.map.clone();
-    floorMat.map.repeat.set(1, 1);
-    floorMat.map.needsUpdate = true;
-  }
-  const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+  const floorMesh = new THREE.Mesh(floorGeo, mats.floor);
   floorMesh.receiveShadow = true;
   root.add(floorMesh);
 
   let ceilMesh: THREE.Mesh | null = null;
   if (cPos.length > 0) {
     const ceilGeo = buildBufferGeo(cPos, cNorm, cUv, cCol);
-    const ceilMat = mats.ceiling.clone();
-    if (ceilMat.map) {
-      ceilMat.map = ceilMat.map.clone();
-      ceilMat.map.repeat.set(1, 1);
-      ceilMat.map.needsUpdate = true;
-    }
-    ceilMesh = new THREE.Mesh(ceilGeo, ceilMat);
+    ceilMesh = new THREE.Mesh(ceilGeo, mats.ceiling);
     ceilMesh.receiveShadow = true;
     root.add(ceilMesh);
   }
@@ -1073,8 +1065,8 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
   const louverCrossGeo = new THREE.BoxGeometry(0.020, 0.022, cs * 0.23);
   const maxPointLights =
     def.id === 0
-      ? (quality === 'low' ? 4 : quality === 'medium' ? 7 : 10)
-      : (quality === 'low' ? 3 : quality === 'medium' ? 5 : 7);
+      ? (quality === 'low' ? 3 : quality === 'medium' ? 5 : 8)
+      : (quality === 'low' ? 2 : quality === 'medium' ? 4 : 6);
   const fixtureMat = new THREE.MeshBasicMaterial({ color: def.palette.lightColor });
   const tubeMat = new THREE.MeshStandardMaterial({
     color: 0xf7f2e0,

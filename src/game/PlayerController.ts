@@ -499,33 +499,37 @@ export class PlayerController {
 
     const targetVx = (fwdX * forwardInput + rightX * strafeInput) * moveSpeed;
     const targetVz = (fwdZ * forwardInput + rightZ * strafeInput) * moveSpeed;
-    const accelRate = wantsMove ? 13.5 : 24.0;
-    const blend = 1 - Math.exp(-dt * accelRate);
-    this.velX += (targetVx - this.velX) * blend;
-    this.velZ += (targetVz - this.velZ) * blend;
-    if (!wantsMove && Math.hypot(this.velX, this.velZ) < 0.045) {
-      this.velX = 0;
-      this.velZ = 0;
-    }
+    const accelRate = wantsMove ? 14.5 : 24.0;
+    const subSteps = dt > 0.035 ? Math.min(8, Math.ceil(dt / 0.035)) : 1;
+    const stepDt = dt / subSteps;
+    for (let s = 0; s < subSteps; s++) {
+      const blend = 1 - Math.exp(-stepDt * accelRate);
+      this.velX += (targetVx - this.velX) * blend;
+      this.velZ += (targetVz - this.velZ) * blend;
+      if (!wantsMove && Math.hypot(this.velX, this.velZ) < 0.045) {
+        this.velX = 0;
+        this.velZ = 0;
+      }
 
-    const speedNow = Math.hypot(this.velX, this.velZ);
-    const isMovingPhys = speedNow > 0.06;
-    if (isMovingPhys) {
-      this.moveWithCollision(this.velX * dt, this.velZ * dt, levelData);
-      this.bobPhase += dt * (this.isSprinting ? 8.6 : this.isCrouching ? 4.5 : 5.8);
-    } else {
-      this.bobPhase += dt * (this.isExhausted ? 2.0 : 0.75);
+      const speedNow = Math.hypot(this.velX, this.velZ);
+      if (speedNow > 0.06) {
+        this.moveWithCollision(this.velX * stepDt, this.velZ * stepDt, levelData);
+        this.bobPhase += stepDt * (this.isSprinting ? 8.6 : this.isCrouching ? 4.5 : 5.8);
+      } else {
+        this.bobPhase += stepDt * (this.isExhausted ? 2.0 : 0.75);
+      }
+      const impMag = Math.hypot(this.hurtImpulseX, this.hurtImpulseZ);
+      if (impMag > 0.05) {
+        this.moveWithCollision(this.hurtImpulseX * stepDt, this.hurtImpulseZ * stepDt, levelData);
+        const decay = Math.exp(-stepDt * 8.5);
+        this.hurtImpulseX *= decay;
+        this.hurtImpulseZ *= decay;
+      } else {
+        this.hurtImpulseX = 0;
+        this.hurtImpulseZ = 0;
+      }
     }
-    const impMag = Math.hypot(this.hurtImpulseX, this.hurtImpulseZ);
-    if (impMag > 0.05) {
-      this.moveWithCollision(this.hurtImpulseX * dt, this.hurtImpulseZ * dt, levelData);
-      const decay = Math.exp(-dt * 8.5);
-      this.hurtImpulseX *= decay;
-      this.hurtImpulseZ *= decay;
-    } else {
-      this.hurtImpulseX = 0;
-      this.hurtImpulseZ = 0;
-    }
+    const isMovingPhys = Math.hypot(this.velX, this.velZ) > 0.06;
     this.currentBobPhase = this.bobPhase;
 
     // Smooth ground height tracking across slopes/stairs/ramps/bridges

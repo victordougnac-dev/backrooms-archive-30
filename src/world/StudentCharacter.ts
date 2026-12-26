@@ -60,7 +60,7 @@ function makeSkinMaps(): TriplePbrMaps | null {
   const bumpC = document.createElement('canvas');
   bumpC.width = s;
   bumpC.height = s;
-  const bctx = bumpC.getContext('2d')!;
+  const bctx = bumpC.getContext('2d', { willReadFrequently: true })!;
 
   const roughC = document.createElement('canvas');
   roughC.width = s;
@@ -117,7 +117,7 @@ function makeFabricMaps(baseHex: number, darkHex: number, weave = true): TripleP
   const b = document.createElement('canvas');
   b.width = s;
   b.height = s;
-  const bctx = b.getContext('2d')!;
+  const bctx = b.getContext('2d', { willReadFrequently: true })!;
 
   const rg = document.createElement('canvas');
   rg.width = s;

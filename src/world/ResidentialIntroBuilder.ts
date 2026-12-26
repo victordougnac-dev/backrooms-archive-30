@@ -81,7 +81,7 @@ function makeIntroPbr(kind: IntroTexKind): IntroPbrMaps | null {
   const b = document.createElement('canvas');
   b.width = s;
   b.height = s;
-  const bCtx = b.getContext('2d')!;
+  const bCtx = b.getContext('2d', { willReadFrequently: true })!;
 
   const rg = document.createElement('canvas');
   rg.width = s;

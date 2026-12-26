@@ -328,11 +328,15 @@ class CrazyGamesBridge {
       if (sdkType === 'mobile' || sdkType === 'tablet') return true;
       if (sdkType === 'desktop') return false;
       const ua = navigator.userAgent ?? '';
+      if (/\bCrOS\b/i.test(ua)) return false;
       const isMobileUa =
         /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
       if (isMobileUa) return true;
-      return window.matchMedia?.('(pointer: coarse) and (hover: none)').matches ?? false;
+      const coarseNoFine =
+        Boolean(window.matchMedia?.('(pointer: coarse) and (hover: none)').matches) &&
+        !Boolean(window.matchMedia?.('(any-pointer: fine) and (hover: hover)').matches);
+      return coarseNoFine;
     } catch {
       return false;
     }

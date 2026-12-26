@@ -181,6 +181,8 @@ export class EntityManager {
   private root: THREE.Group | null = null;
   private hitCooldowns = new Map<string, number>();
   private noiseBeacons: NoiseBeacon[] = [];
+  private cachedWaterCells: Array<{ gx: number; gz: number }> = [];
+  private cachedCornerCells: Array<{ gx: number; gz: number }> = [];
   private nextId = 1;
   private nextDamageSeq = 1;
 
@@ -189,6 +191,14 @@ export class EntityManager {
     this.levelData = data;
     this.root = parentRoot;
     this.navGrid = this.buildNavGrid(data);
+    this.cachedWaterCells = data.walkableCells.filter((c) => data.grid[c.gz][c.gx] === 3);
+    this.cachedCornerCells = data.walkableCells.filter(
+      (c) =>
+        data.grid[c.gz + 1]?.[c.gx] === 1 ||
+        data.grid[c.gz - 1]?.[c.gx] === 1 ||
+        data.grid[c.gz]?.[c.gx + 1] === 1 ||
+        data.grid[c.gz]?.[c.gx - 1] === 1,
+    );
 
     for (const sp of data.entitySpawns) {
       const isBoss = Boolean(sp.isBoss);
@@ -1279,6 +1289,7 @@ export class EntityManager {
     const audioCues: EntityAudioCue[] = [];
 
     const localListener = clampedPlayers[0];
+    let repathsThisFrame = 0;
 
     for (const ent of this.entities) {
       if (ent.defeated) continue;
@@ -1838,7 +1849,10 @@ export class EntityManager {
 
       // 6. Sub-cell Obstacle-Aware Pathfinding (navigates around chairs, tables, poles, furniture, doorframes & stuck regions)
       ent.repathTimer -= dt;
-      if (ent.repathTimer <= 0) {
+      if (ent.repathTimer <= 0 && repathsThisFrame >= 2 && ent.state !== 'chase' && ent.worldPath.length > 0) {
+        ent.repathTimer = 0.07;
+      } else if (ent.repathTimer <= 0) {
+        repathsThisFrame += 1;
         ent.repathTimer = ent.state === 'chase' ? 0.34 : ent.state === 'flee' ? 0.65 : ent.state === 'stalk' ? 0.50 : 0.85;
         const entGrid = worldToGrid(ent.x, ent.z, gs, cs);
         const chasedPlayer = clampedPlayers.find((p) => p.id === ent.targetPlayerId) ?? closestPlayer;
@@ -1883,20 +1897,10 @@ export class EntityManager {
             const cells = this.levelData.walkableCells;
             if (cells.length > 0) {
               // Aquatic/amphibious entities prefer wading tiles; others bias toward wall corners/doorways instead of center tiles
-              const waterPool = prof.waterBoundBias ? cells.filter((c) => this.levelData!.grid[c.gz][c.gx] === 3) : [];
-              const cornerPool = waterPool.length > 0
-                ? waterPool
-                : cells.filter((c) => {
-                    const g = this.levelData!.grid;
-                    return (
-                      g[c.gz + 1]?.[c.gx] === 1 ||
-                      g[c.gz - 1]?.[c.gx] === 1 ||
-                      g[c.gz]?.[c.gx + 1] === 1 ||
-                      g[c.gz]?.[c.gx - 1] === 1
-                    );
-                  });
+              const waterPool = prof.waterBoundBias ? this.cachedWaterCells : [];
+              const cornerPool = waterPool.length > 0 ? waterPool : this.cachedCornerCells;
               const pool = cornerPool.length > 0 && Math.random() < 0.72 ? cornerPool : cells;
-              for (let tryIdx = 0; tryIdx < 5; tryIdx++) {
+              for (let tryIdx = 0; tryIdx < 2; tryIdx++) {
                 const cand = pool[Math.floor(Math.random() * pool.length)];
                 const cW = gridToWorld(cand.gx, cand.gz, gs, cs);
                 const cPath = this.computeWorldPath(ent.x, ent.z, cW.x, cW.z, prof.colliderRadius, ent.tempBlockedSubCells);

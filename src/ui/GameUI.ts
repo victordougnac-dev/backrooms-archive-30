@@ -1,5 +1,6 @@
 import { crazyGames } from '../crazygames.ts';
 import { getEntityProfile } from '../entities/EntityProfiles.ts';
+import { detectDeviceFormFactor } from '../game/DeviceProfile.ts';
 import type { GameEngine, HudSnapshot } from '../game/GameEngine.ts';
 import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
 import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
@@ -200,9 +201,14 @@ export class GameUI {
 
     const onViewportChange = () => this.syncAutoTouchMode();
     window.addEventListener('resize', onViewportChange);
+    window.visualViewport?.addEventListener('resize', onViewportChange);
     window.addEventListener('orientationchange', () => {
       this.syncAutoTouchMode();
-      window.setTimeout(() => this.syncAutoTouchMode(), 140);
+      window.setTimeout(() => {
+        this.syncAutoTouchMode();
+        window.dispatchEvent(new Event('resize'));
+      }, 160);
+      window.setTimeout(() => window.dispatchEvent(new Event('resize')), 340);
     });
     window.addEventListener(
       'touchstart',
@@ -581,7 +587,8 @@ export class GameUI {
   }
 
   private syncAutoTouchMode(): void {
-    const detected = crazyGames.isMobileOrTablet();
+    const form = detectDeviceFormFactor();
+    const detected = crazyGames.isMobileOrTablet() || form.isTouchFormFactor;
     if (detected !== this.touchEnabled) {
       this.touchEnabled = detected;
       if (!detected) {
@@ -592,9 +599,11 @@ export class GameUI {
       }
     }
 
+    const wasPortraitBlocked = this.portraitBlocked;
     const needsLandscape = this.touchEnabled && crazyGames.isLandscapeRequiredPortrait();
     this.portraitBlocked = needsLandscape;
     this.root.classList.toggle('is-mobile-device', this.touchEnabled);
+    this.root.classList.toggle('is-tablet-device', this.touchEnabled && form.isTablet);
     this.root.classList.toggle('is-mobile-portrait-blocked', needsLandscape);
     this.portraitGateEl.classList.toggle('hidden', !needsLandscape);
 
@@ -602,6 +611,9 @@ export class GameUI {
       const ctrl = this.engine.getPlayerController();
       ctrl.setTouchMove(0, 0);
       ctrl.setTouchSprint(false);
+      const stickEl = this.touchLayer?.querySelector('#touch-stick') as HTMLDivElement | null;
+      if (stickEl) stickEl.style.transform = 'translate(0px, 0px)';
+      this.touchPadEl?.classList.remove('is-engaged');
       if (this.engine.getMode() === 'playing') {
         this.autoPausedByPortrait = true;
         this.engine.setMode('paused');
@@ -611,6 +623,11 @@ export class GameUI {
       if (this.overlay === 'hud' && this.loreHost.innerHTML === '') {
         this.engine.setMode('playing');
       }
+    }
+
+    if (wasPortraitBlocked !== needsLandscape) {
+      window.dispatchEvent(new Event('resize'));
+      window.setTimeout(() => window.dispatchEvent(new Event('resize')), 180);
     }
 
     this.touchLayer.classList.toggle('hidden', !this.touchEnabled || needsLandscape || this.overlay !== 'hud');
@@ -3324,6 +3341,7 @@ export class GameUI {
     const qualEl = this.modalHost.querySelector('#set-qual') as HTMLSelectElement;
     qualEl?.addEventListener('change', () => {
       this.settings.quality = qualEl.value as QualityPreset;
+      this.settings.qualityAutoDetected = false;
       this.engine.updateSettings(this.settings);
       writeSettings(this.settings);
     });

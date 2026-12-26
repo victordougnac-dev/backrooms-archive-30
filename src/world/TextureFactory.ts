@@ -29,7 +29,7 @@ function makeCanvas(size = 1024): [HTMLCanvasElement, CanvasRenderingContext2D] 
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
   return [canvas, ctx];
 }
 
@@ -81,13 +81,21 @@ export function getOrganicGrainTile(): HTMLCanvasElement {
   return c;
 }
 
+let textureSizeBudget: 256 | 512 | 1024 = 1024;
+let textureAnisotropyBudget = 8;
+
+export function setTextureBudget(maxSize: 256 | 512 | 1024, maxAnisotropy: number): void {
+  textureSizeBudget = maxSize;
+  textureAnisotropyBudget = Math.max(1, Math.min(16, Math.round(maxAnisotropy)));
+}
+
 export function toTexture(canvas: HTMLCanvasElement, isColor = true, repeatX = 1, repeatY = 1): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeatX, repeatY);
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  tex.anisotropy = 16;
+  tex.anisotropy = textureAnisotropyBudget;
   tex.generateMipmaps = true;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
@@ -187,11 +195,18 @@ function createWallMaps(
   archetype: ArchetypeId,
   baseColor: number,
   levelId: number,
+  texSize = 1024,
 ): { albedo: HTMLCanvasElement; bump: HTMLCanvasElement; rough: HTMLCanvasElement } {
   const size = 1024;
-  const [canvas, ctx] = makeCanvas(size);
-  const [bump, bCtx] = makeCanvas(size);
-  const [rough, rCtx] = makeCanvas(size);
+  const [canvas, ctx] = makeCanvas(texSize);
+  const [bump, bCtx] = makeCanvas(texSize);
+  const [rough, rCtx] = makeCanvas(texSize);
+  if (texSize !== size) {
+    const sc = texSize / size;
+    ctx.scale(sc, sc);
+    bCtx.scale(sc, sc);
+    rCtx.scale(sc, sc);
+  }
   const { r, g, b } = hexToRgb(baseColor);
 
   const isTile = archetype === 'poolrooms' || biome === 'poolrooms' || levelId === 8 || levelId === 12;
@@ -586,11 +601,18 @@ function createFloorMaps(
   archetype: ArchetypeId,
   baseColor: number,
   levelId: number,
+  texSize = 1024,
 ): { albedo: HTMLCanvasElement; bump: HTMLCanvasElement; rough: HTMLCanvasElement } {
   const size = 1024;
-  const [canvas, ctx] = makeCanvas(size);
-  const [bump, bCtx] = makeCanvas(size);
-  const [rough, rCtx] = makeCanvas(size);
+  const [canvas, ctx] = makeCanvas(texSize);
+  const [bump, bCtx] = makeCanvas(texSize);
+  const [rough, rCtx] = makeCanvas(texSize);
+  if (texSize !== size) {
+    const sc = texSize / size;
+    ctx.scale(sc, sc);
+    bCtx.scale(sc, sc);
+    rCtx.scale(sc, sc);
+  }
   const { r, g, b } = hexToRgb(baseColor);
 
   const isGlossTile = archetype === 'poolrooms' || biome === 'poolrooms' || levelId === 5 || levelId === 12 || levelId === 27 || levelId === 9 || levelId === 13 || levelId === 22;
@@ -786,11 +808,18 @@ function createCeilingMaps(
   archetype: ArchetypeId,
   baseColor: number,
   levelId: number,
+  texSize = 1024,
 ): { albedo: HTMLCanvasElement; bump: HTMLCanvasElement; rough: HTMLCanvasElement } {
   const size = 1024;
-  const [canvas, ctx] = makeCanvas(size);
-  const [bump, bCtx] = makeCanvas(size);
-  const [rough, rCtx] = makeCanvas(size);
+  const [canvas, ctx] = makeCanvas(texSize);
+  const [bump, bCtx] = makeCanvas(texSize);
+  const [rough, rCtx] = makeCanvas(texSize);
+  if (texSize !== size) {
+    const sc = texSize / size;
+    ctx.scale(sc, sc);
+    bCtx.scale(sc, sc);
+    rCtx.scale(sc, sc);
+  }
   const { r, g, b } = hexToRgb(baseColor);
 
   ctx.fillStyle = rgbStr(r, g, b);
@@ -925,26 +954,24 @@ export function bumpToNormalMap(bumpCanvas: HTMLCanvasElement, strength = 2.2): 
   const [normC, nCtx] = makeCanvas(s);
   const out = nCtx.createImageData(s, s);
   const dst = out.data;
+  const k = strength / 255;
 
   for (let y = 0; y < s; y++) {
-    const ym = (y - 1 + s) % s;
-    const yp = (y + 1) % s;
+    const ym = y === 0 ? s - 1 : y - 1;
+    const yp = y + 1 === s ? 0 : y + 1;
+    const row = y * s;
+    const rowM = ym * s;
+    const rowP = yp * s;
     for (let x = 0; x < s; x++) {
-      const xm = (x - 1 + s) % s;
-      const xp = (x + 1) % s;
-      const hL = srcData[(y * s + xm) * 4] / 255;
-      const hR = srcData[(y * s + xp) * 4] / 255;
-      const hU = srcData[(ym * s + x) * 4] / 255;
-      const hD = srcData[(yp * s + x) * 4] / 255;
-      let nx = (hL - hR) * strength;
-      let ny = (hU - hD) * strength;
-      let nz = 1.0;
-      const l = Math.hypot(nx, ny, nz) || 1;
-      nx /= l; ny /= l; nz /= l;
-      const i = (y * s + x) * 4;
-      dst[i] = Math.round((nx * 0.5 + 0.5) * 255);
-      dst[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
-      dst[i + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      const xm = x === 0 ? s - 1 : x - 1;
+      const xp = x + 1 === s ? 0 : x + 1;
+      const nx = (srcData[(row + xm) << 2] - srcData[(row + xp) << 2]) * k;
+      const ny = (srcData[(rowM + x) << 2] - srcData[(rowP + x) << 2]) * k;
+      const invL = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+      const i = (row + x) << 2;
+      dst[i] = ((nx * invL * 0.5 + 0.5) * 255 + 0.5) | 0;
+      dst[i + 1] = ((ny * invL * 0.5 + 0.5) * 255 + 0.5) | 0;
+      dst[i + 2] = ((invL * 0.5 + 0.5) * 255 + 0.5) | 0;
       dst[i + 3] = 255;
     }
   }
@@ -1033,16 +1060,6 @@ export function getGrimePatchTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
-function maybeScaleCanvas(src: HTMLCanvasElement, targetSize: number): HTMLCanvasElement {
-  if (src.width === targetSize) return src;
-  const out = document.createElement('canvas');
-  out.width = targetSize;
-  out.height = targetSize;
-  const octx = out.getContext('2d')!;
-  octx.drawImage(src, 0, 0, targetSize, targetSize);
-  return out;
-}
-
 function disposeBundle(bundle: MaterialBundle): void {
   const seen = new Set<THREE.Texture>();
   const mats = [bundle.wall, bundle.floor, bundle.ceiling, bundle.pillar, bundle.trim];
@@ -1073,8 +1090,9 @@ export function getBiomeMaterials(
   levelId = -1,
   quality: 'low' | 'medium' | 'high' = 'high',
 ): MaterialBundle {
-  const texSize = quality === 'low' ? 512 : 1024;
-  const key = `${levelId}:${biome}:${archetype}:${wallColor}:${floorColor}:${ceilingColor}:${texSize}`;
+  const presetSize: 256 | 512 | 1024 = quality === 'high' ? 1024 : 512;
+  const texSize: 256 | 512 | 1024 = Math.min(presetSize, textureSizeBudget) as 256 | 512 | 1024;
+  const key = `${levelId}:${biome}:${archetype}:${wallColor}:${floorColor}:${ceilingColor}:${texSize}:${textureAnisotropyBudget}`;
   const existing = cache.get(key);
   if (existing) {
     // Refresh LRU order cleanly
@@ -1083,32 +1101,23 @@ export function getBiomeMaterials(
     return existing;
   }
 
-  const wMaps = createWallMaps(biome, archetype, wallColor, levelId);
-  const fMaps = createFloorMaps(biome, archetype, floorColor, levelId);
-  const cMaps = createCeilingMaps(biome, archetype, ceilingColor, levelId);
+  const wMaps = createWallMaps(biome, archetype, wallColor, levelId, texSize);
+  const fMaps = createFloorMaps(biome, archetype, floorColor, levelId, texSize);
+  const cMaps = createCeilingMaps(biome, archetype, ceilingColor, levelId, texSize);
 
-  const wAlb = maybeScaleCanvas(wMaps.albedo, texSize);
-  const wBmp = maybeScaleCanvas(wMaps.bump, texSize);
-  const wRgh = maybeScaleCanvas(wMaps.rough, texSize);
-  const fAlb = maybeScaleCanvas(fMaps.albedo, texSize);
-  const fBmp = maybeScaleCanvas(fMaps.bump, texSize);
-  const fRgh = maybeScaleCanvas(fMaps.rough, texSize);
-  const cAlb = maybeScaleCanvas(cMaps.albedo, texSize);
-  const cBmp = maybeScaleCanvas(cMaps.bump, texSize);
-  const cRgh = maybeScaleCanvas(cMaps.rough, texSize);
-
-  const wallTex = toTexture(wAlb, true);
-  const wallNorm = bumpToNormalMap(wBmp, 2.35);
-  const wallRough = toTexture(wRgh, false);
-  const floorTex = toTexture(fAlb, true);
-  const floorNorm = bumpToNormalMap(fBmp, 2.65);
-  const floorRough = toTexture(fRgh, false);
-  const ceilTex = toTexture(cAlb, true);
-  const ceilNorm = bumpToNormalMap(cBmp, 1.95);
-  const ceilRough = toTexture(cRgh, false);
+  const wallTex = toTexture(wMaps.albedo, true);
+  const wallNorm = bumpToNormalMap(wMaps.bump, 2.35);
+  const wallRough = toTexture(wMaps.rough, false);
+  const floorTex = toTexture(fMaps.albedo, true);
+  const floorNorm = bumpToNormalMap(fMaps.bump, 2.65);
+  const floorRough = toTexture(fMaps.rough, false);
+  const ceilTex = toTexture(cMaps.albedo, true);
+  const ceilNorm = bumpToNormalMap(cMaps.bump, 1.95);
+  const ceilRough = toTexture(cMaps.rough, false);
   if (quality === 'low') {
+    const lowAniso = Math.min(textureAnisotropyBudget, 4);
     for (const t of [wallTex, wallNorm, wallRough, floorTex, floorNorm, floorRough, ceilTex, ceilNorm, ceilRough]) {
-      t.anisotropy = 4;
+      t.anisotropy = lowAniso;
     }
   }
 

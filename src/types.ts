@@ -400,6 +400,7 @@ export interface GameSettings {
   keybinds?: KeyBindings;
   vhsFilter: boolean;
   quality: QualityPreset;
+  qualityAutoDetected?: boolean;
   showMinimap: boolean;
   showEmf: boolean;
   invertY: boolean;

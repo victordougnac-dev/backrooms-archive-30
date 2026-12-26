@@ -1003,9 +1003,9 @@ export class CoopSessionManager {
       }
     }
 
-    // 2. Smoothly interpolate remote players toward latest received targets + bounded velocity prediction
-    const alpha = 1 - Math.exp(-dt * 15);
-    const velAlpha = 1 - Math.exp(-dt * 13);
+    // 2. Smoothly interpolate remote players toward latest received targets + damped velocity prediction
+    const alpha = 1 - Math.exp(-dt * 18);
+    const velAlpha = 1 - Math.exp(-dt * 14);
     const accelDecay = Math.exp(-dt * 8.5);
     const safeDt = Math.max(0.008, dt);
     for (const r of this.remotes.values()) {
@@ -1019,18 +1019,20 @@ export class CoopSessionManager {
       r.renderVelX += (targetVx - r.renderVelX) * velAlpha;
       r.renderVelZ += (targetVz - r.renderVelZ) * velAlpha;
 
-      const rawAx = Math.max(-18, Math.min(18, (r.renderVelX - prevVx) / safeDt));
-      const rawAz = Math.max(-18, Math.min(18, (r.renderVelZ - prevVz) / safeDt));
+      const rawAx = Math.max(-16, Math.min(16, (r.renderVelX - prevVx) / safeDt));
+      const rawAz = Math.max(-16, Math.min(16, (r.renderVelZ - prevVz) / safeDt));
       r.renderAccelX = r.renderAccelX * accelDecay + rawAx * (1 - accelDecay);
       r.renderAccelZ = r.renderAccelZ * accelDecay + rawAz * (1 - accelDecay);
 
-      const sincePacketSec = Math.max(0, Math.min(0.16, (nowMs - r.lastUpdateMs) * 0.001));
-      const usePred = !s.downed && !s.isHiding && s.speed > 0.08 ? 0.78 : 0;
+      const rawAgeSec = Math.max(0, (nowMs - r.lastUpdateMs) * 0.001);
+      const sincePacketSec = Math.min(0.11, rawAgeSec);
+      const stalenessAtten = rawAgeSec > 0.14 ? Math.max(0, 1 - (rawAgeSec - 0.14) * 3.2) : 1;
+      const usePred = !s.downed && !s.isHiding && s.speed > 0.08 ? 0.65 * stalenessAtten : 0;
       const goalX = s.x + targetVx * sincePacketSec * usePred;
       const goalZ = s.z + targetVz * sincePacketSec * usePred;
 
       const distJump = Math.hypot(goalX - r.renderX, goalZ - r.renderZ);
-      if (distJump > 12) {
+      if (distJump > 8.5) {
         r.renderX = s.x;
         r.renderY = s.y;
         r.renderZ = s.z;
@@ -1040,11 +1042,12 @@ export class CoopSessionManager {
         r.renderAccelX = 0;
         r.renderAccelZ = 0;
       } else {
-        r.renderX += (goalX - r.renderX) * alpha;
-        r.renderY += (s.y - r.renderY) * alpha;
-        r.renderZ += (goalZ - r.renderZ) * alpha;
+        const posAlpha = distJump > 2.0 ? 1 - Math.exp(-dt * 24) : alpha;
+        r.renderX += (goalX - r.renderX) * posAlpha;
+        r.renderY += (s.y - r.renderY) * posAlpha;
+        r.renderZ += (goalZ - r.renderZ) * posAlpha;
         const dYaw = normAngle(s.yaw - r.renderYaw);
-        r.renderYaw = normAngle(r.renderYaw + dYaw * alpha);
+        r.renderYaw = normAngle(r.renderYaw + dYaw * posAlpha);
       }
       r.renderPitch += (s.pitch - r.renderPitch) * alpha;
       r.renderSpeed += (s.speed - r.renderSpeed) * alpha;

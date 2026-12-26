@@ -39,10 +39,11 @@ export class NoclipCutscene {
   private spawnZ = 0;
   private spawnYaw = 0;
 
+  private builtObjects = false;
+
   constructor() {
     this.group.name = 'noclipCutsceneRig';
     this.group.visible = false;
-    this.buildSceneObjects();
   }
 
   private buildSceneObjects(): void {
@@ -182,6 +183,10 @@ export class NoclipCutscene {
     spawnYaw: number,
     variant: CutsceneVariant = 'ny_city',
   ): void {
+    if (!this.builtObjects) {
+      this.builtObjects = true;
+      this.buildSceneObjects();
+    }
     this.spawnX = spawnX;
     this.spawnY = spawnY;
     this.spawnZ = spawnZ;

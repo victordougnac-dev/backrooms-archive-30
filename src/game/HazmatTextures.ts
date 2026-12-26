@@ -56,13 +56,12 @@ function buildNormalFromHeight(
 
       const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
       const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
-      const nz = 1.0;
-      const invLen = 1.0 / Math.hypot(dx, dy, nz);
+      const invLen = 1.0 / Math.sqrt(dx * dx + dy * dy + 1.0);
 
-      const idx = (row + x) * 4;
-      out[idx] = Math.max(0, Math.min(255, Math.round((-dx * invLen * 0.5 + 0.5) * 255)));
-      out[idx + 1] = Math.max(0, Math.min(255, Math.round((-dy * invLen * 0.5 + 0.5) * 255)));
-      out[idx + 2] = Math.max(0, Math.min(255, Math.round((nz * invLen * 0.5 + 0.5) * 255)));
+      const idx = (row + x) << 2;
+      out[idx] = ((-dx * invLen * 0.5 + 0.5) * 255) | 0;
+      out[idx + 1] = ((-dy * invLen * 0.5 + 0.5) * 255) | 0;
+      out[idx + 2] = ((invLen * 0.5 + 0.5) * 255) | 0;
       out[idx + 3] = 255;
     }
   }
@@ -74,14 +73,14 @@ function configureTex(tex: THREE.CanvasTexture, isColor = false, repeatX = 1, re
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeatX, repeatY);
-  tex.anisotropy = 8;
+  tex.anisotropy = 4;
   tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
 
 /**
- * Generates shared high-resolution procedural PBR maps for industrial Hazmat
+ * Generates shared procedural PBR maps for industrial Hazmat
  * Tyvek/Nomex fabric, molded EPDM rubber, brushed alloy hardware, optical
  * polycarbonate visor micro-wear, and deep-lugged chemical boot outsoles.
  */
@@ -89,8 +88,8 @@ export function ensureSharedHazmatTextures(): HazmatPbrTextures | null {
   if (cachedHazmatPbr) return cachedHazmatPbr;
   if (typeof document === 'undefined') return null;
 
-  // 1. Primary Technical Fabric PBR Maps (2048x2048 for crisp close-up weave & seams)
-  const S = 2048;
+  // 1. Primary Technical Fabric PBR Maps (512x512 balanced crispness, ~16x faster & lower VRAM on mobile/laptop)
+  const S = 512;
   const suitHeight = new Float32Array(S * S);
 
   const albedoCanvas = document.createElement('canvas');
@@ -118,9 +117,9 @@ export function ensureSharedHazmatTextures(): HazmatPbrTextures | null {
   const aoData = aoImg.data;
 
   // Precompute seam band coordinates for welded panel transitions & double stitching
-  const seamY1 = 512;
-  const seamY2 = 1536;
-  const seamX1 = 1024;
+  const seamY1 = 128;
+  const seamY2 = 384;
+  const seamX1 = 256;
 
   for (let y = 0; y < S; y++) {
     const ny = y / S;
@@ -136,11 +135,11 @@ export function ensureSharedHazmatTextures(): HazmatPbrTextures | null {
       const nx = x / S;
       const dxSeam = Math.abs(x - seamX1);
 
-      // Fine ripstop cross-weave (2px warp/weft interlock + subtle ripstop grid every 24px)
+      // Fine ripstop cross-weave + subtle ripstop grid every 8px
       const warp = Math.sin(x * 1.5708);
       const weft = Math.sin(y * 1.5708);
-      const weave = ((x ^ y) & 2 ? 0.045 : -0.045) + (warp + weft) * 0.022;
-      const ripstopCell = (x % 24 < 2 || y % 24 < 2) ? 0.065 : 0;
+      const weave = (((x ^ y) & 1) ? 0.04 : -0.04) + (warp + weft) * 0.02;
+      const ripstopCell = (x % 8 === 0 || y % 8 === 0) ? 0.065 : 0;
 
       // Diagonal fabric tension folds & spunbond micro-grain
       const microNoise = (hash2D(x, y, 71) - 0.5) * 0.08;
@@ -156,16 +155,16 @@ export function ensureSharedHazmatTextures(): HazmatPbrTextures | null {
       let seamRoughBias = 0;
 
       const minSeamDist = Math.min(nearHSeam, dxSeam);
-      if (minSeamDist < 18) {
-        seamLift = Math.cos((minSeamDist / 18) * Math.PI * 0.5) * 0.24;
+      if (minSeamDist < 6) {
+        seamLift = Math.cos((minSeamDist / 6) * Math.PI * 0.5) * 0.24;
         seamTone = -0.055;
         seamRoughBias = -38;
       }
-      // Double-needle stitch rows at +/- 11px from seam centerline
-      const stitchTrack = Math.min(Math.abs(nearHSeam - 11), Math.abs(dxSeam - 11));
-      if (stitchTrack < 1.8) {
+      // Double-needle stitch rows at +/- 3.5px from seam centerline
+      const stitchTrack = Math.min(Math.abs(nearHSeam - 3.5), Math.abs(dxSeam - 3.5));
+      if (stitchTrack < 0.85) {
         const along = nearHSeam < dxSeam ? x : y;
-        const threadDash = along % 14 < 9 ? 1 : -0.45;
+        const threadDash = along % 4 < 2 ? 1 : -0.45;
         stitchDimple = threadDash * 0.19;
         seamTone += threadDash > 0 ? 0.04 : -0.14;
       }
