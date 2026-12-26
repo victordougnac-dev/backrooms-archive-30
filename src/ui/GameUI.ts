@@ -692,23 +692,6 @@ export class GameUI {
     let activeTouchId: number | null = null;
     let anchorX = 0;
     let anchorY = 0;
-    let manualTouchSprint = false;
-    let stickOuterSprint = false;
-
-    const syncSprintState = () => {
-      const ctrl = this.engine.getPlayerController();
-      if (ctrl.getTouchStates().crouch) {
-        manualTouchSprint = false;
-        stickOuterSprint = false;
-        pad.classList.remove('is-sprinting');
-        return;
-      }
-      const nextSprint = manualTouchSprint || stickOuterSprint;
-      if (ctrl.getTouchStates().sprint !== nextSprint) {
-        ctrl.setTouchSprint(nextSprint);
-      }
-      pad.classList.toggle('is-sprinting', nextSprint);
-    };
 
     const setAnchorFromClient = (clientX: number, clientY: number) => {
       const rect = pad.getBoundingClientRect();
@@ -741,19 +724,13 @@ export class GameUI {
       const deadzone = 0.08;
       if (rawNorm <= deadzone || d <= 0.001) {
         stick.style.transform = `translate(${rawDx}px, ${rawDy}px)`;
-        stickOuterSprint = false;
-        syncSprintState();
         this.engine.getPlayerController().setTouchMove(0, 0);
       } else {
         const ux = rawDx / d;
         const uy = rawDy / d;
         const visR = Math.min(d, maxR);
         stick.style.transform = `translate(${ux * visR}px, ${uy * visR}px)`;
-        // Full 1.0 unit vector (ux, -uy) regardless of how far outside maxR the thumb drags;
-        // pushing to/beyond the outer rim (>= 0.80) engages Sprint (matching Shift+W) automatically.
-        if (rawNorm >= 0.80) stickOuterSprint = true;
-        else if (rawNorm < 0.68) stickOuterSprint = false;
-        syncSprintState();
+        // Full 1.0 unit vector (ux, -uy) regardless of drag radius; sprinting is controlled solely via RUN toggle
         this.engine.getPlayerController().setTouchMove(ux, -uy);
       }
     };
@@ -763,9 +740,7 @@ export class GameUI {
       activeTouchId = null;
       anchorX = 0;
       anchorY = 0;
-      stickOuterSprint = false;
       pad.classList.remove('is-engaged');
-      syncSprintState();
       stick.style.transform = 'translate(0px, 0px)';
       this.engine.getPlayerController().setTouchMove(0, 0);
     };
@@ -931,22 +906,11 @@ export class GameUI {
     });
     bindMobileTap(this.touchSprintBtn, () => {
       const ctrl = this.engine.getPlayerController();
-      manualTouchSprint = !manualTouchSprint;
-      if (manualTouchSprint && ctrl.getTouchStates().crouch) {
-        ctrl.setTouchCrouch(false);
-      }
-      ctrl.setTouchSprint(manualTouchSprint || stickOuterSprint);
-      pad.classList.toggle('is-sprinting', manualTouchSprint || stickOuterSprint);
+      ctrl.setTouchSprint(!ctrl.getTouchStates().sprint);
     });
     bindMobileTap(this.touchCrouchBtn, () => {
       const ctrl = this.engine.getPlayerController();
-      const nextCrouch = !ctrl.getTouchStates().crouch;
-      if (nextCrouch) {
-        manualTouchSprint = false;
-        stickOuterSprint = false;
-        pad.classList.remove('is-sprinting');
-      }
-      ctrl.setTouchCrouch(nextCrouch);
+      ctrl.setTouchCrouch(!ctrl.getTouchStates().crouch);
     });
     bindMobileTap(this.touchLightBtn, () => {
       const binds = normalizeKeyBindings(this.settings.keybinds);
