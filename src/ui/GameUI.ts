@@ -734,27 +734,27 @@ export class GameUI {
       const cx = anchorX || rect.left + rect.width / 2;
       const cy = anchorY || rect.top + rect.height / 2;
       const maxR = rect.width * 0.42;
-      let dx = clientX - cx;
-      let dy = clientY - cy;
-      const d = Math.hypot(dx, dy);
-      if (d > maxR) {
-        dx = (dx / d) * maxR;
-        dy = (dy / d) * maxR;
-      }
-      stick.style.transform = `translate(${dx}px, ${dy}px)`;
+      const rawDx = clientX - cx;
+      const rawDy = clientY - cy;
+      const d = Math.hypot(rawDx, rawDy);
       const rawNorm = d / maxR;
       const deadzone = 0.08;
       if (rawNorm <= deadzone || d <= 0.001) {
+        stick.style.transform = `translate(${rawDx}px, ${rawDy}px)`;
         stickOuterSprint = false;
         syncSprintState();
         this.engine.getPlayerController().setTouchMove(0, 0);
       } else {
-        // Full 1.0 unit vector beyond deadzone so mobile matches keyboard WASD speed identically;
+        const ux = rawDx / d;
+        const uy = rawDy / d;
+        const visR = Math.min(d, maxR);
+        stick.style.transform = `translate(${ux * visR}px, ${uy * visR}px)`;
+        // Full 1.0 unit vector (ux, -uy) regardless of how far outside maxR the thumb drags;
         // pushing to/beyond the outer rim (>= 0.80) engages Sprint (matching Shift+W) automatically.
         if (rawNorm >= 0.80) stickOuterSprint = true;
         else if (rawNorm < 0.68) stickOuterSprint = false;
         syncSprintState();
-        this.engine.getPlayerController().setTouchMove(dx / d, -(dy / d));
+        this.engine.getPlayerController().setTouchMove(ux, -uy);
       }
     };
 
