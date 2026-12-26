@@ -438,7 +438,7 @@ export class GameUI {
         <button class="touch-btn touch-btn-secondary" id="t-emf" type="button">EMF</button>
         <button class="touch-btn touch-btn-secondary" id="t-map" type="button">MAP</button>
         <button class="touch-btn touch-btn-secondary" id="t-crouch" type="button">CROUCH</button>
-        <button class="touch-btn touch-btn-secondary" id="t-sprint" type="button">RUN</button>
+        <button class="touch-btn touch-btn-secondary touch-btn-sprint" id="t-sprint" type="button">RUN</button>
         <button class="touch-btn touch-btn-secondary" id="t-light" type="button">${t.touchLight}</button>
         <button class="touch-btn touch-btn-primary touch-btn-use" id="t-use" type="button">${t.touchUse}</button>
       </div>
@@ -688,9 +688,28 @@ export class GameUI {
   private setupTouchEvents(): void {
     const pad = this.touchPadEl;
     const stick = this.touchLayer.querySelector('#touch-stick') as HTMLDivElement;
-    let activeId: number | null = null;
+    let activePointerId: number | null = null;
+    let activeTouchId: number | null = null;
     let anchorX = 0;
     let anchorY = 0;
+
+    const setAnchorFromClient = (clientX: number, clientY: number) => {
+      const rect = pad.getBoundingClientRect();
+      const padCx = rect.left + rect.width / 2;
+      const padCy = rect.top + rect.height / 2;
+      const offX = clientX - padCx;
+      const offY = clientY - padCy;
+      const maxOff = rect.width * 0.22;
+      const offDist = Math.hypot(offX, offY);
+      if (offDist > maxOff && offDist > 0.001) {
+        anchorX = padCx + (offX / offDist) * maxOff;
+        anchorY = padCy + (offY / offDist) * maxOff;
+      } else {
+        anchorX = clientX;
+        anchorY = clientY;
+      }
+      pad.classList.add('is-engaged');
+    };
 
     const updateStickFromClient = (clientX: number, clientY: number) => {
       const rect = pad.getBoundingClientRect();
@@ -708,38 +727,71 @@ export class GameUI {
       stick.style.transform = `translate(${dx}px, ${dy}px)`;
       const rawNorm = Math.min(1, d / maxR);
       const deadzone = 0.08;
-      const fullAt = 0.34;
       if (rawNorm <= deadzone || d <= 0.001) {
         this.engine.getPlayerController().setTouchMove(0, 0);
       } else {
-        const mag =
-          rawNorm >= fullAt
-            ? 1.0
-            : 0.65 + 0.35 * ((rawNorm - deadzone) / (fullAt - deadzone));
-        this.engine.getPlayerController().setTouchMove((dx / d) * mag, -(dy / d) * mag);
+        // Full 1.0 unit vector beyond deadzone so mobile matches keyboard WASD speed identically
+        this.engine.getPlayerController().setTouchMove(dx / d, -(dy / d));
       }
     };
 
+    const clearStick = () => {
+      activePointerId = null;
+      activeTouchId = null;
+      anchorX = 0;
+      anchorY = 0;
+      pad.classList.remove('is-engaged');
+      stick.style.transform = 'translate(0px, 0px)';
+      this.engine.getPlayerController().setTouchMove(0, 0);
+    };
+
+    // Native TouchEvents keep left-stick tracking isolated across multi-touch look on iOS/Android WebViews
+    pad.addEventListener(
+      'touchstart',
+      (e: TouchEvent) => {
+        if (activeTouchId !== null) return;
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.engine.getSoundEngine().ensureContext();
+        activeTouchId = touch.identifier;
+        activePointerId = null;
+        setAnchorFromClient(touch.clientX, touch.clientY);
+        updateStickFromClient(touch.clientX, touch.clientY);
+      },
+      { passive: false },
+    );
+
+    const onPadTouchMove = (e: TouchEvent) => {
+      if (activeTouchId === null) return;
+      const touch = Array.from(e.changedTouches).find((t) => t.identifier === activeTouchId);
+      if (!touch) return;
+      e.preventDefault();
+      updateStickFromClient(touch.clientX, touch.clientY);
+    };
+
+    const onPadTouchEnd = (e: TouchEvent) => {
+      if (activeTouchId === null) return;
+      if (Array.from(e.changedTouches).some((t) => t.identifier === activeTouchId)) {
+        e.preventDefault();
+        clearStick();
+      }
+    };
+
+    pad.addEventListener('touchmove', onPadTouchMove, { passive: false });
+    pad.addEventListener('touchend', onPadTouchEnd, { passive: false });
+    pad.addEventListener('touchcancel', onPadTouchEnd, { passive: false });
+
+    // Non-touch PointerEvent fallback (mouse/pen testing)
     pad.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch') return;
       e.preventDefault();
       e.stopPropagation();
       this.engine.getSoundEngine().ensureContext();
-      activeId = e.pointerId;
-      const rect = pad.getBoundingClientRect();
-      const padCx = rect.left + rect.width / 2;
-      const padCy = rect.top + rect.height / 2;
-      const offX = e.clientX - padCx;
-      const offY = e.clientY - padCy;
-      const maxOff = rect.width * 0.22;
-      const offDist = Math.hypot(offX, offY);
-      if (offDist > maxOff && offDist > 0.001) {
-        anchorX = padCx + (offX / offDist) * maxOff;
-        anchorY = padCy + (offY / offDist) * maxOff;
-      } else {
-        anchorX = e.clientX;
-        anchorY = e.clientY;
-      }
-      pad.classList.add('is-engaged');
+      activePointerId = e.pointerId;
+      activeTouchId = null;
+      setAnchorFromClient(e.clientX, e.clientY);
       try {
         pad.setPointerCapture?.(e.pointerId);
       } catch {
@@ -749,23 +801,18 @@ export class GameUI {
     });
 
     pad.addEventListener('pointermove', (e) => {
-      if (activeId !== e.pointerId) return;
+      if (e.pointerType === 'touch' || activePointerId !== e.pointerId) return;
       e.preventDefault();
       updateStickFromClient(e.clientX, e.clientY);
     });
 
-    const resetStick = (e: PointerEvent) => {
-      if (activeId !== e.pointerId) return;
-      activeId = null;
-      anchorX = 0;
-      anchorY = 0;
-      pad.classList.remove('is-engaged');
-      stick.style.transform = 'translate(0px, 0px)';
-      this.engine.getPlayerController().setTouchMove(0, 0);
+    const resetPointerStick = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' || activePointerId !== e.pointerId) return;
+      clearStick();
     };
-    pad.addEventListener('pointerup', resetStick);
-    pad.addEventListener('pointercancel', resetStick);
-    pad.addEventListener('lostpointercapture', resetStick);
+    pad.addEventListener('pointerup', resetPointerStick);
+    pad.addEventListener('pointercancel', resetPointerStick);
+    pad.addEventListener('lostpointercapture', resetPointerStick);
 
     // Open-area touch-drag camera look on game canvas (works simultaneously with left stick)
     const gameCanvas = document.getElementById('game-canvas');
@@ -776,7 +823,7 @@ export class GameUI {
       'touchstart',
       (e) => {
         this.engine.getSoundEngine().ensureContext();
-        this.syncAutoTouchMode();
+        if (!this.touchEnabled) this.syncAutoTouchMode();
         if (!this.touchEnabled || this.portraitBlocked || this.overlay !== 'hud' || lookTouchId !== null) return;
         const leftDeadMargin = Math.min(132, window.innerWidth * 0.22);
         for (const t of Array.from(e.changedTouches)) {

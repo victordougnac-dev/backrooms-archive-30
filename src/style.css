@@ -1608,10 +1608,18 @@ body {
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.58);
 }
 
+.touch-btn-sprint {
+  border-color: rgba(232, 185, 84, 0.58);
+  background: linear-gradient(180deg, rgba(44, 35, 18, 0.88), rgba(18, 14, 9, 0.9));
+  color: #f3e4b2;
+  font-weight: 700;
+}
+
 .touch-btn.is-active {
-  background: rgba(179, 155, 86, 0.38);
-  border-color: rgba(232, 185, 84, 0.92);
-  color: #f6ecd0;
+  background: rgba(179, 155, 86, 0.48);
+  border-color: rgba(246, 206, 98, 0.98);
+  color: #fff6d6;
+  box-shadow: 0 0 12px rgba(232, 185, 84, 0.42);
 }
 
 .touch-btn.is-prompt-ready {
