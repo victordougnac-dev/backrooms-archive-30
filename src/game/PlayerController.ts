@@ -200,11 +200,7 @@ export class PlayerController {
     };
 
     const onBlur = () => {
-      this.keys.clear();
-      this.isDragging = false;
-      this.touchMoveX = 0;
-      this.touchMoveY = 0;
-      this.touchSprint = false;
+      this.clearInput();
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -224,6 +220,14 @@ export class PlayerController {
       window.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('blur', onBlur);
     };
+  }
+
+  clearInput(): void {
+    this.keys.clear();
+    this.isDragging = false;
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.touchSprint = false;
   }
 
   setTouchMove(x: number, y: number): void {

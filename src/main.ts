@@ -29,6 +29,7 @@ function bootstrap(): void {
     onPlayerDeath: (levelId, killerKind) => ui?.showDeath(levelId, killerKind),
     onPauseRequested: () => ui?.showPause(),
     onPartyResumedRequested: () => ui?.handlePartyResumed(),
+    onHudWalkthroughStart: () => ui?.startPostFallWalkthrough(),
     onNotification: (msg) => ui?.showNotification(msg),
     onSaveChanged: () => {
       if (ui) {

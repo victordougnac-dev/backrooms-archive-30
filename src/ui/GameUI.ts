@@ -4,6 +4,7 @@ import { detectDeviceFormFactor } from '../game/DeviceProfile.ts';
 import type { GameEngine, HudSnapshot } from '../game/GameEngine.ts';
 import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
 import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
+import { buildWalkthroughSteps, type WalkthroughStepSpec } from './WalkthroughSteps.ts';
 import { LEVELS_DATA, getLevelDefinition } from '../levels/levelsData.ts';
 import { isValidPartyCode, normalizePartyCode, type PendingTransitionState } from '../net/CoopSessionManager.ts';
 import { loadAuthoritativePartyState, saveAuthoritativePartyState } from '../net/PartySaveBackend.ts';
@@ -173,6 +174,21 @@ export class GameUI {
   private touchSkipBtn!: HTMLButtonElement;
   private touchCutsceneBarEl!: HTMLDivElement;
   private portraitGateEl!: HTMLDivElement;
+  private walkthroughLayer!: HTMLDivElement;
+  private wtSpotlightEl!: HTMLDivElement;
+  private wtDimFallbackEl!: HTMLDivElement;
+  private wtCardEl!: HTMLDivElement;
+  private wtKickerEl!: HTMLDivElement;
+  private wtTitleEl!: HTMLDivElement;
+  private wtBodyEl!: HTMLDivElement;
+  private wtControlsEl!: HTMLDivElement;
+  private wtSkipBtn!: HTMLButtonElement;
+  private wtNextBtn!: HTMLButtonElement;
+  private wtHintEl!: HTMLDivElement;
+  private wtActive = false;
+  private wtSteps: WalkthroughStepSpec[] = [];
+  private wtIndex = 0;
+  private wtForcePanel: 'emf' | 'minimap' | null = null;
 
   private pendingNextLevelId = 1;
   private lastClearedTime = 0;
@@ -210,16 +226,23 @@ export class GameUI {
       this.showTitle();
     }
 
-    const onViewportChange = () => this.syncAutoTouchMode();
+    const onViewportChange = () => {
+      this.syncAutoTouchMode();
+      if (this.wtActive) this.positionWalkthroughSpotlight();
+    };
     window.addEventListener('resize', onViewportChange);
     window.visualViewport?.addEventListener('resize', onViewportChange);
     window.addEventListener('orientationchange', () => {
       this.syncAutoTouchMode();
       window.setTimeout(() => {
         this.syncAutoTouchMode();
+        if (this.wtActive) this.positionWalkthroughSpotlight();
         window.dispatchEvent(new Event('resize'));
       }, 160);
-      window.setTimeout(() => window.dispatchEvent(new Event('resize')), 340);
+      window.setTimeout(() => {
+        if (this.wtActive) this.positionWalkthroughSpotlight();
+        window.dispatchEvent(new Event('resize'));
+      }, 340);
     });
     window.addEventListener(
       'touchstart',
@@ -232,6 +255,20 @@ export class GameUI {
     window.setTimeout(() => this.syncAutoTouchMode(), 1500);
 
     window.addEventListener('keydown', (e) => {
+      if (this.wtActive && !e.repeat) {
+        if (e.code === 'Space' || e.code === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.advanceWalkthroughStep();
+          return;
+        }
+        if (e.code === 'Escape' || e.code === 'KeyP') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.finishWalkthrough();
+          return;
+        }
+      }
       if ((e.code !== 'Escape' && e.code !== 'KeyP') || e.repeat) return;
       if (this.listeningBindAction) {
         if (e.code === 'Escape') {
@@ -475,6 +512,37 @@ export class GameUI {
       </div>
     `;
 
+    this.walkthroughLayer = document.createElement('div');
+    this.walkthroughLayer.id = 'hud-walkthrough';
+    this.walkthroughLayer.className = 'walkthrough-overlay hidden';
+    this.walkthroughLayer.setAttribute('role', 'dialog');
+    this.walkthroughLayer.setAttribute('aria-modal', 'true');
+    this.walkthroughLayer.innerHTML = `
+      <div class="wt-dim-fallback hidden" id="wt-dim-fallback"></div>
+      <div class="wt-spotlight hidden" id="wt-spotlight"></div>
+      <div class="wt-card" id="wt-card">
+        <div class="wt-kicker" id="wt-kicker"></div>
+        <h3 class="wt-title" id="wt-title"></h3>
+        <p class="wt-body" id="wt-body"></p>
+        <div class="wt-controls" id="wt-controls"></div>
+        <div class="wt-footer">
+          <button class="btn btn-ghost wt-skip-btn" id="btn-wt-skip" type="button"></button>
+          <span class="wt-hint" id="wt-hint"></span>
+          <button class="btn btn-primary wt-next-btn" id="btn-wt-next" type="button"></button>
+        </div>
+      </div>
+    `;
+    this.wtSpotlightEl = this.walkthroughLayer.querySelector('#wt-spotlight') as HTMLDivElement;
+    this.wtDimFallbackEl = this.walkthroughLayer.querySelector('#wt-dim-fallback') as HTMLDivElement;
+    this.wtCardEl = this.walkthroughLayer.querySelector('#wt-card') as HTMLDivElement;
+    this.wtKickerEl = this.walkthroughLayer.querySelector('#wt-kicker') as HTMLDivElement;
+    this.wtTitleEl = this.walkthroughLayer.querySelector('#wt-title') as HTMLDivElement;
+    this.wtBodyEl = this.walkthroughLayer.querySelector('#wt-body') as HTMLDivElement;
+    this.wtControlsEl = this.walkthroughLayer.querySelector('#wt-controls') as HTMLDivElement;
+    this.wtSkipBtn = this.walkthroughLayer.querySelector('#btn-wt-skip') as HTMLButtonElement;
+    this.wtNextBtn = this.walkthroughLayer.querySelector('#btn-wt-next') as HTMLButtonElement;
+    this.wtHintEl = this.walkthroughLayer.querySelector('#wt-hint') as HTMLDivElement;
+
     this.modalHost = document.createElement('div');
     this.loreHost = document.createElement('div');
 
@@ -524,6 +592,7 @@ export class GameUI {
       this.nostalgicEl,
       this.filmOverlayEl,
       this.touchLayer,
+      this.walkthroughLayer,
       this.toastEl,
       this.modalHost,
       this.loreHost,
@@ -995,6 +1064,8 @@ export class GameUI {
       void crazyGames.tryLockLandscapeFullscreen();
       window.setTimeout(() => this.syncAutoTouchMode(), 180);
     });
+    bindMobileTap(this.wtNextBtn, () => this.advanceWalkthroughStep());
+    bindMobileTap(this.wtSkipBtn, () => this.finishWalkthrough());
   }
 
   showNotification(msg: string): void {
@@ -1103,11 +1174,13 @@ export class GameUI {
       this.glitchLayer.classList.toggle('tearing', nextGlitchTearing);
     }
 
-    // Optional toggles (disabled by default for realism)
-    this.emfPanelEl.classList.toggle('hidden', !this.settings.showEmf);
-    this.minimapWrapEl.classList.toggle('hidden', !this.settings.showMinimap);
+    // Optional toggles (disabled by default for realism; revealed temporarily during walkthrough)
+    const showEmfPanel = Boolean(this.settings.showEmf) || this.wtForcePanel === 'emf';
+    const showMapPanel = Boolean(this.settings.showMinimap) || this.wtForcePanel === 'minimap';
+    this.emfPanelEl.classList.toggle('hidden', !showEmfPanel);
+    this.minimapWrapEl.classList.toggle('hidden', !showMapPanel);
 
-    if (this.settings.showEmf) {
+    if (showEmfPanel) {
       this.setText(this.emfStatusEl, hud.emfDanger ? t.emfInterference : t.emfNominal);
       const nextColor = hud.emfDanger ? 'var(--accent-danger)' : 'var(--text-muted)';
       if (this.emfStatusEl.style.color !== nextColor) {
@@ -1412,6 +1485,9 @@ export class GameUI {
     const isHud = next === 'hud';
     this.hudLayer.classList.toggle('hidden', !isHud);
     if (!isHud) {
+      if (this.wtActive) {
+        this.finishWalkthrough(false);
+      }
       this.filmOverlayEl.classList.add('hidden');
       this.nostalgicEl.classList.add('hidden');
       const ctrl = this.engine.getPlayerController();
@@ -4266,5 +4342,217 @@ export class GameUI {
       }
       this.showTitle();
     });
+  }
+
+  startPostFallWalkthrough(): void {
+    if (this.overlay !== 'hud') {
+      this.setOverlayMode('hud');
+    }
+    if (document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    const ctrl = this.engine.getPlayerController();
+    ctrl.setTouchMove(0, 0);
+    ctrl.setTouchSprint(false);
+    ctrl.setTouchCrouch(false);
+    this.syncAutoTouchMode();
+
+    const binds = normalizeKeyBindings(this.settings.keybinds);
+    this.wtSteps = buildWalkthroughSteps({
+      lang: this.settings.language,
+      touch: this.touchEnabled,
+      binds,
+      isCoop: this.engine.getCoopState().active,
+    });
+    if (this.wtSteps.length === 0) {
+      this.engine.setWalkthroughPaused(false);
+      return;
+    }
+
+    this.wtIndex = 0;
+    this.wtActive = true;
+    this.walkthroughLayer.classList.remove('hidden');
+    this.engine.setWalkthroughPaused(true);
+    this.renderWalkthroughStep();
+  }
+
+  private renderWalkthroughStep(): void {
+    if (!this.wtActive) return;
+    const step = this.wtSteps[this.wtIndex];
+    if (!step) {
+      this.finishWalkthrough(true);
+      return;
+    }
+
+    const t = getUiStrings(this.settings.language);
+    const isSv = this.settings.language === 'sv';
+    this.wtForcePanel = step.forceShowPanel ?? null;
+
+    const showEmf = Boolean(this.settings.showEmf) || this.wtForcePanel === 'emf';
+    const showMap = Boolean(this.settings.showMinimap) || this.wtForcePanel === 'minimap';
+    this.emfPanelEl.classList.toggle('hidden', !showEmf);
+    this.minimapWrapEl.classList.toggle('hidden', !showMap);
+
+    if (this.wtForcePanel === 'emf') {
+      this.setText(this.emfStatusEl, t.emfNominal);
+      this.emfStatusEl.style.color = 'var(--text-muted)';
+      for (let i = 0; i < this.emfBars.length; i++) {
+        this.emfBars[i].className = i < 3 ? 'emf-bar active-safe' : 'emf-bar';
+      }
+      this.emfArrowEl.style.display = 'inline-block';
+      if (!this.emfDistEl.textContent || this.emfDistEl.textContent === '--m') {
+        this.setText(this.emfDistEl, '24m');
+      }
+    } else if (this.wtForcePanel === 'minimap') {
+      this.engine.refreshMinimap();
+    }
+
+    this.setText(this.wtKickerEl, step.kicker);
+    this.setText(this.wtTitleEl, step.title);
+    this.setText(this.wtBodyEl, step.body);
+
+    this.wtControlsEl.replaceChildren();
+    for (const item of step.controls) {
+      const pill = document.createElement('span');
+      pill.className = 'wt-control-pill';
+      pill.textContent = item;
+      this.wtControlsEl.appendChild(pill);
+    }
+
+    const isLast = this.wtIndex >= this.wtSteps.length - 1;
+    this.setText(this.wtSkipBtn, isSv ? 'HOPPA ÖVER' : 'SKIP');
+    this.setText(
+      this.wtNextBtn,
+      isLast ? (isSv ? 'BÖRJA SPELA ►' : 'START PLAYING ►') : (isSv ? 'NÄSTA ►' : 'NEXT ►'),
+    );
+    this.setText(
+      this.wtHintEl,
+      this.touchEnabled
+        ? isSv
+          ? 'Tryck NÄSTA för nästa steg'
+          : 'Tap NEXT to continue'
+        : isSv
+          ? 'Tryck [SPACE] eller NÄSTA'
+          : 'Press [SPACE] or NEXT',
+    );
+
+    this.positionWalkthroughSpotlight();
+    window.requestAnimationFrame(() => {
+      if (this.wtActive) this.positionWalkthroughSpotlight();
+    });
+  }
+
+  private positionWalkthroughSpotlight(): void {
+    if (!this.wtActive) return;
+    const step = this.wtSteps[this.wtIndex];
+    if (!step) return;
+
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const cardRect = this.wtCardEl.getBoundingClientRect();
+    const cardW = Math.max(240, Math.round(cardRect.width || Math.min(440, vw - 24)));
+    const cardH = Math.max(150, Math.round(cardRect.height || 230));
+
+    const selector =
+      this.touchEnabled && step.touchTargetSelector ? step.touchTargetSelector : step.targetSelector;
+    const target = selector ? (document.querySelector(selector) as HTMLElement | null) : null;
+    const rect = target ? target.getBoundingClientRect() : null;
+    const hasBox = Boolean(
+      rect &&
+        rect.width > 4 &&
+        rect.height > 4 &&
+        !target!.classList.contains('hidden') &&
+        getComputedStyle(target!).display !== 'none',
+    );
+
+    if (!hasBox || !rect) {
+      this.wtSpotlightEl.classList.add('hidden');
+      this.wtDimFallbackEl.classList.remove('hidden');
+      const left = Math.max(10, Math.min(vw - cardW - 10, Math.round((vw - cardW) * 0.5)));
+      const top = Math.max(10, Math.min(vh - cardH - 10, Math.round((vh - cardH) * 0.5)));
+      this.wtCardEl.style.left = `${left}px`;
+      this.wtCardEl.style.top = `${top}px`;
+      return;
+    }
+
+    const pad = 6;
+    const boxLeft = Math.max(4, Math.floor(rect.left - pad));
+    const boxTop = Math.max(4, Math.floor(rect.top - pad));
+    const boxRight = Math.min(vw - 4, Math.ceil(rect.right + pad));
+    const boxBottom = Math.min(vh - 4, Math.ceil(rect.bottom + pad));
+    const boxW = Math.max(12, boxRight - boxLeft);
+    const boxH = Math.max(12, boxBottom - boxTop);
+
+    this.wtDimFallbackEl.classList.add('hidden');
+    this.wtSpotlightEl.classList.remove('hidden');
+    this.wtSpotlightEl.style.left = `${boxLeft}px`;
+    this.wtSpotlightEl.style.top = `${boxTop}px`;
+    this.wtSpotlightEl.style.width = `${boxW}px`;
+    this.wtSpotlightEl.style.height = `${boxH}px`;
+
+    const gap = 14;
+    const boxCenterX = (boxLeft + boxRight) * 0.5;
+    const boxCenterY = (boxTop + boxBottom) * 0.5;
+    const spaceBelow = vh - boxBottom - gap - 10;
+    const spaceAbove = boxTop - gap - 10;
+    const spaceLeft = boxLeft - gap - 10;
+    const spaceRight = vw - boxRight - gap - 10;
+
+    let cardLeft: number;
+    let cardTop: number;
+
+    if (boxCenterY < vh * 0.48 && spaceBelow >= cardH) {
+      cardTop = boxBottom + gap;
+      cardLeft = Math.round(boxCenterX - cardW * 0.5);
+    } else if (spaceAbove >= cardH) {
+      cardTop = boxTop - gap - cardH;
+      cardLeft = Math.round(boxCenterX - cardW * 0.5);
+    } else if (spaceLeft >= cardW) {
+      cardLeft = boxLeft - gap - cardW;
+      cardTop = Math.round(boxCenterY - cardH * 0.5);
+    } else if (spaceRight >= cardW) {
+      cardLeft = boxRight + gap;
+      cardTop = Math.round(boxCenterY - cardH * 0.5);
+    } else if (spaceLeft >= spaceRight) {
+      cardLeft = 10;
+      cardTop = Math.round((vh - cardH) * 0.5);
+    } else {
+      cardLeft = vw - cardW - 10;
+      cardTop = Math.round((vh - cardH) * 0.5);
+    }
+
+    cardLeft = Math.max(10, Math.min(vw - cardW - 10, cardLeft));
+    cardTop = Math.max(10, Math.min(vh - cardH - 10, cardTop));
+    this.wtCardEl.style.left = `${cardLeft}px`;
+    this.wtCardEl.style.top = `${cardTop}px`;
+  }
+
+  private advanceWalkthroughStep(): void {
+    if (!this.wtActive) return;
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    if (this.wtIndex + 1 < this.wtSteps.length) {
+      this.engine.getSoundEngine().playUiClick(true);
+      this.wtIndex += 1;
+      this.renderWalkthroughStep();
+      return;
+    }
+    this.finishWalkthrough(true);
+  }
+
+  private finishWalkthrough(resumeGameplay = true): void {
+    if (!this.wtActive) return;
+    this.wtActive = false;
+    this.wtForcePanel = null;
+    this.walkthroughLayer.classList.add('hidden');
+    this.wtSpotlightEl.classList.add('hidden');
+    this.wtDimFallbackEl.classList.add('hidden');
+    this.emfPanelEl.classList.toggle('hidden', !this.settings.showEmf);
+    this.minimapWrapEl.classList.toggle('hidden', !this.settings.showMinimap);
+    if (resumeGameplay) {
+      this.engine.getSoundEngine().playUiClick(true);
+      this.engine.setWalkthroughPaused(false);
+    }
   }
 }

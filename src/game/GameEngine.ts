@@ -133,6 +133,7 @@ export interface EngineCallbacks {
   onPlayerDeath: (levelId: number, killerKind?: EntityKind) => void;
   onPauseRequested: () => void;
   onPartyResumedRequested?: () => void;
+  onHudWalkthroughStart?: () => void;
   onNotification: (msg: string) => void;
   onSaveChanged: () => void;
   onCoopStateChanged?: () => void;
@@ -193,6 +194,8 @@ export class GameEngine {
   private autoSaveAccum = 0;
   private runElapsed = 0;
   private stuckHintShown = false;
+  private pendingFallTutorial = false;
+  private walkthroughPaused = false;
   private flashlightScareTipShown = false;
   private flashlightScareToastCd = 0;
   private scareableHintGrace = 0;
@@ -806,14 +809,16 @@ export class GameEngine {
     this.cleanupInput = this.player.attach(
       canvas,
       () => this.settings,
-      () => this.mode === 'playing',
+      () => this.mode === 'playing' && !this.walkthroughPaused,
       () => {
-        if (this.mode === 'playing') {
+        if (this.mode === 'playing' && !this.walkthroughPaused) {
           this.setMode('paused');
           this.callbacks.onPauseRequested();
         }
       },
-      (code) => this.handleActionKey(code),
+      (code) => {
+        if (!this.walkthroughPaused) this.handleActionKey(code);
+      },
     );
 
     window.addEventListener('resize', this.onResize);
@@ -1166,9 +1171,34 @@ export class GameEngine {
     this.sound.playDeathJumpscareAudio(entityKind);
   }
 
+  setWalkthroughPaused(paused: boolean): void {
+    this.walkthroughPaused = paused;
+    if (paused) {
+      this.player.clearInput();
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+      crazyGames.gameplayStop();
+    } else if (this.mode === 'playing') {
+      crazyGames.gameplayStart();
+    }
+  }
+
+  isWalkthroughPaused(): boolean {
+    return this.walkthroughPaused;
+  }
+
+  refreshMinimap(): void {
+    if (this.built && this.minimapCanvas) {
+      this.markExplored(this.player.x, this.player.z);
+      this.drawMinimap(this.minimapCanvas);
+    }
+  }
+
   setMode(mode: GameModeState): void {
     this.mode = mode;
     if (mode !== 'playing') {
+      this.walkthroughPaused = false;
       this.faceJumpscare.clear();
       this.pendingDeathTimer = 0;
     }
@@ -1242,6 +1272,8 @@ export class GameEngine {
     this.epilogueCompleted = false;
     this.scene8LandingActive = false;
     this.pendingPostCutsceneLevel = null;
+    this.pendingFallTutorial = false;
+    this.walkthroughPaused = false;
     this.noclipCutscene.skip();
     this.player.flashlightOn = false;
     this.viewModel.setHazmatMode(false);
@@ -1391,6 +1423,8 @@ export class GameEngine {
     }
 
     const preferLowShaft = this.settings.quality === 'low' || this.deviceProfile.isTouchFormFactor || this.isSoftwareGpu;
+    this.walkthroughPaused = false;
+    this.pendingFallTutorial = levelId === 0 && withCutscene && !savedCheckpoint && this.save.playMode !== 'test';
     if (levelId === -2 && this.prologue) {
       if (withCutscene) {
         this.introSync.reset(this.introPlayerIds);
@@ -1721,6 +1755,8 @@ export class GameEngine {
     this.activePlayElapsed = 0;
     this.damageFlash = 0;
     this.stuckHintShown = false;
+    this.walkthroughPaused = false;
+    this.pendingFallTutorial = levelId === 0 && this.save.playMode !== 'test';
     this.totalMovedOnLevel = 0;
 
     const spawnY = this.built.data.spawnPos.y ?? 0;
@@ -3131,6 +3167,39 @@ export class GameEngine {
       return;
     }
 
+    if (this.walkthroughPaused) {
+      this.viewModel.root.visible = !this.localDowned;
+      this.updateFlashlightTransform(this.player.flashlightOn ? 0.9 : 0, 0);
+      if (this.coop.isActive()) {
+        this.coop.tick(dt);
+        this.syncRemoteAvatarsAndDoors(0, elapsedSec);
+        const lookDir = this.tmpVecA.set(0, 0, -1).applyEuler(this.camera.rotation);
+        this.coop.pushLocalTransform({
+          x: this.player.x,
+          y: this.player.currentFloorY,
+          z: this.player.z,
+          yaw: this.player.yaw,
+          pitch: this.player.pitch,
+          lookDirX: lookDir.x,
+          lookDirY: lookDir.y,
+          lookDirZ: lookDir.z,
+          anim: this.player.isCrouching ? 'crouch' : 'idle',
+          speed: 0,
+          velX: 0,
+          velZ: 0,
+          animSeed: computePlayerAnimSeed(this.coop.localId),
+          flashlightOn: this.player.flashlightOn,
+          isCrouching: this.player.isCrouching,
+          isSprinting: false,
+          isHiding: true,
+          health: this.player.health,
+          maxHealth: this.player.maxHealth,
+          downed: this.localDowned,
+        });
+      }
+      return;
+    }
+
     this.viewModel.root.visible = !this.localDowned;
 
     this.levelElapsed += dt;
@@ -3787,6 +3856,12 @@ export class GameEngine {
       onboardingHint,
       tacticalTip,
     });
+
+    if (this.pendingFallTutorial && this.mode === 'playing') {
+      this.pendingFallTutorial = false;
+      this.setWalkthroughPaused(true);
+      this.callbacks.onHudWalkthroughStart?.();
+    }
   }
 
   private updateFlashlightTransform(onFactor: number, flickerThreat: number): void {
