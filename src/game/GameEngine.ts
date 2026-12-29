@@ -123,6 +123,19 @@ export interface HudSnapshot {
   pointerLocked?: boolean;
   onboardingHint?: string | null;
   tacticalTip?: string | null;
+  targetHint?: {
+    kind: 'breaker' | 'drainer' | 'console' | 'boss' | 'exit';
+    label: string;
+    distance: number;
+    angleRad: number;
+  } | null;
+  runStats?: {
+    floorStreak: number;
+    entitiesScared: number;
+    runSeconds: number;
+    secretsFound: number;
+    lastFloorReward: string;
+  };
 }
 
 export interface EngineCallbacks {
@@ -193,6 +206,11 @@ export class GameEngine {
   private activePlayElapsed = 0;
   private autoSaveAccum = 0;
   private runElapsed = 0;
+  private floorStreak = 0;
+  private runEntitiesScared = 0;
+  private runSecretsFound = 0;
+  private lastFloorRewardMsg = '';
+  private readonly awardedTimeMilestones = new Set<number>();
   private stuckHintShown = false;
   private pendingFallTutorial = false;
   private walkthroughPaused = false;
@@ -1863,10 +1881,31 @@ export class GameEngine {
 
   resetRunTimer(): void {
     this.runElapsed = 0;
+    this.floorStreak = 0;
+    this.runEntitiesScared = 0;
+    this.runSecretsFound = 0;
+    this.lastFloorRewardMsg = '';
+    this.awardedTimeMilestones.clear();
   }
 
   getRunElapsed(): number {
     return this.runElapsed;
+  }
+
+  getRunProgress(): {
+    floorStreak: number;
+    entitiesScared: number;
+    runSeconds: number;
+    secretsFound: number;
+    lastFloorReward: string;
+  } {
+    return {
+      floorStreak: this.floorStreak,
+      entitiesScared: this.runEntitiesScared,
+      runSeconds: this.runElapsed,
+      secretsFound: this.runSecretsFound,
+      lastFloorReward: this.lastFloorRewardMsg,
+    };
   }
 
   toggleFlashlight(): void {
@@ -3424,14 +3463,35 @@ export class GameEngine {
     }
     const localPlayerId = this.coop.isActive() ? this.coop.localId : 'local';
     for (const ev of entRes.flashlightScareEvents) {
-      if (ev.playerId === localPlayerId && this.flashlightScareToastCd <= 0) {
-        this.flashlightScareToastCd = 4.2;
-        this.scareableHintGrace = 0;
-        const scareMsg =
-          this.settings.language === 'sv'
-            ? `FICKLAMPAN SKRÄMDE ${ev.entityName.toUpperCase()} — Den flyr!`
-            : `FLASHLIGHT SCARED ${ev.entityName.toUpperCase()} — It's fleeing!`;
-        this.callbacks.onNotification(scareMsg);
+      if (ev.playerId === localPlayerId) {
+        this.runEntitiesScared += 1;
+        if (this.flashlightScareToastCd <= 0) {
+          this.flashlightScareToastCd = 4.2;
+          this.scareableHintGrace = 0;
+          const scareMsg =
+            this.settings.language === 'sv'
+              ? `FICKLAMPAN SKRÄMDE ${ev.entityName.toUpperCase()} — Den flyr!`
+              : `FLASHLIGHT SCARED ${ev.entityName.toUpperCase()} — It's fleeing!`;
+          this.callbacks.onNotification(scareMsg);
+        }
+      }
+    }
+
+    if (this.built.data.definition.id >= 0 && this.save.playMode === 'story') {
+      const milestones = [
+        { sec: 300, item: 'almondWater' as const, en: '5-MIN SURVIVOR! +1 Almond Water', sv: '5 MIN ÖVERLEVD! +1 Almond Water' },
+        { sec: 600, item: 'batteries' as const, en: '10-MIN VETERAN! +1 Battery Cell', sv: '10 MIN VETERAN! +1 Batteri' },
+        { sec: 900, item: 'medkits' as const, en: '15-MIN ARCHIVE LEGEND! +1 Medkit', sv: '15 MIN LEGEND! +1 Medkit' },
+      ];
+      for (const ms of milestones) {
+        if (this.runElapsed >= ms.sec && !this.awardedTimeMilestones.has(ms.sec)) {
+          this.awardedTimeMilestones.add(ms.sec);
+          this.save.inventory[ms.item] += 1;
+          this.sound.playCinematicEffect('objective_discovery');
+          crazyGames.happytime();
+          this.callbacks.onNotification(this.settings.language === 'sv' ? ms.sv : ms.en);
+          this.callbacks.onSaveChanged();
+        }
       }
     }
 
@@ -3812,6 +3872,83 @@ export class GameEngine {
       }
     }
 
+    let targetHint: HudSnapshot['targetHint'] = null;
+    if (this.built.data.definition.id >= 0) {
+      const isSv = this.settings.language === 'sv';
+      const relBearing = (tx: number, tz: number) => {
+        const a = Math.atan2(-(tx - this.player.x), -(tz - this.player.z));
+        let rel = a - this.player.yaw;
+        while (rel > Math.PI) rel -= Math.PI * 2;
+        while (rel < -Math.PI) rel += Math.PI * 2;
+        return rel;
+      };
+      if (fusesPending) {
+        let bestDist = Infinity;
+        let bestX = this.built.data.exitPos.x;
+        let bestZ = this.built.data.exitPos.z;
+        for (const p of this.built.data.pickups) {
+          if (p.collected || p.kind !== 'fuse') continue;
+          const d = Math.hypot(p.x - this.player.x, p.z - this.player.z);
+          if (d < bestDist) {
+            bestDist = d;
+            bestX = p.x;
+            bestZ = p.z;
+          }
+        }
+        if (bestDist < Infinity) {
+          targetHint = {
+            kind: 'breaker',
+            label: isSv ? 'NÄSTA BREAKER / NYCKEL' : 'NEXT BREAKER / KEY',
+            distance: bestDist,
+            angleRad: relBearing(bestX, bestZ),
+          };
+        }
+      } else if (valvePending && this.built.data.pumpValve) {
+        const pv = this.built.data.pumpValve;
+        targetHint = {
+          kind: 'drainer',
+          label: isSv ? 'DRAINER / VATTENVENTIL' : 'DRAINER / VALVE',
+          distance: Math.hypot(pv.x - this.player.x, pv.z - this.player.z),
+          angleRad: relBearing(pv.x, pv.z),
+        };
+      } else if (!consolesReady) {
+        let bestDist = Infinity;
+        let bestX = this.built.data.exitPos.x;
+        let bestZ = this.built.data.exitPos.z;
+        for (const cc of consoles) {
+          if (cc.activated) continue;
+          const d = Math.hypot(cc.x - this.player.x, cc.z - this.player.z);
+          if (d < bestDist) {
+            bestDist = d;
+            bestX = cc.x;
+            bestZ = cc.z;
+          }
+        }
+        if (bestDist < Infinity) {
+          targetHint = {
+            kind: 'console',
+            label: isSv ? 'SYNK-KONSOL' : 'SYNC CONSOLE',
+            distance: bestDist,
+            angleRad: relBearing(bestX, bestZ),
+          };
+        }
+      } else if (entRes.hasBoss && !entRes.bossDefeated) {
+        targetHint = {
+          kind: 'boss',
+          label: isSv ? 'BLÄNDA ARCHITECT' : 'FLASH THE ARCHITECT',
+          distance: exitDistance,
+          angleRad: relAngle,
+        };
+      } else {
+        targetHint = {
+          kind: 'exit',
+          label: isSv ? 'GRÖN EXIT ÖPPEN!' : 'GREEN EXIT OPEN!',
+          distance: exitDistance,
+          angleRad: relAngle,
+        };
+      }
+    }
+
     this.callbacks.onHudUpdate({
       level: this.built.data.definition,
       playMode: this.save.playMode,
@@ -3855,6 +3992,8 @@ export class GameEngine {
       pointerLocked: document.pointerLockElement === this.renderer.domElement,
       onboardingHint,
       tacticalTip,
+      targetHint,
+      runStats: this.getRunProgress(),
     });
 
     if (this.pendingFallTutorial && this.mode === 'playing') {
@@ -4028,8 +4167,16 @@ export class GameEngine {
       const dY = Math.abs(pY - (sz.y ?? pY));
       if (!sz.found && Math.hypot(sz.x - this.player.x, sz.z - this.player.z) < 2.4 && dY < 2.2) {
         sz.found = true;
+        this.runSecretsFound += 1;
         this.sound.playCinematicEffect('objective_discovery');
-        this.callbacks.onNotification(`SECRET DISCOVERED: ${sz.label}!`);
+        if (this.runSecretsFound % 2 === 1) {
+          this.save.inventory.almondWater += 1;
+          this.callbacks.onNotification(`SECRET DISCOVERED: ${sz.label}! (+1 Almond Water)`);
+        } else {
+          this.save.inventory.batteries += 1;
+          this.callbacks.onNotification(`SECRET DISCOVERED: ${sz.label}! (+1 Battery Cell)`);
+        }
+        this.callbacks.onSaveChanged();
       }
     }
 
@@ -4192,6 +4339,28 @@ export class GameEngine {
         }
         this.sound.playNoclipExit();
         this.setMode('transition');
+        if (def.id >= 0 && this.save.playMode === 'story') {
+          this.floorStreak += 1;
+          const bonusParts: string[] = [];
+          if (this.player.health < this.player.maxHealth) {
+            this.player.health = Math.min(this.player.maxHealth, this.player.health + 1);
+            bonusParts.push('+1 HP');
+          }
+          if (this.floorStreak % 3 === 0) {
+            this.save.inventory.medkits += 1;
+            bonusParts.push('+1 Medkit');
+          } else if (this.save.inventory.almondWater < 2) {
+            this.save.inventory.almondWater += 1;
+            bonusParts.push('+1 Almond Water');
+          } else if (this.save.inventory.batteries < 2) {
+            this.save.inventory.batteries += 1;
+            bonusParts.push('+1 Battery');
+          }
+          this.lastFloorRewardMsg = bonusParts.join(' · ');
+          if (def.id === 0 || (def.id > 0 && def.id % 3 === 0)) {
+            crazyGames.happytime();
+          }
+        }
         if (this.coop.isActive() && this.coop.isHost() && def.id >= 0) {
           const destId = def.id >= 30 ? -4 : def.id + 1;
           this.coop.setPendingTransition({
@@ -4203,7 +4372,7 @@ export class GameEngine {
         this.callbacks.onLevelComplete(def.id, this.levelElapsed);
         return null;
       }
-      return def.id === 30 ? `[${kUse}] Step Into The Last Door` : `[${kUse}] Enter Exit Threshold`;
+      return def.id === 30 ? `[${kUse}] Step Into The Last Door` : `[${kUse}] Enter Green EXIT Door`;
     }
 
     if (this.player.isHiding && !nearestPrompt) {
@@ -4278,7 +4447,11 @@ export class GameEngine {
       const bossStatus = this.entities.getBossStatus();
       if (this.fusesCollected >= req && (!bossStatus.hasBoss || bossStatus.defeated)) {
         this.unlockLevelExitVisuals();
-        this.callbacks.onNotification('A heavy bolt disengages somewhere nearby.');
+        this.callbacks.onNotification(
+          this.settings.language === 'sv'
+            ? 'GRÖN EXIT ÖPPEN! Följ målpilen mot utgången!'
+            : 'GREEN EXIT UNLOCKED! Follow the Green Arrow to escape!',
+        );
       } else if (this.fusesCollected >= req && bossStatus.hasBoss && !bossStatus.defeated) {
         this.callbacks.onNotification(
           `${lbl} (${this.fusesCollected}/${req}) — Now banish The Architect with your Flashlight [${formatKeyCodeLabel(binds.flashlight)}]!`,
@@ -4357,7 +4530,27 @@ export class GameEngine {
       const fz = ((p.z + half) / (n * cs)) * h;
       ctx.fillStyle = '#fbbf24';
       ctx.beginPath();
-      ctx.arc(fx, fz, 3, 0, Math.PI * 2);
+      ctx.arc(fx, fz, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Draw unactivated Drainer Pump Valve
+    const pv = this.built.data.pumpValve;
+    if (pv && !pv.activated) {
+      const vx = ((pv.x + half) / (n * cs)) * w;
+      const vz = ((pv.z + half) / (n * cs)) * h;
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(vx - 3, vz - 3, 6, 6);
+    }
+
+    // Draw unactivated Co-op Consoles
+    for (const cc of this.built.data.coopConsoles ?? []) {
+      if (cc.activated) continue;
+      const cx = ((cc.x + half) / (n * cs)) * w;
+      const cz = ((cc.z + half) / (n * cs)) * h;
+      ctx.fillStyle = '#c084fc';
+      ctx.beginPath();
+      ctx.arc(cx, cz, 3, 0, Math.PI * 2);
       ctx.fill();
     }
 

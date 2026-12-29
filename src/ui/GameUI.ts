@@ -4,6 +4,7 @@ import { detectDeviceFormFactor } from '../game/DeviceProfile.ts';
 import type { GameEngine, HudSnapshot } from '../game/GameEngine.ts';
 import { HazmatShowcaseController } from '../game/HazmatShowcase.ts';
 import { formatQuestSteps, formatQuestText, getUiStrings } from '../i18n.ts';
+import { renderWalkthroughVisualSvg } from './WalkthroughArt.ts';
 import { buildWalkthroughSteps, type WalkthroughStepSpec } from './WalkthroughSteps.ts';
 import { LEVELS_DATA, getLevelDefinition } from '../levels/levelsData.ts';
 import { isValidPartyCode, normalizePartyCode, type PendingTransitionState } from '../net/CoopSessionManager.ts';
@@ -124,6 +125,12 @@ export class GameUI {
   private questKickerEl!: HTMLDivElement;
   private questTextEl!: HTMLDivElement;
   private questStepsEl!: HTMLDivElement;
+  private targetCompassEl!: HTMLDivElement;
+  private targetArrowEl!: HTMLSpanElement;
+  private targetLabelEl!: HTMLSpanElement;
+  private targetDistEl!: HTMLSpanElement;
+  private hudGuideBtn!: HTMLButtonElement;
+  private lastTargetCompassClass = '';
   private squadHudEl!: HTMLDivElement;
   private tacticalTipEl!: HTMLDivElement;
   private pointerHintEl!: HTMLDivElement;
@@ -181,6 +188,7 @@ export class GameUI {
   private wtKickerEl!: HTMLDivElement;
   private wtTitleEl!: HTMLDivElement;
   private wtBodyEl!: HTMLDivElement;
+  private wtVisualsEl!: HTMLDivElement;
   private wtControlsEl!: HTMLDivElement;
   private wtSkipBtn!: HTMLButtonElement;
   private wtNextBtn!: HTMLButtonElement;
@@ -188,7 +196,7 @@ export class GameUI {
   private wtActive = false;
   private wtSteps: WalkthroughStepSpec[] = [];
   private wtIndex = 0;
-  private wtForcePanel: 'emf' | 'minimap' | null = null;
+  private wtForcePanel: 'emf' | 'minimap' | 'both' | null = null;
 
   private pendingNextLevelId = 1;
   private lastClearedTime = 0;
@@ -392,11 +400,19 @@ export class GameUI {
           <div class="coop-squad-hud hidden" id="hud-coop-squad"></div>
         </div>
         <div class="hud-top-right">
-          <div class="cam-telemetry" id="hud-cam-telemetry">CELL 100% • ${t.signalOk}</div>
+          <div class="hud-telemetry-row">
+            <button class="hud-guide-btn interactive" id="btn-hud-guide" type="button">? GUIDE</button>
+            <div class="cam-telemetry" id="hud-cam-telemetry">CELL 100% • ${t.signalOk}</div>
+          </div>
           <div class="quest-corner" id="hud-quest-box">
             <div class="quest-kicker" id="hud-quest-kicker">${t.questCornerTitle}</div>
             <div class="quest-text" id="hud-quest-text">Explore the complex</div>
             <div class="quest-steps hidden" id="hud-quest-steps"></div>
+            <div class="target-compass hidden" id="hud-target-compass">
+              <span class="target-arrow" id="hud-target-arrow">↑</span>
+              <span class="target-lbl" id="hud-target-lbl">NEXT BREAKER</span>
+              <span class="target-dist" id="hud-target-dist">--m</span>
+            </div>
           </div>
           <div class="emf-panel" id="hud-emf-panel">
             <div class="emf-header">
@@ -524,6 +540,7 @@ export class GameUI {
         <div class="wt-kicker" id="wt-kicker"></div>
         <h3 class="wt-title" id="wt-title"></h3>
         <p class="wt-body" id="wt-body"></p>
+        <div class="wt-visuals hidden" id="wt-visuals"></div>
         <div class="wt-controls" id="wt-controls"></div>
         <div class="wt-footer">
           <button class="btn btn-ghost wt-skip-btn" id="btn-wt-skip" type="button"></button>
@@ -538,6 +555,7 @@ export class GameUI {
     this.wtKickerEl = this.walkthroughLayer.querySelector('#wt-kicker') as HTMLDivElement;
     this.wtTitleEl = this.walkthroughLayer.querySelector('#wt-title') as HTMLDivElement;
     this.wtBodyEl = this.walkthroughLayer.querySelector('#wt-body') as HTMLDivElement;
+    this.wtVisualsEl = this.walkthroughLayer.querySelector('#wt-visuals') as HTMLDivElement;
     this.wtControlsEl = this.walkthroughLayer.querySelector('#wt-controls') as HTMLDivElement;
     this.wtSkipBtn = this.walkthroughLayer.querySelector('#btn-wt-skip') as HTMLButtonElement;
     this.wtNextBtn = this.walkthroughLayer.querySelector('#btn-wt-next') as HTMLButtonElement;
@@ -610,6 +628,11 @@ export class GameUI {
     this.questKickerEl = this.hudLayer.querySelector('#hud-quest-kicker')!;
     this.questTextEl = this.hudLayer.querySelector('#hud-quest-text')!;
     this.questStepsEl = this.hudLayer.querySelector('#hud-quest-steps')!;
+    this.targetCompassEl = this.hudLayer.querySelector('#hud-target-compass')!;
+    this.targetArrowEl = this.hudLayer.querySelector('#hud-target-arrow')!;
+    this.targetLabelEl = this.hudLayer.querySelector('#hud-target-lbl')!;
+    this.targetDistEl = this.hudLayer.querySelector('#hud-target-dist')!;
+    this.hudGuideBtn = this.hudLayer.querySelector('#btn-hud-guide')!;
     this.squadHudEl = this.hudLayer.querySelector('#hud-coop-squad')!;
     this.tacticalTipEl = this.hudLayer.querySelector('#hud-tactical-tip')!;
     this.pointerHintEl = this.hudLayer.querySelector('#hud-pointer-hint')!;
@@ -1066,6 +1089,7 @@ export class GameUI {
     });
     bindMobileTap(this.wtNextBtn, () => this.advanceWalkthroughStep());
     bindMobileTap(this.wtSkipBtn, () => this.finishWalkthrough());
+    bindMobileTap(this.hudGuideBtn, () => this.startPostFallWalkthrough());
   }
 
   showNotification(msg: string): void {
@@ -1156,6 +1180,32 @@ export class GameUI {
         this.questStepsEl.innerHTML = '';
       }
     }
+    if (hud.targetHint && !hideSkippedIntroText && !hud.cutscene?.active) {
+      const nextCompCls =
+        'target-compass' +
+        (hud.targetHint.kind === 'exit'
+          ? ' is-exit'
+          : hud.targetHint.kind === 'drainer'
+            ? ' is-drainer'
+            : hud.targetHint.kind === 'boss'
+              ? ' is-boss'
+              : '');
+      if (nextCompCls !== this.lastTargetCompassClass) {
+        this.lastTargetCompassClass = nextCompCls;
+        this.targetCompassEl.className = nextCompCls;
+      }
+      const tDeg = Math.round((hud.targetHint.angleRad * 180) / Math.PI);
+      const tRot = `rotate(${tDeg}deg)`;
+      if (this.targetArrowEl.style.transform !== tRot) {
+        this.targetArrowEl.style.transform = tRot;
+      }
+      this.setText(this.targetLabelEl, hud.targetHint.label);
+      this.setText(this.targetDistEl, `${Math.max(0, Math.round(hud.targetHint.distance))}m`);
+    } else if (this.lastTargetCompassClass !== 'target-compass hidden') {
+      this.lastTargetCompassClass = 'target-compass hidden';
+      this.targetCompassEl.className = 'target-compass hidden';
+    }
+    this.hudGuideBtn.classList.toggle('hidden', Boolean(hud.cutscene?.active) || hideSkippedIntroText || hud.prologueStage !== null);
     this.setText(this.objectiveEl, '');
 
     this.setText(this.almondLabelEl, t.itemAlmond);
@@ -1174,9 +1224,9 @@ export class GameUI {
       this.glitchLayer.classList.toggle('tearing', nextGlitchTearing);
     }
 
-    // Optional toggles (disabled by default for realism; revealed temporarily during walkthrough)
-    const showEmfPanel = Boolean(this.settings.showEmf) || this.wtForcePanel === 'emf';
-    const showMapPanel = Boolean(this.settings.showMinimap) || this.wtForcePanel === 'minimap';
+    // Optional toggles (Minimap defaults ON for clarity; EMF/Minimap revealed during walkthrough)
+    const showEmfPanel = Boolean(this.settings.showEmf) || this.wtForcePanel === 'emf' || this.wtForcePanel === 'both';
+    const showMapPanel = Boolean(this.settings.showMinimap) || this.wtForcePanel === 'minimap' || this.wtForcePanel === 'both';
     this.emfPanelEl.classList.toggle('hidden', !showEmfPanel);
     this.minimapWrapEl.classList.toggle('hidden', !showMapPanel);
 
@@ -3888,6 +3938,10 @@ export class GameUI {
                   </button>`
                 : ''
             }
+            <button class="btn" id="btn-pause-guide" type="button">
+              <span>${this.settings.language === 'sv' ? 'VISUELL GUIDE & KONTROLLER' : 'VISUAL GUIDE & CONTROLS'}</span>
+              <span class="btn-tag">? HELP</span>
+            </button>
             <button class="btn" id="btn-pause-settings" type="button">
               <span>SETTINGS</span>
               <span class="btn-tag">${t.configTag}</span>
@@ -3909,6 +3963,11 @@ export class GameUI {
     this.modalHost.querySelector('#btn-resume')?.addEventListener('click', () => {
       this.setOverlayMode('hud');
       this.engine.setMode('playing');
+    });
+    this.modalHost.querySelector('#btn-pause-guide')?.addEventListener('click', () => {
+      this.setOverlayMode('hud');
+      this.engine.setMode('playing');
+      this.startPostFallWalkthrough();
     });
     this.modalHost.querySelector('#btn-pause-everybody')?.addEventListener('click', () => {
       const nextPaused = !this.engine.getCoopState().partyPaused;
@@ -4040,14 +4099,26 @@ export class GameUI {
 
     const clearedDef = getLevelDefinition(completedId);
     const nextDef = getLevelDefinition(this.pendingNextLevelId);
+    const run = this.engine.getRunProgress();
+    const runMins = String(Math.floor(run.runSeconds / 60)).padStart(2, '0');
+    const runSecs = String(Math.floor(run.runSeconds % 60)).padStart(2, '0');
+    const goalPct = Math.min(100, Math.max(4, Math.round((run.runSeconds / 900) * 100)));
+    const nextGoalLabel =
+      run.runSeconds < 300
+        ? 'NEXT REWARD AT 05:00 (+ALMOND WATER)'
+        : run.runSeconds < 600
+          ? 'NEXT REWARD AT 10:00 (+BATTERY CELL)'
+          : run.runSeconds < 900
+            ? 'FINAL GOAL AT 15:00 (+MEDKIT & LEGEND BADGE)'
+            : '15:00 ARCHIVE LEGEND UNLOCKED!';
 
     this.setOverlayMode('transition');
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive">
         <div class="menu-shell" style="max-width:600px;">
-          <div class="menu-kicker">${t.noclipKicker} // ${clearedDef.code}</div>
-          <h2 class="menu-title" style="font-size:30px;">${t.levelSurvived(clearedDef.name)}</h2>
-          <div class="stats-grid" style="margin:16px 0;">
+          <div class="menu-kicker">${t.noclipKicker} // ${clearedDef.code} · STREAK ${Math.max(1, run.floorStreak)}</div>
+          <h2 class="menu-title" style="font-size:28px;">${t.levelSurvived(clearedDef.name)}</h2>
+          <div class="stats-grid" style="margin:12px 0;">
             <div class="stat-box">
               <div class="stat-box-val">${this.lastClearedTime.toFixed(1)}s</div>
               <div class="stat-box-lbl">${t.clearTimeLbl}</div>
@@ -4056,10 +4127,24 @@ export class GameUI {
               <div class="stat-box-val">${this.save.completedLevels.filter((id) => id <= 30).length} / 31</div>
               <div class="stat-box-lbl">${t.archiveCompletionLbl}</div>
             </div>
+            <div class="stat-box">
+              <div class="stat-box-val">${run.entitiesScared}</div>
+              <div class="stat-box-lbl">SCARED</div>
+            </div>
           </div>
-          <div class="side-dossier" style="margin-bottom:18px;">
+          <div class="retention-box">
+            <div class="retention-row">
+              <span>15-MIN SURVIVOR GOAL</span>
+              <span>${runMins}:${runSecs} / 15:00 (${goalPct}%)</span>
+            </div>
+            <div class="retention-track"><div class="retention-fill" style="width:${goalPct}%"></div></div>
+            <div class="retention-reward-pill">
+              ${run.lastFloorReward ? `SUPPLY BONUS KEPT: ${this.escapeHtml(run.lastFloorReward)} · ` : ''}100% FLASHLIGHT NEXT FLOOR · ${nextGoalLabel}
+            </div>
+          </div>
+          <div class="side-dossier" style="margin-bottom:14px;">
             <div class="dossier-heading">${t.approachingLbl} ${nextDef.code}: ${nextDef.name.toUpperCase()}</div>
-            <div style="font-size:13px; color:var(--text-muted); line-height:1.5;">${nextDef.description}</div>
+            <div style="font-size:13px; color:var(--text-muted); line-height:1.45;">${nextDef.description}</div>
             <div style="font-family:var(--font-mono); font-size:12px; color:var(--accent-amber);">${t.threatClassLbl}: ${nextDef.survivalClass}</div>
           </div>
           <button class="btn btn-primary" id="btn-next-level" type="button" ${isClientWaiting ? 'disabled style="opacity:0.65; cursor:wait;"' : ''}>
@@ -4100,6 +4185,11 @@ export class GameUI {
       : 0;
     const squadStillActive = coop.active && aliveOthers > 0;
     const causeLine = killerProf ? `${killerProf.combat.deathCauseLabel}.` : '';
+    const counterTip = killerProf?.gazeFreeze
+      ? 'HOW TO COUNTER: Keep looking directly at it while walking backward—it only moves when unseen!'
+      : killerProf?.blindToLight
+        ? 'HOW TO COUNTER: This creature hunts footsteps & splashes—Crouch quietly and use Lockers to hide!'
+        : 'HOW TO COUNTER: Turn ON Flashlight [F / LIGHT] & aim straight in its face (≤2.5m) to scare it off, or hide in a Metal Locker!';
 
     this.modalHost.innerHTML = `
       <div class="screen-backdrop interactive" style="background:radial-gradient(circle at center, rgba(36, 6, 6, 0.72) 0%, rgba(4, 2, 2, 0.94) 100%);">
@@ -4107,6 +4197,7 @@ export class GameUI {
           <div class="menu-kicker" style="color:#c44545;">${t.signalLostKicker} // ${def.code}${killerProf ? ` · ${killerProf.name.toUpperCase()}` : ''}</div>
           <h2 class="menu-title" style="color:#e6d4ca;">${t.tapeTerminated}</h2>
           <p class="menu-subtitle">${causeLine ? `<strong>${this.escapeHtml(causeLine)}</strong> ` : ''}${t.deathBody(def.code, def.name)}</p>
+          <div class="retention-reward-pill" style="margin-bottom:12px; color:#fde68a; border-color:rgba(245,158,11,0.45); background:rgba(245,158,11,0.12);">${counterTip}</div>
           <div class="btn-stack">
             ${
               !coop.active && levelId >= 0 && this.save.playMode === 'story' && crazyGames.isSdkReady()
@@ -4388,12 +4479,12 @@ export class GameUI {
     const isSv = this.settings.language === 'sv';
     this.wtForcePanel = step.forceShowPanel ?? null;
 
-    const showEmf = Boolean(this.settings.showEmf) || this.wtForcePanel === 'emf';
-    const showMap = Boolean(this.settings.showMinimap) || this.wtForcePanel === 'minimap';
+    const showEmf = Boolean(this.settings.showEmf) || this.wtForcePanel === 'emf' || this.wtForcePanel === 'both';
+    const showMap = Boolean(this.settings.showMinimap) || this.wtForcePanel === 'minimap' || this.wtForcePanel === 'both';
     this.emfPanelEl.classList.toggle('hidden', !showEmf);
     this.minimapWrapEl.classList.toggle('hidden', !showMap);
 
-    if (this.wtForcePanel === 'emf') {
+    if (this.wtForcePanel === 'emf' || this.wtForcePanel === 'both') {
       this.setText(this.emfStatusEl, t.emfNominal);
       this.emfStatusEl.style.color = 'var(--text-muted)';
       for (let i = 0; i < this.emfBars.length; i++) {
@@ -4403,13 +4494,31 @@ export class GameUI {
       if (!this.emfDistEl.textContent || this.emfDistEl.textContent === '--m') {
         this.setText(this.emfDistEl, '24m');
       }
-    } else if (this.wtForcePanel === 'minimap') {
+    }
+    if (this.wtForcePanel === 'minimap' || this.wtForcePanel === 'both' || this.settings.showMinimap) {
       this.engine.refreshMinimap();
     }
 
     this.setText(this.wtKickerEl, step.kicker);
     this.setText(this.wtTitleEl, step.title);
     this.setText(this.wtBodyEl, step.body);
+
+    if (step.visuals && step.visuals.length > 0) {
+      this.wtVisualsEl.classList.remove('hidden');
+      this.wtVisualsEl.innerHTML = step.visuals
+        .map(
+          (v) => `
+          <div class="wt-vis-card">
+            ${renderWalkthroughVisualSvg(v.kind)}
+            <div class="wt-vis-lbl">${this.escapeHtml(v.label)}</div>
+            <div class="wt-vis-cap">${this.escapeHtml(v.caption)}</div>
+          </div>`,
+        )
+        .join('');
+    } else {
+      this.wtVisualsEl.classList.add('hidden');
+      this.wtVisualsEl.innerHTML = '';
+    }
 
     this.wtControlsEl.replaceChildren();
     for (const item of step.controls) {

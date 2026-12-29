@@ -96,7 +96,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   keybinds: { ...DEFAULT_KEYBINDS },
   vhsFilter: true,
   quality: 'high',
-  showMinimap: false,
+  showMinimap: true,
   showEmf: false,
   invertY: false,
 };

@@ -1359,17 +1359,28 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
       crossV.position.y = 0.148;
       meshGroup.add(box, lid, crossH, crossV);
     } else if (kind === 'fuse') {
-      const boxMat = new THREE.MeshStandardMaterial({ color: 0x383d44, roughness: 0.55, metalness: 0.52 });
-      const ped = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.78, 0.22), boxMat);
-      ped.position.y = 0.39;
+      const boxMat = new THREE.MeshStandardMaterial({ color: 0x3f4650, roughness: 0.48, metalness: 0.56 });
+      const ped = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.80, 0.24), boxMat);
+      ped.position.y = 0.40;
       const conduit = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.85, 12), boxMat);
       conduit.position.set(0.11, 0.42, -0.04);
-      const lever = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.045, 0.052, 0.15, 14),
-        new THREE.MeshStandardMaterial({ color: 0x9c7f49, emissive: 0x2e210a, emissiveIntensity: 0.35, roughness: 0.35, metalness: 0.55 }),
+      const ledBar = new THREE.Mesh(
+        new THREE.BoxGeometry(0.22, 0.055, 0.255),
+        new THREE.MeshBasicMaterial({ color: 0xfbbf24 }),
       );
-      lever.position.set(0, 0.85, 0);
-      meshGroup.add(ped, conduit, lever);
+      ledBar.position.set(0, 0.68, 0);
+      const lever = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.05, 0.058, 0.17, 14),
+        new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xb45309, emissiveIntensity: 0.82, roughness: 0.28, metalness: 0.48 }),
+      );
+      lever.position.set(0, 0.88, 0);
+      const floorRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.38, 0.49, 24),
+        new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.48, side: THREE.DoubleSide, depthWrite: false }),
+      );
+      floorRing.rotation.x = -Math.PI / 2;
+      floorRing.position.y = 0.02;
+      meshGroup.add(ped, conduit, ledBar, lever, floorRing);
     } else if (kind === 'relic') {
       const ped = new THREE.Mesh(
         new THREE.CylinderGeometry(0.20, 0.27, 0.74, 18),
@@ -1928,7 +1939,13 @@ export function buildLevelScene(def: LevelDefinition, quality: QualityPreset, ru
     stand.position.y = -0.55;
     const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.08, 10), new THREE.MeshStandardMaterial({ color: 0x3b4450, metalness: 0.7 }));
     collar.position.y = -1.06;
-    valveMesh.add(wheel, spokeA, spokeB, stand, collar);
+    const valveRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.54, 0.68, 24),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false }),
+    );
+    valveRing.rotation.x = -Math.PI / 2;
+    valveRing.position.y = -1.08;
+    valveMesh.add(wheel, spokeA, spokeB, stand, collar, valveRing);
     root.add(valveMesh);
     addSolidBox(vw.x, vw.y + 0.55, vw.z, 0.54, 1.25, 0.54);
     const secW = worldAtCell(openCandidates[Math.floor(openCandidates.length * 0.6)] ?? exitCell);
